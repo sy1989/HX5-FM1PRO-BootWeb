@@ -481,8 +481,8 @@ function init(){
   unsupported.forEach(function(id){setHidden(id,true);});
   for(var k in VIEW_MAP){var b=$(k);if(b)b.onclick=function(){switchView(this.id);};}
   var t=$('theme');if(t)t.onclick=function(){var dark=document.documentElement.dataset.theme==='dark';document.documentElement.dataset.theme=dark?'light':'dark';this.textContent=dark?'亮色':'暗色';};
-  var e=$('boot');if(e)e.onclick=doBootOem;
-  e=$('reboot');if(e)e.onclick=doReboot;
+  var e=$('boot');if(e){e.onclick=doBootOem;e.disabled=false;}   /* 设备级操作，页面加载即可用；busy() 会在忙时临时禁用 */
+  e=$('reboot');if(e){e.onclick=doReboot;e.disabled=false;}
   e=$('sysFullGo');if(e)e.onclick=doUploadProbe;
   e=$('sysClrGo');if(e)e.onclick=doClearOverlay;
   e=$('sysCommitGo');if(e)e.onclick=doCommit;
