@@ -206,7 +206,7 @@ function loadLayout(){
       +' '+j.ubi_mb+'M';
     if(bsel)bsel.value=j.boot==='bootcmd'?'bootcmd':'ram';
     if(bst)bst.textContent=j.boot==='bootcmd'
-      ?('当前: 委托 bootcmd（bootm 前整区读 0x'+(j.kern_start*131072).toString(16)+'，'+(j.kern_blocks*128/1024)+'M；kernel1 FIT 头'+(j.k1_fit?'有效':'无效!')+'）')
+      ?('当前: 委托 bootcmd（bootweb 启动前整区读 0x'+(j.kern_start*131072).toString(16)+'，'+(j.kern_blocks*128/1024)+'M；kernel1 FIT 头'+(j.k1_fit?'有效':'无效!')+'）')
       :'当前: bootweb 读内存引导';
   }).catch(function(){ if(st)st.textContent=''; });
 }
@@ -271,7 +271,7 @@ function doCommit(){
   var bsel=$('sysBootSel'),boot=bsel?bsel.value:'ram';
   var reuseChk=$('sysReuseChk'),reuseRow=$('sysReuseRow');
   var reuse=(reuseRow&&!reuseRow.hidden&&reuseChk&&reuseChk.checked)?1:0;
-  var bootTxt=boot==='bootcmd'?'委托 bootcmd（bootm 前整区 nand read 内核分区）':'bootweb 读内存引导';
+  var bootTxt=boot==='bootcmd'?'委托 bootcmd（bootweb 启动前整区 nand read 内核分区）':'bootweb 读内存引导';
   var reuseTxt=reuse?'写入方式: 利用之前 UBI 卷就地更新（rootfs_data 清空）':'写入方式: 全量重建 UBI 区';
   if(!confirm('确认写入固件？\n'+reuseTxt+'；引导方式: '+bootTxt+'。\n过程中请勿断电。'))return;
   busy(true);setHidden('sysFullRow',false);$('sysFullSt').textContent='正在写入 Flash，请勿断电...';

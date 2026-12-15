@@ -1467,7 +1467,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 			if (has_part && bootcmd) {
 				int erc = uboot_env_apply_boot_mode(1);
 				bsnprintf(json_buf, sizeof(json_buf),
-					  erc == 0 ? "{\"ok\":true,\"msg\":\"%s；引导方式：委托 bootcmd（bootm 前整区读内核分区）\"}"
+					  erc == 0 ? "{\"ok\":true,\"msg\":\"%s；引导方式：委托 bootcmd（bootweb 启动前整区读内核分区）\"}"
 						   : "{\"ok\":true,\"msg\":\"%s；委托 bootcmd 写入 env 失败：本次开机仍由 bootweb 读内核引导，下次开机自动补写委托链\"}",
 					  msg);
 			} else {

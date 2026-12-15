@@ -49,7 +49,7 @@ env 不在分区刷写里：改 bootcmd、整块备份/刷写 env 在「bootweb 
 <div class="row"><span class="hint">当前布局</span><span class="hint" id="sysLayoutSt">由固件包内 DTB 声明决定，无声明时自动探测</span></div>
 <div class="row"><span class="hint" id="sysProbe" hidden></span></div>
 <div class="row"><span class="hint" id="sysProbeLayout" hidden style="color:#2a7fff;font-weight:bold"></span></div>
-<div class="row"><span class="hint">引导方式</span><select id="sysBootSel" aria-label="引导方式" disabled><option value="ram">bootweb 读内存引导</option><option value="bootcmd">委托 bootcmd（bootm 前整区 nand read 内核）</option></select><span class="hint" id="sysBootSt">上传固件后按检测结果自动设定</span></div>
+<div class="row"><span class="hint">引导方式</span><select id="sysBootSel" aria-label="引导方式" disabled><option value="ram">bootweb 读内存引导</option><option value="bootcmd">委托 bootcmd（启动 bootweb 前整区 nand read 内核）</option></select><span class="hint" id="sysBootSt">上传固件后按检测结果自动设定</span></div>
 <div class="row" id="sysReuseRow" hidden><label for="sysReuseChk"><input type="checkbox" id="sysReuseChk" checked>利用之前 UBI 卷（只擦已用块就地更新，rootfs_data 会清空）</label><span class="hint" id="sysReuseSt"></span></div>
 <div class="row"><span class="hint" id="sysFullNote">首次刷机无需任何准备：直接上传固件，检测通过后确认写入即可（未格式化时自动全量建区）。</span></div>
 <div class="prow" id="sysFullRow" hidden><progress class="pbar" id="sysFullBar" max="100" value="0"></progress><span class="hint" id="sysFullSt"></span></div></div>

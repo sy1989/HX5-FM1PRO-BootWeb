@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 #include "hw.h"
 
+#define FDT_MAGIC	0xd00dfeedU
+
 static uint32_t g_bootm_magic_once = 0x4f4e4345U; /* in .data, reloaded once per bootm */
 
 int bootweb_main(int argc, char *const argv[])
@@ -86,19 +88,25 @@ int bootweb_main(int argc, char *const argv[])
 		return 0;
 	}
 
-	/* Ensure FIT buffer starts invalid unless loaded */
-	mmio_w32(FIT_LOAD_ADDR, 0U);
-	dcache_clean_range((void *)FIT_LOAD_ADDR, 64U);
+	/* 委托链在启动 bootweb **之前**已把 kernel1 整区 nand read 到
+	 * FIT_LOAD_ADDR(每次开机重新读, 刷写后的新内核自然被读到):
+	 * RAM 里已是有效 FIT 时保留(交回后 bootm 直接用), 无预读
+	 * (标准链/旧版委托链启动)时清零, 由 bootweb 自己读。 */
+	if (mmio_r32(FIT_LOAD_ADDR) != FDT_MAGIC) {
+		mmio_w32(FIT_LOAD_ADDR, 0U);
+		dcache_clean_range((void *)FIT_LOAD_ADDR, 64U);
+	}
 
 	if (st.mode == ZXBW_MODE_OEM_ONCE) {
 		/* 「启动已安装系统」+ 委托模式: env 委托链若还没生效(刚写入
-		 * 未生效/env 写入失败), 交回后 U-Boot 旧 bootcmd 没有 bootm
-		 * 前的整区 nand read, bootm 0x8c000000 撞空地址落到
-		 * bootcmd_orig -> 这次启动进的是原厂系统而不是已安装系统。
-		 * 此时 bootweb 先把 kernel1 已装内核读入 FIT_LOAD_ADDR
-		 * (0x8c000000) 再交回, 旧链的 bootm 正好接到它。 */
+		 * 未生效/env 写入失败), 本次开机 U-Boot 的 bootcmd 形态未知:
+		 * 旧委托链已在 bootweb 前整区预读过 kernel1(RAM 已是有效
+		 * FIT, 直接交回即可); 其他形态没有预读, bootweb 先把
+		 * kernel1 已装内核读入 FIT_LOAD_ADDR (0x8c000000) 再交回,
+		 * bootm 正好接到它。 */
 		if (bw_bootdelegate_get() && kernel1_fit_header_ok() &&
-		    !uboot_env_delegate_chain_ok()) {
+		    !uboot_env_delegate_chain_ok() &&
+		    mmio_r32(FIT_LOAD_ADDR) != FDT_MAGIC) {
 			uint32_t fit_sz = 0;
 			if (kernel1_load_fit_to_ram(FIT_LOAD_ADDR, &fit_sz) == 0) {
 				bprintf("[BootWeb] delegate env 未生效 -> bootweb 先读内核 %u 字节交回\n",
@@ -119,18 +127,37 @@ int bootweb_main(int argc, char *const argv[])
 		uint64_t t_start = get_time_ms();
 
 		/* 委托引导: 委托位 + kernel1 裸 FIT 在位 + env 确实已是委托链
-		 * (bootm 前含整区 nand read) 三者齐备才交回。U-Boot 本次开机
-		 * 已把 env 读进 RAM —— 委托链刚写入还没生效(env 写入失败/被
-		 * 外部改回/首次设置)时交回, bootm 0x8c000000 撞空地址只能落
-		 * 到 bootcmd_orig 兜底, 已装系统可能起不来; 此时 bootweb 本次
-		 * 不交回, 照旧自己整区读内核引导。env 的补写由刷写/切换引导
-		 * 方式等操作完成, 下次开机起才真正委托。 */
+		 * (启动 bootweb 前含整区 nand read) 三者齐备才交回。内核已由
+		 * U-Boot 本次开机预读到 RAM(重刷后的新内核随重启重新读取),
+		 * bootweb 不读不碰, 交回后 bootm 直接用它。U-Boot 本次开机
+		 * 已把 env 读进 RAM —— 委托链刚写入还没生效(env 写入失败/
+		 * 被外部改回/首次设置)时, 本次 bootcmd 形态未知: bootweb
+		 * 自己整区读内核到 0x8c000000 再交回 —— 新委托链交回后只
+		 * bootm 不再二次 nand read, 旧标准链也不依赖预读, 都能正确
+		 * 引导。env 的补写由刷写等操作完成, 下次开机起才纯委托。 */
 		if (bw_bootdelegate_get() && kernel1_fit_header_ok() &&
 		    uboot_env_delegate_chain_ok()) {
-			bprintf("[BootWeb] delegate: kernel1 FIT ok -> not loading, hand over to bootcmd_orig\n");
-			led_set(GPIO_LED_POWER, 1);
-			led_set(GPIO_LED_PON, 1);
-			return 0;
+			int ok;
+
+			if (mmio_r32(FIT_LOAD_ADDR) == FDT_MAGIC) {
+				bprintf("[BootWeb] delegate: kernel1 pre-read in RAM -> hand over to bootcmd\n");
+				ok = 1;
+			} else if (kernel1_load_fit_to_ram(FIT_LOAD_ADDR,
+							   &fit_sz) == 0) {
+				bprintf("[BootWeb] delegate: pre-read missing -> bootweb loaded %u bytes, hand over\n",
+					fit_sz);
+				ok = 1;
+			} else {
+				ok = 0;
+			}
+			if (ok) {
+				led_set(GPIO_LED_POWER, 1);
+				led_set(GPIO_LED_PON, 1);
+				return 0;
+			}
+			mmio_w32(FIT_LOAD_ADDR, 0U);
+			dcache_clean_range((void *)FIT_LOAD_ADDR, 64U);
+			bprintf("[BootWeb] delegate: kernel read failed -> fallback to normal boot path\n");
 		}
 
 		if (mtd8_load_fit_to_ram(FIT_LOAD_ADDR, &fit_sz) == 0) {

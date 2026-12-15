@@ -3110,26 +3110,31 @@ static int env_ensure_order_kv(const char *bcmd_kv, uint32_t bcmd_kv_len)
 	return 1;
 }
 
-/* 委托式 bootcmd: bootweb 仍在最前面运行(委托位下开机不读内核直接交回),
- * 在 bootm 0x8c000000 前插入 U-Boot 自己的 nand read —— 按内核分区固定
- * 长度整区读入再 bootm(bootm 按 FIT 头 totalsize 解析, 换内核免改 env)。
- * 读入/bootm 失败仍落 run bootcmd_orig 兜底。 */
+/* 委托式 bootcmd: bootweb 仍在最前面运行。整区读内核放在启动 bootweb
+ * **之前** —— U-Boot 先把内核分区固定长度整区读入 0x8c000000(bootm 按
+ * FIT 头 totalsize 解析, 换内核/重刷后每次开机都重新读取, 免改 env),
+ * 再启动 bootweb; bootweb 交回后直接 bootm 0x8c000000。若放在 bootweb
+ * 之后, 刷写后读取方式变化时(bootweb 按新固件从别处读入内核), 交回后
+ * 的无条件 nand read 会把 bootweb 读好的内容覆盖掉。读入/bootm 失败
+ * 仍落 run bootcmd_orig 兜底。 */
 static int build_delegate_bootcmd(char *buf, size_t sz)
 {
 #ifdef SOC_ZX279132
-	static const char HEAD[] =
-		"bootcmd=mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; bootm 0x8e000000; ";
+	static const char BW_READ[] =
+		"nand read 0x8e000000 0x1100000 0x40000; ";
 #else
-	static const char HEAD[] =
-		"bootcmd=mw.l 0x8c000000 0; nand read 0x8e000000 0x580000 0x40000; bootm 0x8e000000; ";
+	static const char BW_READ[] =
+		"nand read 0x8e000000 0x580000 0x40000; ";
 #endif
 
 	if (bsnprintf(buf, sz,
-		      "%snand read 0x8c000000 0x%08x 0x%08x; setenv bootargs; "
+		      "bootcmd=mw.l 0x8c000000 0; "
+		      "nand read 0x8c000000 0x%08x 0x%08x; %s"
+		      "bootm 0x8e000000; setenv bootargs; "
 		      "bootm 0x8c000000; run bootcmd_orig",
-		      HEAD,
 		      (unsigned)(g_kern_start_blk * NAND_BLOCK_SIZE),
-		      (unsigned)((uint32_t)g_kern_nr_blks * NAND_BLOCK_SIZE)) < 0)
+		      (unsigned)((uint32_t)g_kern_nr_blks * NAND_BLOCK_SIZE),
+		      BW_READ) < 0)
 		return -1;
 	return 0;
 }
@@ -3204,7 +3209,7 @@ int uboot_env_delegate_chain_ok(void)
 }
 
 /* 设置引导方式(持久化 zxbw bit3 + 同步 env bootcmd 形态)。
- * delegate=1: env 切为委托式(bootm 前插入整区 nand read);
+ * delegate=1: env 切为委托式(启动 bootweb 前整区读内核);
  * delegate=0: env 切回标准 bootweb 内存引导链。
  * 刷 UBI 固件/重建 UBI 成功后调 0 —— UBI 成为主引导源, 委托自动关闭。 */
 int uboot_env_apply_boot_mode(int delegate)
