@@ -45,6 +45,12 @@
 #define ZXBW_BOARD_F7610M0	0x20U
 #define ZXBW_BOARD_G7615	0x30U
 #define ZXBW_BOARD_HX5_FM1PRO	0x40U
+/* kernel read recipe tail (matches bootweb/hw.h) */
+#define ZXBW_RECIPE_MAGIC	0x5245434bU
+#define ZXBW_KREAD_NONE		0U
+#define ZXBW_KREAD_UBI_VOL	1U
+#define ZXBW_KREAD_RAW_FIT	2U
+#define ZXBW_RECIPE_CRC_LEN	16U
 
 struct board_cfg {
 	uint8_t     board_flag;
@@ -73,6 +79,12 @@ struct zxbw_state {
 	uint8_t  reserved0;
 	char     sn[32];
 	uint32_t crc32;
+	uint32_t recipe_magic;
+	uint32_t kern_start;
+	uint32_t kern_len;
+	uint8_t  kern_read_mode;
+	uint8_t  recipe_reserved[3];
+	uint32_t recipe_crc32;
 };
 
 static uint32_t crc32_ieee(const void *data, size_t len)
@@ -87,7 +99,6 @@ static uint32_t crc32_ieee(const void *data, size_t len)
 	return crc ^ 0xffffffffU;
 }
 
-#ifndef PONWRT_FIRMWARE
 static uint32_t le32_r(const uint8_t *p)
 {
 	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -101,7 +112,6 @@ static void le32_w(uint8_t *p, uint32_t v)
 	p[2] = (uint8_t)(v >> 16);
 	p[3] = (uint8_t)(v >> 24);
 }
-#endif
 
 static uint32_t be32_r(const uint8_t *p)
 {
@@ -348,6 +358,22 @@ static int is_bad_block(int fd, uint32_t off)
 	return (r > 0) ? 1 : 0;
 }
 
+/* U-Boot reads env with nand_read_skip_bad(): the live env is the FIRST good
+ * block of the region, not necessarily cfg->mtd1_env_off. Scan the 4 env
+ * blocks and return the absolute mtd offset of the first good one, or -1
+ * when every block is bad. Used by every single-block env read/write so the
+ * host tool sees exactly the same block U-Boot boots from. */
+static int find_env_good_block(int fd, const struct board_cfg *cfg)
+{
+	uint32_t i;
+	for (i = 0U; i < 4U; i++) {
+		uint32_t off = cfg->mtd1_env_off + i * MTD_BLOCK_SIZE;
+		if (!is_bad_block(fd, off))
+			return (int)off;
+	}
+	return -1;
+}
+
 static int erase_block(int fd, uint32_t off)
 {
 	struct mtd_erase_info_user ei = { off, MTD_BLOCK_SIZE };
@@ -395,6 +421,15 @@ static int load_state(int mtd6_idx, uint32_t mtd6_size, struct zxbw_state *st)
 	if (crc32_ieee(disk, offsetof(struct zxbw_state, crc32)) != disk->crc32)
 		return -1;
 	memcpy(st, disk, sizeof(*st));
+	/* kernel read recipe 独立校验, 与 bootweb 侧一致: 无效则视为未记录 */
+	if (st->recipe_magic != ZXBW_RECIPE_MAGIC ||
+	    crc32_ieee(&st->recipe_magic, ZXBW_RECIPE_CRC_LEN) != st->recipe_crc32) {
+		st->recipe_magic = 0;
+		st->kern_start = 0;
+		st->kern_len = 0;
+		st->kern_read_mode = ZXBW_KREAD_NONE;
+		st->recipe_crc32 = 0;
+	}
 	return 0;
 }
 
@@ -409,6 +444,8 @@ static int save_state(int mtd6_idx, uint32_t mtd6_size, const struct zxbw_state 
 	st.magic = ZXBW_STATE_MAGIC;
 	st.version = ZXBW_STATE_VERSION;
 	st.crc32 = crc32_ieee(&st, offsetof(struct zxbw_state, crc32));
+	st.recipe_crc32 = (st.recipe_magic == ZXBW_RECIPE_MAGIC)
+		? crc32_ieee(&st.recipe_magic, ZXBW_RECIPE_CRC_LEN) : 0U;
 	memset(pg, 0xff, sizeof(pg));
 	memcpy(pg, &st, sizeof(st));
 
@@ -566,6 +603,264 @@ static const char *mode_str(uint32_t m)
 	return "owrt";
 }
 
+/* ---- Generic U-Boot env read/write (host side, /dev/mtdN) ---- */
+struct ctl_kv { char key[64]; char val[1024]; };
+
+/* Parse the env block into kvs[]. Returns count or -1 on CRC/format error. */
+static int ctl_env_parse(const uint8_t *blk, struct ctl_kv *kvs, int max)
+{
+	uint32_t stored = le32_r(blk), calc = crc32_ieee(blk + 4, MTD1_ENV_SIZE - 4);
+	const char *p, *end;
+	int n = 0;
+	if (stored != calc) return -1;
+	p = (const char *)(blk + 4);
+	end = (const char *)(blk + MTD1_ENV_SIZE);
+	while (p < end && *p && (uint8_t)*p != 0xffU && n < max) {
+		const char *eq = strchr(p, '=');
+		size_t slen = strlen(p), klen;
+		if (eq && eq > p && (size_t)(eq - p) < sizeof(kvs[n].key)) {
+			klen = (size_t)(eq - p);
+			memcpy(kvs[n].key, p, klen); kvs[n].key[klen] = '\0';
+			snprintf(kvs[n].val, sizeof(kvs[n].val), "%s", eq + 1);
+			n++;
+		}
+		p += slen + 1;
+	}
+	return n;
+}
+
+/* Rebuild an env block from kvs[], forcing ".flags" last. Returns 0 or -1. */
+static int ctl_env_build(uint8_t *blk, const struct ctl_kv *kvs, int n,
+			 const struct board_cfg *cfg)
+{
+	size_t off = 4;
+	int i, flags = -1;
+	memset(blk, 0xff, MTD1_ENV_SIZE);
+	for (i = 0; i < n; i++) {
+		if (strcmp(kvs[i].key, ".flags") == 0) { flags = i; continue; }
+		off += (size_t)snprintf((char *)(blk + off), MTD1_ENV_SIZE - off,
+					"%s=%s", kvs[i].key, kvs[i].val) + 1;
+		if (off + 1 >= MTD1_ENV_SIZE) return -1;
+	}
+	if (flags >= 0)
+		off += (size_t)snprintf((char *)(blk + off), MTD1_ENV_SIZE - off,
+					".flags=%s", kvs[flags].val) + 1;
+	blk[off] = '\0';
+	le32_w(blk, crc32_ieee(blk + 4, MTD1_ENV_SIZE - 4));
+	(void)cfg;
+	return 0;
+}
+
+/* Read the live env block (first good of the 4 spares) into blk. */
+static int ctl_env_read(int mtd1_idx, const struct board_cfg *cfg, uint8_t *blk)
+{
+	int fd = open("/dev/mtd1", O_RDONLY);
+	int rc;
+	if (fd < 0) {
+		/* fall back to /dev/mtd<mtd1_idx> naming */
+		char path[32];
+		snprintf(path, sizeof(path), "/dev/mtd%d", mtd1_idx);
+		fd = open(path, O_RDONLY);
+	}
+	if (fd < 0) { perror("open mtd1"); return -1; }
+	{
+		int env_off = find_env_good_block(fd, cfg);
+		if (env_off < 0) {
+			fprintf(stderr, "Error: no good U-Boot env block in the 4-block region\n");
+			close(fd);
+			return -1;
+		}
+		rc = read_exact(fd, (off_t)env_off, blk, MTD1_ENV_SIZE);
+	}
+	close(fd);
+	return rc;
+}
+
+static int ctl_all_ff(const uint8_t *p, size_t n)
+{
+	size_t i;
+	for (i = 0; i < n; i++) if (p[i] != 0xffU) return 0;
+	return 1;
+}
+
+/* Export/import the whole 512 KiB env region in skipnand order, matching
+ * U-Boot nand_read_skip_bad: good blocks are compacted from image block 0,
+ * bad blocks take no slot, tail padded 0xff. The active env lands in image
+ * block 0 and restores to the first good block on any chip. */
+static int ctl_env_image(int mtd1_idx, const struct board_cfg *cfg,
+			 const char *sub, const char *path)
+{
+	static uint8_t img[4U * MTD1_ENV_SIZE];
+	char dev[32];
+	uint32_t i, o = 0U, in = 0U, valid = 0U, written = 0U, skipped = 0U;
+	int fd, rc = 1;
+
+	snprintf(dev, sizeof(dev), "/dev/mtd%d", mtd1_idx);
+	if (strcmp(sub, "export-image") == 0) {
+		memset(img, 0xff, sizeof(img));
+		fd = open(dev, O_RDONLY);
+		if (fd < 0) { perror("open mtd1"); return 1; }
+		for (i = 0U; i < 4U; i++) {
+			uint32_t off = cfg->mtd1_env_off + i * MTD_BLOCK_SIZE;
+			if (is_bad_block(fd, off)) continue;
+			if (read_exact(fd, (off_t)off, img + (size_t)o * MTD_BLOCK_SIZE,
+				       MTD_BLOCK_SIZE) != 0) {
+				fprintf(stderr, "Error: read env block at 0x%x failed\n", off);
+				goto out;
+			}
+			o++;
+		}
+		close(fd);
+		{
+			FILE *fp = fopen(path, "wb");
+			if (!fp) { perror("fopen image for write"); return 1; }
+			if (fwrite(img, 1, sizeof(img), fp) != sizeof(img)) {
+				fprintf(stderr, "Error: short image write\n"); fclose(fp); return 1;
+			}
+			fclose(fp);
+		}
+		printf("[OK] env image exported: %u good blocks, %u bad skipped -> %s\n",
+		       o, 4U - o, path);
+		return 0;
+	}
+
+	if (strcmp(sub, "import-image") == 0) {
+		FILE *fp;
+		fp = fopen(path, "rb");
+		if (!fp) { perror("fopen image for read"); return 1; }
+		rc = (int)fread(img, 1, sizeof(img), fp);
+		fclose(fp);
+		if (rc != (int)sizeof(img)) {
+			fprintf(stderr, "Error: image must be exactly %u bytes, got %d\n",
+				(unsigned)sizeof(img), rc);
+			return 1;
+		}
+		for (i = 0U; i < 4U; i++) {
+			const uint8_t *b = img + (size_t)i * MTD_BLOCK_SIZE;
+			if (ctl_all_ff(b, MTD_BLOCK_SIZE)) continue;
+			if (le32_r(b) == crc32_ieee(b + 4, MTD_BLOCK_SIZE - 4U)) valid++;
+		}
+		if (!valid) {
+			fprintf(stderr, "Error: no CRC-valid env block in image, refusing\n");
+			return 1;
+		}
+		fd = open(dev, O_WRONLY);
+		if (fd < 0) { perror("open mtd1 for write"); return 1; }
+		rc = 1;
+		for (i = 0U; i < 4U; i++) {
+			uint32_t off = cfg->mtd1_env_off + i * MTD_BLOCK_SIZE;
+			const uint8_t *blk_in;
+			if (is_bad_block(fd, off)) { skipped++; continue; }
+			blk_in = img + (size_t)in * MTD_BLOCK_SIZE;
+			in++;
+			if (erase_block(fd, off) != 0) {
+				fprintf(stderr, "Error: erase env block at 0x%x failed\n", off);
+				goto out;
+			}
+			if (ctl_all_ff(blk_in, MTD_BLOCK_SIZE)) continue;
+			if (write_exact(fd, (off_t)off, blk_in, MTD_BLOCK_SIZE) != 0) {
+				fprintf(stderr, "Error: write env block at 0x%x failed\n", off);
+				goto out;
+			}
+			{
+				static uint8_t verify[MTD_BLOCK_SIZE];
+				if (read_exact(fd, (off_t)off, verify, MTD_BLOCK_SIZE) != 0 ||
+				    memcmp(verify, blk_in, MTD_BLOCK_SIZE) != 0) {
+					fprintf(stderr, "Error: verify env block at 0x%x failed\n", off);
+					goto out;
+				}
+			}
+			written++;
+		}
+		close(fd);
+		printf("[OK] env image imported: %u good blocks written, %u bad skipped\n",
+		       written, skipped);
+		return 0;
+	}
+	return 1;
+out:
+	close(fd);
+	return rc;
+}
+
+static int cmd_env(int argc, char **argv, int mtd1_idx, const struct board_cfg *cfg)
+{
+	static uint8_t blk[MTD1_ENV_SIZE];
+	static struct ctl_kv kvs[96];
+	int n, i, rc;
+	const char *sub;
+
+	if (argc < 3) {
+		fprintf(stderr, "Usage: %s env <get [key]|set <key> <value>|list|export-image <file>|import-image <file>>\n", argv[0]);
+		return 1;
+	}
+	sub = argv[2];
+	if (strcmp(sub, "export-image") == 0 || strcmp(sub, "import-image") == 0) {
+		if (argc < 4) {
+			fprintf(stderr, "Usage: %s env %s <file>\n", argv[0], sub);
+			return 1;
+		}
+		return ctl_env_image(mtd1_idx, cfg, sub, argv[3]);
+	}
+	if (ctl_env_read(mtd1_idx, cfg, blk) != 0) {
+		fprintf(stderr, "Error: failed to read env block\n"); return 1;
+	}
+	n = ctl_env_parse(blk, kvs, 96);
+	if (n < 0) {
+		fprintf(stderr, "Error: env CRC mismatch, refusing to use block\n"); return 1;
+	}
+
+	if (strcmp(sub, "list") == 0) {
+		for (i = 0; i < n; i++) printf("%s=%s\n", kvs[i].key, kvs[i].val);
+		return 0;
+	}
+	if (strcmp(sub, "get") == 0) {
+		const char *key = (argc >= 4) ? argv[3] : NULL;
+		if (!key) { for (i = 0; i < n; i++) printf("%s=%s\n", kvs[i].key, kvs[i].val); return 0; }
+		for (i = 0; i < n; i++)
+			if (strcmp(kvs[i].key, key) == 0) { printf("%s\n", kvs[i].val); return 0; }
+		return 1; /* absent */
+	}
+	if (strcmp(sub, "set") == 0) {
+		int found = -1, fd;
+		char path[32];
+		if (argc < 5) {
+			fprintf(stderr, "Usage: %s env set <key> <value>\n", argv[0]); return 1;
+		}
+		for (i = 0; i < n; i++) if (strcmp(kvs[i].key, argv[3]) == 0) { found = i; break; }
+		if (found >= 0)
+			snprintf(kvs[found].val, sizeof(kvs[found].val), "%s", argv[4]);
+		else if (n < 96) {
+			snprintf(kvs[n].key, sizeof(kvs[n].key), "%s", argv[3]);
+			snprintf(kvs[n].val, sizeof(kvs[n].val), "%s", argv[4]);
+			n++;
+		} else { fprintf(stderr, "Error: env full\n"); return 1; }
+		if (ctl_env_build(blk, kvs, n, cfg) != 0) {
+			fprintf(stderr, "Error: env overflow\n"); return 1;
+		}
+		snprintf(path, sizeof(path), "/dev/mtd%d", mtd1_idx);
+		fd = open(path, O_RDWR);
+		if (fd < 0) { perror("open mtd1 for write"); return 1; }
+		{
+			int env_off = find_env_good_block(fd, cfg);
+			if (env_off < 0) {
+				fprintf(stderr, "Error: no good U-Boot env block to write\n");
+				close(fd);
+				return 1;
+			}
+			rc = erase_block(fd, (uint32_t)env_off);
+			if (rc == 0)
+				rc = write_exact(fd, (off_t)env_off, blk, MTD1_ENV_SIZE);
+			printf("[OK] env set %s (first good block 0x%x, CRC recomputed)\n", argv[3], env_off);
+		}
+		close(fd);
+		if (rc != 0) { fprintf(stderr, "Error: env write failed\n"); return 1; }
+		return 0;
+	}
+	fprintf(stderr, "Unknown env subcommand '%s'\n", sub);
+	return 1;
+}
+
 static int cmd_status(int mtd6_idx, const struct board_cfg *cfg)
 {
 	struct zxbw_state st;
@@ -574,6 +869,41 @@ static int cmd_status(int mtd6_idx, const struct board_cfg *cfg)
 
 	printf("boot_mode: %s\n", st_ok ? mode_str(st.mode) : "owrt (default)");
 	printf("bootweb: %s (mtd%d)\n", bw_ok ? "installed" : "not_installed", mtd6_idx);
+	if (st_ok && st.recipe_magic == ZXBW_RECIPE_MAGIC) {
+		const char *km = st.kern_read_mode == ZXBW_KREAD_RAW_FIT ? "rawfit" :
+				 (st.kern_read_mode == ZXBW_KREAD_UBI_VOL ? "ubi" : "none");
+		printf("kernel_read: %s @ 0x%08x +0x%x\n", km,
+		       (unsigned)st.kern_start, (unsigned)st.kern_len);
+	} else {
+		printf("kernel_read: probe (no recipe)\n");
+	}
+	return 0;
+}
+
+/* Full saved-state dump: all zxbw_state fields + kernel recipe. */
+static int cmd_state(int mtd6_idx, const struct board_cfg *cfg)
+{
+	struct zxbw_state st;
+	int st_ok = (load_state(mtd6_idx, cfg->mtd6_size, &st) == 0);
+	if (!st_ok) { printf("state: INVALID / not saved\n"); return 1; }
+	printf("state_valid   : yes\n");
+	printf("mode          : %u (%s)\n", (unsigned)st.mode, mode_str(st.mode));
+	printf("mac           : %02x:%02x:%02x:%02x:%02x:%02x (%s)\n",
+	       st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5],
+	       st.mac_valid ? "valid" : "invalid");
+	printf("sn            : %s\n", st.sn);
+	printf("reserved0     : 0x%02x (delegate=%s, layout_lock=%u)\n",
+	       (unsigned)st.reserved0,
+	       (st.reserved0 & 0x08U) ? "on" : "off",
+	       (unsigned)((st.reserved0 & 0x06U) >> 1));
+	if (st.recipe_magic == ZXBW_RECIPE_MAGIC) {
+		const char *km = st.kern_read_mode == ZXBW_KREAD_RAW_FIT ? "rawfit" :
+				 (st.kern_read_mode == ZXBW_KREAD_UBI_VOL ? "ubi" : "none");
+		printf("kernel_read   : %s @ 0x%08x +0x%x\n", km,
+		       (unsigned)st.kern_start, (unsigned)st.kern_len);
+	} else {
+		printf("kernel_read   : probe (no recipe)\n");
+	}
 	return 0;
 }
 
@@ -1024,9 +1354,13 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 		free(mtd1_post);
 		return 1;
 	}
-	if (is_bad_block(fd1, cfg->mtd1_env_off)) {
-		fprintf(stderr, "Error: %s env block @ 0x%x is marked bad!\n",
-			dev1, cfg->mtd1_env_off);
+	/* Live env is the first good block (U-Boot nand_read_skip_bad semantics).
+	 * The code-area CRC boundary below still uses cfg->mtd1_env_off: that is
+	 * the fixed line where the U-Boot code region ends and the env region
+	 * begins, independent of which env spare block is currently good. */
+	int env_off = find_env_good_block(fd1, cfg);
+	if (env_off < 0) {
+		fprintf(stderr, "Error: %s has no good U-Boot env block!\n", dev1);
 		close(fd1);
 		free(mtd1_buf);
 		free(mtd1_post);
@@ -1068,17 +1402,18 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 	}
 	printf("[OK] Initialized ZXBW state in %s (mode=bootweb).\n", dev6);
 
-	/* 4. Update ONLY env block and verify code area before env_off is untouched */
+	/* 4. Update ONLY the live (first good) env block; verify code area is
+	 * untouched. read the block from its good-block offset in the mtd1 image. */
 	uint8_t new_env[MTD1_ENV_SIZE];
-	memcpy(new_env, mtd1_buf + cfg->mtd1_env_off, MTD1_ENV_SIZE);
+	memcpy(new_env, mtd1_buf + env_off, MTD1_ENV_SIZE);
 	if (update_env_block(new_env, cfg) != 0) {
 		close(fd1);
 		free(mtd1_buf);
 		free(mtd1_post);
 		return 1;
 	}
-	if (erase_block(fd1, cfg->mtd1_env_off) != 0 ||
-	    write_exact(fd1, (off_t)cfg->mtd1_env_off, new_env, MTD1_ENV_SIZE) != 0 ||
+	if (erase_block(fd1, (uint32_t)env_off) != 0 ||
+	    write_exact(fd1, (off_t)env_off, new_env, MTD1_ENV_SIZE) != 0 ||
 	    read_exact(fd1, 0, mtd1_post, cfg->mtd1_size) != 0) {
 		fprintf(stderr, "Error: failed updating env block in %s!\n", dev1);
 		close(fd1);
@@ -1096,8 +1431,8 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 			dev1, pre_code_crc, post_code_crc);
 		return 1;
 	}
-	printf("[OK] Updated U-Boot env (%s+0x%x) with .flags=bootcmd:sr; code CRC=0x%08x intact.\n",
-	       dev1, cfg->mtd1_env_off, post_code_crc);
+	printf("[OK] Updated U-Boot env (%s+0x%x, first good block) with .flags=bootcmd:sr; code CRC=0x%08x intact.\n",
+	       dev1, env_off, post_code_crc);
 
 	/* 5. Remove legacy dual-system / oem-kboot artifacts if present */
 	struct stat st_apps;
@@ -1220,6 +1555,12 @@ int main(int argc, char **argv)
 	    strcmp(argv[1], "oem") == 0)
 		return cmd_mode(mtd6_idx, argv[1], &cfg);
 
+	if (strcmp(argv[1], "state") == 0)
+		return cmd_state(mtd6_idx, &cfg);
+
+	if (strcmp(argv[1], "env") == 0)
+		return cmd_env(argc, argv, mtd1_idx, &cfg);
+
 #ifndef PONWRT_FIRMWARE
 	if (strcmp(argv[1], "install") == 0) {
 		if (argc < 3) {
@@ -1240,11 +1581,11 @@ int main(int argc, char **argv)
 
 #ifdef PONWRT_FIRMWARE
 	fprintf(stderr,
-		"Usage: %s {status|mode <owrt|bootweb|oem>|owrt|bootweb|oem|update-bootweb <bootweb.uImage>}\n",
+		"Usage: %s {status|state|mode <owrt|bootweb|oem>|owrt|bootweb|oem|env <get [key]|set <key> <value>|list|export-image <file>|import-image <file>>|update-bootweb <bootweb.uImage>}\n",
 		argv[0]);
 #else
 	fprintf(stderr,
-		"Usage: %s {status|mode <owrt|bootweb|oem>|install <bootweb.uImage>|update-bootweb <bootweb.uImage>}\n",
+		"Usage: %s {status|state|mode <owrt|bootweb|oem>|install <bootweb.uImage>|env <get [key]|set <key> <value>|list|export-image <file>|import-image <file>>|update-bootweb <bootweb.uImage>}\n",
 		argv[0]);
 #endif
 	return 1;

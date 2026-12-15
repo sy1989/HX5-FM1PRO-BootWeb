@@ -4,6 +4,7 @@ function setHidden(id,on){var e=$(id);if(!e)return;e.hidden=!!on;if(on)e.classLi
 function logLine(msg){var e=$('logs');if(!e)return;e.hidden=false;var t=new Date().toTimeString().slice(0,8);e.textContent+='['+t+'] '+msg+'\n';e.scrollTop=e.scrollHeight;}
 function getJSON(path){return fetch(path,{cache:'no-store'}).then(function(r){if(!r.ok)throw Error('HTTP '+r.status);return r.json();});}
 function postJSON(path){return fetch(path,{method:'POST'}).then(function(r){return r.json().catch(function(){return {ok:false,msg:'HTTP '+r.status};});});}
+function postText(path,text){return fetch(path,{method:'POST',headers:{'Content-Type':'text/plain; charset=utf-8'},body:text}).then(function(r){return r.json().catch(function(){return {ok:false,msg:'HTTP '+r.status};});});}
 function postFile(path,file,onProgress){
   return new Promise(function(resolve,reject){
     var xhr=new XMLHttpRequest();xhr.open('POST',path,true);
@@ -18,7 +19,7 @@ function postFile(path,file,onProgress){
 }
 function setProgress(bar,ratio){if(bar)bar.value=Math.round(ratio*100);}
 function busy(on){
-  var ids=['boot','reboot','sysFullGo','upgrade','bootOem','restoreOem'];
+  var ids=['boot','reboot','sysFullGo','sysClrGo','upgrade','bootOem','restoreOem'];
   for(var i=0;i<ids.length;i++){var e=$(ids[i]);if(e)e.disabled=on;}
   for(var el of document.querySelectorAll('.hx-restore-btn'))el.disabled=on;
 }

@@ -60,6 +60,16 @@ int zxbw_load_state(struct zxbw_state *st)
 		bw_memcpy(st, disk, sizeof(*st));
 		if (st->mode > ZXBW_MODE_BOOTWEB)
 			st->mode = ZXBW_MODE_OWRT;
+		/* kernel read recipe 独立校验: magic + CRC 不符则视为未记录,
+		 * 让引导回退到探测路径(也兼容没有该尾部的 v1 老状态)。 */
+		if (st->recipe_magic != ZXBW_RECIPE_MAGIC ||
+		    crc32_ieee(&st->recipe_magic, ZXBW_RECIPE_CRC_LEN) != st->recipe_crc32) {
+			st->recipe_magic = 0;
+			st->kern_start = 0;
+			st->kern_len = 0;
+			st->kern_read_mode = ZXBW_KREAD_NONE;
+			st->recipe_crc32 = 0;
+		}
 	}
 	return 0;
 }
@@ -77,6 +87,9 @@ int zxbw_save_state(const struct zxbw_state *st_in)
 	st.magic = ZXBW_STATE_MAGIC;
 	st.version = ZXBW_STATE_VERSION;
 	st.crc32 = crc32_ieee(&st, offsetof(struct zxbw_state, crc32));
+	/* recipe CRC 只覆盖 recipe 尾部, 与主状态位(mode/flags)解耦 */
+	st.recipe_crc32 = (st.recipe_magic == ZXBW_RECIPE_MAGIC)
+		? crc32_ieee(&st.recipe_magic, ZXBW_RECIPE_CRC_LEN) : 0U;
 
 	bw_memset(pg, 0xff, sizeof(pg));
 	bw_memcpy(pg, &st, sizeof(st));
@@ -93,6 +106,32 @@ int zxbw_save_state(const struct zxbw_state *st_in)
 	if (bw_memcmp(pg, &st, sizeof(st)) != 0)
 		return -1;
 	return 0;
+}
+
+/* 刷写成功后固化内核读法到 zxbw_state (类型 + 字节地址/长度)。
+ * start/len 为内核实际落点: RAW_FIT=kernel1 裸分区, UBI_VOL=统一 UBI 区。
+ * load-modify-save, 保留 mode/mac/sn/委托位等其它字段; 失败仅告警不阻断刷写。 */
+static void zxbw_record_kernel_recipe(uint8_t mode, uint32_t start, uint32_t len)
+{
+	struct zxbw_state st;
+
+	if (start % NAND_BLOCK_SIZE != 0U || len == 0U ||
+	    len % NAND_BLOCK_SIZE != 0U)
+		return;
+	/* 读不到现有 state 就不记录: 绝不用空结构覆盖, 以免丢失 mac/sn/mode */
+	if (zxbw_load_state(&st) != 0)
+		return;
+	st.recipe_magic = ZXBW_RECIPE_MAGIC;
+	st.kern_start = start;
+	st.kern_len = len;
+	st.kern_read_mode = mode;
+	st.recipe_reserved[0] = st.recipe_reserved[1] = st.recipe_reserved[2] = 0U;
+	if (zxbw_save_state(&st) == 0)
+		bprintf("[BootWeb] kernel recipe saved: %s @ 0x%08x +0x%x\n",
+			mode == ZXBW_KREAD_RAW_FIT ? "rawfit" : "ubi",
+			(unsigned)start, (unsigned)len);
+	else
+		bprintf("[BootWeb] WARN: failed to save kernel recipe\n");
 }
 
 static int parse_hex_byte(const char *s, uint8_t *out)
@@ -164,9 +203,18 @@ static int read_ptag_identity(uint8_t mac[6], int *mac_ok, char sn[32])
 static int read_uboot_ethaddr(uint8_t mac[6])
 {
 	static uint8_t env_pg[NAND_PAGE_SIZE];
-	uint32_t env_blk = MTD1_ENV_START_BLK;
+	uint32_t env_blk;
 	uint32_t pg;
 	int i;
+
+	/* U-Boot reads env via nand_read_skip_bad(): the live block is the first
+	 * good one in the env region, not necessarily the fixed start block. */
+	for (env_blk = MTD1_ENV_START_BLK;
+	     env_blk < MTD1_ENV_START_BLK + MTD1_ENV_NR_BLKS; env_blk++)
+		if (!nand_block_is_bad(env_blk))
+			break;
+	if (env_blk >= MTD1_ENV_START_BLK + MTD1_ENV_NR_BLKS)
+		return -1;
 
 	/* Scan first 4 pages of U-Boot env block for "ethaddr=xx:xx:xx:xx:xx:xx" */
 	for (pg = 0; pg < 4; pg++) {
@@ -1863,6 +1911,78 @@ int ubi_reuse_write(const uint8_t *kern, size_t kern_len,
 	return 0;
 }
 
+/* ---------- 清空配置（clear overlay / factoryreset 等价） ----------
+ * 只把 rootfs_data 卷已映射的 LEB 擦成空闲块：擦除后写一个干净 EC 头
+ * （沿用 image_seq、EC 计数 +1，不带 VID），交回 UBI 空闲池。kernel、
+ * rootfs、layout 卷表、fastmap 与本就空闲的 PEB 一个都不碰，卷表也不重写。
+ * 卷记录 reserved_pebs 保持不变，内核下次读写挂载发现空动态卷会重建 UBIFS，
+ * 等价于系统里的 factoryreset —— 但只擦 overlay 实际用过的几十块，不重建
+ * 整个 193 MiB UBI 区。与 350 的 bw_sg350h_clear_overlay 同一套语义。 */
+int ubi_clear_overlay(uint32_t *freed, char *msg_buf, size_t msg_sz)
+{
+	static uint8_t pg[NAND_PAGE_SIZE];
+	struct ubi_vol_table vt;
+	uint32_t i, freed_cnt = 0;
+
+	if (freed)
+		*freed = 0;
+	if (ubi_scan_vols(&vt, msg_buf, msg_sz) != 0)
+		return -1;
+	if (!vt.have_data) {
+		bsnprintf(msg_buf, msg_sz,
+			  "UBI 卷表没有 rootfs_data 卷：不是 OpenWrt 系统，拒绝清空");
+		return -1;
+	}
+
+	for (i = 0; i < g_ubi_nr_blks; i++) {
+		uint32_t blk = g_ubi_start_blk + i;
+		uint64_t ec = 1ULL;
+
+		if (is_part_block_bad(i))
+			continue;
+		/* 只处理 rootfs_data 已映射的 PEB（VID 头 vol_id == data_id）。
+		 * 卷表(layout)、kernel、rootfs、空闲块、未知卷一律跳过。 */
+		if (g_vid_vol[i] != vt.data_id)
+			continue;
+
+		if (nand_read_page(blk, 0, pg) == 0 &&
+		    parse_ec_hdr(pg, &ec, NULL) == 0)
+			ec += 1ULL;
+
+		if (nand_erase_block(blk) != 0) {
+			ubi_invalidate_cache();
+			bsnprintf(msg_buf, msg_sz, "清空 overlay 失败：擦除块 %u 出错", blk);
+			return -1;
+		}
+		/* 写回干净 EC 头，不带 VID → UBI attach 后此 PEB 为空闲块。 */
+		build_clean_ec_page(pg, ec, vt.image_seq);
+		if (nand_write_page(blk, 0, pg) != 0) {
+			ubi_invalidate_cache();
+			bsnprintf(msg_buf, msg_sz, "清空 overlay 失败：写 EC 块 %u 出错", blk);
+			return -1;
+		}
+		freed_cnt++;
+		if ((freed_cnt & 15U) == 0U)
+			led_set(GPIO_LED_WAN, (freed_cnt >> 4) & 1U);
+	}
+	led_set(GPIO_LED_WAN, 1);
+
+	/* 本函数从不写卷表，复扫确认它仍完整可读，避免误报成功。 */
+	if (ubi_scan_vols(&vt, msg_buf, msg_sz) != 0) {
+		bsnprintf(msg_buf, msg_sz, "清空 overlay 后卷表读取失败，请检查设备");
+		return -1;
+	}
+	ubi_invalidate_cache();
+	bprintf("[BootWeb] Clear overlay: freed %u rootfs_data PEBs (vol_id %u)\n",
+		freed_cnt, vt.data_id);
+	bsnprintf(msg_buf, msg_sz,
+		  "已清空 overlay：释放 %u 个块；配置恢复默认，重启后由内核重建空 overlay",
+		  freed_cnt);
+	if (freed)
+		*freed = freed_cnt;
+	return 0;
+}
+
 static int flash_raw_ubi_to_part(const uint8_t *ubi, size_t ubi_len,
 				 char *msg_buf, size_t msg_sz)
 {
@@ -2438,8 +2558,8 @@ int fw_probe_image(const uint8_t *img, size_t img_len,
 	return -1;
 }
 
-int mtd8_flash_image(const uint8_t *img, size_t img_len, int reuse,
-		     char *msg_buf, size_t msg_sz)
+static int mtd8_flash_image_inner(const uint8_t *img, size_t img_len, int reuse,
+				  char *msg_buf, size_t msg_sz)
 {
 	int ubi_ready = 0;
 
@@ -2642,6 +2762,33 @@ int mtd8_flash_image(const uint8_t *img, size_t img_len, int reuse,
 	bsnprintf(msg_buf, msg_sz,
 		  "不支持的固件格式：可识别 factory-ubi.bin（UBI#）、sysupgrade.tar、kernel+UBI 组合包（FIT + UBI#）");
 	return -1;
+}
+
+/* 刷写入口: 先探测固件类型, 写入成功后固化内核读法到 zxbw_state。
+ * 独立 kernel 分区(combo/裸FIT)记 RAW_FIT + kernel 区地址长度;
+ * 内核在 UBI 卷内(factory-ubi / FIT+squash 合成)记 UBI_VOL + UBI 区地址长度。
+ * 地址长度取刷写后已生效的运行时布局(DTB 声明已在此前 apply), 单位为字节。 */
+int mtd8_flash_image(const uint8_t *img, size_t img_len, int reuse,
+		     char *msg_buf, size_t msg_sz)
+{
+	struct fw_probe pr;
+	int has_kpart, rc;
+
+	has_kpart = (fw_probe_image(img, img_len, &pr, msg_buf, msg_sz) == 0 &&
+		     pr.has_kernel_part);
+	rc = mtd8_flash_image_inner(img, img_len, reuse, msg_buf, msg_sz);
+	if (rc != 0)
+		return rc;
+
+	if (has_kpart)
+		zxbw_record_kernel_recipe(ZXBW_KREAD_RAW_FIT,
+			(uint32_t)(g_kern_start_blk * NAND_BLOCK_SIZE),
+			(uint32_t)(g_kern_nr_blks * NAND_BLOCK_SIZE));
+	else
+		zxbw_record_kernel_recipe(ZXBW_KREAD_UBI_VOL,
+			(uint32_t)(g_ubi_start_blk * NAND_BLOCK_SIZE),
+			(uint32_t)(g_ubi_nr_blks * NAND_BLOCK_SIZE));
+	return 0;
 }
 
 /* ---------- BootWeb self-update (with 8 strict uImage safety checks) ---------- */
@@ -2890,6 +3037,391 @@ static int write_verified_env_block(uint32_t env_blk, uint8_t *env_buf, uint32_t
 		}
 	}
 	return (int)npages;
+}
+
+/* ---- Generic, bounded U-Boot env access --------------------------------
+ * All helpers share s_env_buf/s_env_new (single-threaded bare metal). Every
+ * mutation refuses an env block whose CRC does not verify, keeps the
+ * ".flags=bootcmd:sr" guard by always rewriting it LAST (after bootcmd), and
+ * calls write_verified_env_block() which erases/writes page-by-page and reads
+ * every page back before returning success. */
+#define ENV_MAX_ENTRIES	128U
+
+/* Number of the first good env block, or -1 if none is usable. */
+static int env_live_block(void)
+{
+	uint32_t env_blk;
+	for (env_blk = MTD1_ENV_START_BLK;
+	     env_blk < MTD1_ENV_START_BLK + MTD1_ENV_NR_BLKS; env_blk++)
+		if (!nand_block_is_bad(env_blk))
+			return (int)env_blk;
+	return -1;
+}
+
+/* Load the live env block into s_env_buf, verify its CRC, and parse the
+ * NUL-separated key=value pairs into ent_off/ent_len. Returns 0 on success
+ * (also sets *n), or -1 on any read/CRC/format failure. */
+static int env_load_live(uint32_t ent_off[], uint32_t ent_len[], int *n)
+{
+	uint32_t p, off, stored_crc, calc_crc;
+	int cnt = 0, blk = env_live_block();
+
+	if (blk < 0)
+		return -1;
+	for (p = 0; p < NAND_PAGES_PER_BLK; p++)
+		if (nand_read_page((uint32_t)blk, p, s_env_buf + p * NAND_PAGE_SIZE) != 0)
+			return -1;
+	stored_crc = le32_r(s_env_buf);
+	calc_crc = crc32_ieee(s_env_buf + 4, NAND_BLOCK_SIZE - 4U);
+	if (stored_crc != calc_crc)
+		return -1;
+
+	off = 4U;
+	while (off < NAND_BLOCK_SIZE && s_env_buf[off] != 0U &&
+	       s_env_buf[off] != 0xffU && cnt < (int)ENV_MAX_ENTRIES) {
+		uint32_t end = off;
+		while (end < NAND_BLOCK_SIZE && s_env_buf[end] != 0U)
+			end++;
+		if (end >= NAND_BLOCK_SIZE)
+			return -1;
+		ent_off[cnt] = off;
+		ent_len[cnt] = end - off;
+		cnt++;
+		off = end + 1U;
+	}
+	*n = cnt;
+	return 0;
+}
+
+/* Key length of a NUL-terminated "key=value" string, or -1 if no '='. */
+static int env_item_keylen(const char *kv)
+{
+	int i = 0;
+	while (kv[i] && kv[i] != '=' && i < 64)
+		i++;
+	return (kv[i] == '=') ? i : -1;
+}
+
+static int env_key_valid(const char *key, uint32_t klen)
+{
+	uint32_t i;
+	if (klen == 0U || klen > 31U)
+		return 0;
+	for (i = 0; i < klen; i++) {
+		char c = key[i];
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		      (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'))
+			return 0;
+	}
+	return 1;
+}
+
+static int env_value_valid(const char *val, uint32_t vlen)
+{
+	uint32_t i;
+	if (vlen > ZXBW_ENV_VALUE_MAX)
+		return 0;
+	for (i = 0; i < vlen; i++) {
+		unsigned char c = (unsigned char)val[i];
+		if (c < 0x20U || c > 0x7eU)
+			return 0;
+	}
+	return 1;
+}
+
+int zxbw_env_crc_ok(void)
+{
+	uint32_t p, stored_crc, calc_crc;
+	int blk = env_live_block();
+
+	if (blk < 0)
+		return 0;
+	for (p = 0; p < NAND_PAGES_PER_BLK; p++)
+		if (nand_read_page((uint32_t)blk, p, s_env_buf + p * NAND_PAGE_SIZE) != 0)
+			return 0;
+	stored_crc = le32_r(s_env_buf);
+	calc_crc = crc32_ieee(s_env_buf + 4, NAND_BLOCK_SIZE - 4U);
+	return (stored_crc == calc_crc) ? 1 : 0;
+}
+
+int zxbw_env_get(const char *key, char *out, size_t out_sz)
+{
+	uint32_t ent_off[ENV_MAX_ENTRIES], ent_len[ENV_MAX_ENTRIES];
+	int n, i, klen = (int)bw_strlen(key);
+
+	out[0] = '\0';
+	if (!key || klen <= 0 || klen > 31 || !out_sz)
+		return -1;
+	if (env_load_live(ent_off, ent_len, &n) < 0)
+		return -1;
+	for (i = 0; i < n; i++) {
+		const char *kv = (const char *)&s_env_buf[ent_off[i]];
+		if ((int)ent_len[i] > klen && kv[klen] == '=' &&
+		    bw_memcmp(kv, key, (uint32_t)klen) == 0) {
+			uint32_t vlen = ent_len[i] - (uint32_t)klen - 1U;
+			if (vlen >= out_sz)
+				vlen = (uint32_t)out_sz - 1U;
+			bw_memcpy(out, kv + klen + 1U, vlen);
+			out[vlen] = '\0';
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/* Rebuild the env image from an array of NUL-terminated "key=value" strings
+ * into s_env_new. Any ".flags" item is written LAST so it follows bootcmd
+ * (U-Boot env_import must create bootcmd before the .flags marker). Then the
+ * image is written and read back by write_verified_env_block(). */
+static int env_write_items(char *const items[], int n_items, char *msg, size_t msg_sz)
+{
+	uint32_t dst_off;
+	int i, blk = env_live_block(), npages;
+
+	if (blk < 0) {
+		if (msg) bsnprintf(msg, msg_sz, "没有可用的 U-Boot env 块");
+		return -1;
+	}
+	bw_memset(s_env_new, 0xff, NAND_BLOCK_SIZE);
+	dst_off = 4U;
+	/* First pass: every entry except ".flags". */
+	for (i = 0; i < n_items; i++) {
+		int kl = env_item_keylen(items[i]);
+		if (kl == 7 && bw_memcmp(items[i], ".flags", 7) == 0)
+			continue;
+		if (env_append_pair(s_env_new, &dst_off, NULL, 0, items[i],
+				    (uint32_t)bw_strlen(items[i])) != 0) {
+			if (msg) bsnprintf(msg, msg_sz, "env 空间不足，无法写入");
+			return -1;
+		}
+	}
+	/* Second pass: ".flags" always last, after bootcmd. */
+	for (i = 0; i < n_items; i++) {
+		int kl = env_item_keylen(items[i]);
+		if (kl == 7 && bw_memcmp(items[i], ".flags", 7) == 0 &&
+		    env_append_pair(s_env_new, &dst_off, NULL, 0, items[i],
+				    (uint32_t)bw_strlen(items[i])) != 0) {
+			if (msg) bsnprintf(msg, msg_sz, "env 空间不足，无法写入 .flags");
+			return -1;
+		}
+	}
+	npages = write_verified_env_block((uint32_t)blk, s_env_new, dst_off, msg, msg_sz);
+	return (npages < 0) ? -1 : 0;
+}
+
+int zxbw_env_list(char *out, size_t out_sz)
+{
+	uint32_t ent_off[ENV_MAX_ENTRIES], ent_len[ENV_MAX_ENTRIES];
+	int n, i;
+	size_t pos = 0;
+
+	if (env_load_live(ent_off, ent_len, &n) < 0)
+		return -1;
+	for (i = 0; i < n; i++) {
+		uint32_t len = ent_len[i];
+		if (pos + len + 1U > out_sz)
+			return -1;
+		bw_memcpy(out + pos, &s_env_buf[ent_off[i]], len);
+		pos += len;
+		out[pos++] = '\0';
+	}
+	return (int)pos;
+}
+
+int zxbw_env_set(const char *key, const char *value, char *msg, size_t msg_sz)
+{
+	uint32_t ent_off[ENV_MAX_ENTRIES], ent_len[ENV_MAX_ENTRIES];
+	char *items[ENV_MAX_ENTRIES + 1];
+	static char kv_new[8U + ZXBW_ENV_VALUE_MAX];
+	int n, i, ni = 0, found = 0, klen = (int)bw_strlen(key);
+
+	if (!env_key_valid(key, (uint32_t)klen) ||
+	    !env_value_valid(value, (uint32_t)bw_strlen(value))) {
+		if (msg) bsnprintf(msg, msg_sz, "env 变量名或值非法(值上限 %u 字节)", ZXBW_ENV_VALUE_MAX);
+		return -1;
+	}
+	if (env_load_live(ent_off, ent_len, &n) < 0) {
+		if (msg) bsnprintf(msg, msg_sz, "env 块读取或 CRC 校验失败，拒绝写入");
+		return -1;
+	}
+	bsnprintf(kv_new, sizeof(kv_new), "%s=%s", key, value);
+	for (i = 0; i < n; i++) {
+		const char *e = (const char *)&s_env_buf[ent_off[i]];
+		int kl = env_item_keylen(e);
+		if (kl == klen && bw_memcmp(e, key, (uint32_t)klen) == 0) {
+			items[ni++] = kv_new;
+			found = 1;
+		} else {
+			items[ni++] = (char *)e; /* NUL-terminated inside s_env_buf */
+		}
+	}
+	if (!found)
+		items[ni++] = kv_new;
+	return env_write_items(items, ni, msg, msg_sz);
+}
+
+int zxbw_env_replace(const char *text, size_t len, char *msg, size_t msg_sz)
+{
+	uint32_t ent_off[ENV_MAX_ENTRIES], ent_len[ENV_MAX_ENTRIES];
+	char *items[ENV_MAX_ENTRIES + 2];
+	int n, i, ni = 0, have_eth = 0, have_flags = 0, have_bootcmd = 0;
+	const char *old_eth = NULL, *old_flags = NULL;
+	size_t pos = 0;
+
+	/* Parse incoming NUL-separated key=value pairs, validating each. */
+	while (pos < len && ni < (int)ENV_MAX_ENTRIES) {
+		const char *kv = text + pos;
+		size_t remain = len - pos, kvlen = 0;
+		while (kvlen < remain && kv[kvlen] != '\0')
+			kvlen++;
+		if (kvlen == 0 || kvlen == remain)
+			break;
+		{
+			int kl = env_item_keylen(kv);
+			if (kl < 0 || !env_value_valid(kv + kl + 1, (uint32_t)(kvlen - kl - 1))) {
+				if (msg) bsnprintf(msg, msg_sz, "env 文本第 %d 项格式或字符非法", ni + 1);
+				return -1;
+			}
+			if (kl == 7 && bw_memcmp(kv, ".flags", 7) == 0) have_flags = 1;
+			else if (kl == 7 && bw_memcmp(kv, "ethaddr", 7) == 0) have_eth = 1;
+			else if (kl == 7 && bw_memcmp(kv, "bootcmd", 7) == 0) have_bootcmd = 1;
+		}
+		items[ni++] = (char *)kv; /* caller buffer is NUL-separated already */
+		pos += kvlen + 1;
+	}
+	if (ni == 0 || !have_bootcmd) {
+		if (msg) bsnprintf(msg, msg_sz, "env 文本必须至少包含 bootcmd");
+		return -1;
+	}
+
+	/* Refuse to overwrite a CRC-invalid block; remember MAC/.flags so an
+	 * operator editing the text cannot drop the hardware identity or guard. */
+	if (env_load_live(ent_off, ent_len, &n) < 0) {
+		if (msg) bsnprintf(msg, msg_sz, "env 块读取或 CRC 校验失败，拒绝写入");
+		return -1;
+	}
+	for (i = 0; i < n; i++) {
+		const char *e = (const char *)&s_env_buf[ent_off[i]];
+		int kl = env_item_keylen(e);
+		if (!old_eth && kl == 7 && bw_memcmp(e, "ethaddr", 7) == 0) old_eth = e;
+		if (!old_flags && kl == 7 && bw_memcmp(e, ".flags", 7) == 0) old_flags = e;
+	}
+	if (!have_eth && old_eth)
+		items[ni++] = (char *)old_eth;
+	if (!have_flags && old_flags)
+		items[ni++] = (char *)old_flags;
+
+	return env_write_items(items, ni, msg, msg_sz);
+}
+
+int zxbw_env_export(uint8_t *dst, size_t dst_sz)
+{
+	uint32_t p;
+	int blk = env_live_block();
+
+	if (dst_sz < NAND_BLOCK_SIZE || blk < 0)
+		return -1;
+	for (p = 0; p < NAND_PAGES_PER_BLK; p++)
+		if (nand_read_page((uint32_t)blk, p, dst + p * NAND_PAGE_SIZE) != 0)
+			return -1;
+	return 0;
+}
+
+/* Export the whole env region as a skipnand image, exactly the order U-Boot
+ * sees it through nand_read_skip_bad(): good physical blocks are compacted
+ * into image blocks 0..N in order, bad blocks take no slot, tail padded 0xff.
+ * The active env block (first good physical block) is therefore always image
+ * block 0, so a saved image restores to a first-good-block on any chip. */
+int zxbw_env_export_full(uint8_t *dst, size_t dst_sz)
+{
+	uint32_t i, p, o = 0U;
+
+	if (dst_sz < ZXBW_ENV_IMAGE_SIZE)
+		return -1;
+	bw_memset(dst, 0xff, ZXBW_ENV_IMAGE_SIZE);
+	for (i = 0U; i < MTD1_ENV_NR_BLKS; i++) {
+		uint32_t blk = MTD1_ENV_START_BLK + i;
+		uint8_t *out;
+		if (nand_block_is_bad(blk))
+			continue;
+		out = dst + (size_t)o * NAND_BLOCK_SIZE;
+		for (p = 0U; p < NAND_PAGES_PER_BLK; p++)
+			if (nand_read_page(blk, p, out + (size_t)p * NAND_PAGE_SIZE) != 0)
+				return -1;
+		o++;
+	}
+	return 0;
+}
+
+/* Flash a 512 KiB skipnand env image back to blocks MTD1_ENV_START_BLK..+N.
+ * Image block 0..N-1 are written to the first N good physical blocks in order
+ * -- the same order U-Boot reads them back. Safety: refuse any image without
+ * at least one CRC-valid env block BEFORE erasing, so a random file cannot
+ * brick the env area; every written page is read back and compared. */
+int zxbw_env_import_full(const uint8_t *src, size_t len, char *msg, size_t msg_sz)
+{
+	static uint8_t pg[NAND_PAGE_SIZE];
+	uint32_t i, p, in = 0U, valid = 0U, skipped = 0U, written = 0U;
+
+	if (len != ZXBW_ENV_IMAGE_SIZE) {
+		if (msg) bsnprintf(msg, msg_sz,
+				  "env 镜像大小必须是 %u 字节（4 块 × 128 KiB），收到 %u 字节",
+				  (unsigned)ZXBW_ENV_IMAGE_SIZE, (unsigned)len);
+		return -1;
+	}
+	/* Pre-flight: at least one image block must carry a valid U-Boot env CRC. */
+	for (i = 0U; i < MTD1_ENV_NR_BLKS; i++) {
+		const uint8_t *b = src + (size_t)i * NAND_BLOCK_SIZE;
+		if (is_page_all_ff(b))
+			continue;
+		if (le32_r(b) == crc32_ieee(b + 4, NAND_BLOCK_SIZE - 4U))
+			valid++;
+	}
+	if (valid == 0U) {
+		if (msg) bsnprintf(msg, msg_sz,
+				  "镜像中没有合法的 env 块（4 字节 CRC 全部不符），拒绝刷写");
+		return -1;
+	}
+
+	for (i = 0U; i < MTD1_ENV_NR_BLKS; i++) {
+		uint32_t blk = MTD1_ENV_START_BLK + i;
+		const uint8_t *blk_in;
+		if (nand_block_is_bad(blk)) {
+			skipped++;
+			continue;
+		}
+		blk_in = src + (size_t)in * NAND_BLOCK_SIZE;
+		in++;
+		if (nand_erase_block(blk) != 0) {
+			if (msg) bsnprintf(msg, msg_sz, "擦除 env 块 %u 失败", blk);
+			return -1;
+		}
+		if (is_page_all_ff(blk_in)) {
+			/* Image had fewer good blocks than this chip: keep it erased. */
+			if (nand_read_page(blk, 0, pg) != 0 || !is_page_all_ff(pg)) {
+				if (msg) bsnprintf(msg, msg_sz, "env 块 %u 擦除校验失败", blk);
+				return -1;
+			}
+			continue;
+		}
+		for (p = 0U; p < NAND_PAGES_PER_BLK; p++) {
+			if (nand_write_page(blk, p, blk_in + (size_t)p * NAND_PAGE_SIZE) != 0) {
+				if (msg) bsnprintf(msg, msg_sz, "写入 env 块 %u 页 %u 失败", blk, p);
+				return -1;
+			}
+		}
+		for (p = 0U; p < NAND_PAGES_PER_BLK; p++) {
+			if (nand_read_page(blk, p, pg) != 0 ||
+			    bw_memcmp(pg, blk_in + (size_t)p * NAND_PAGE_SIZE, NAND_PAGE_SIZE) != 0) {
+				if (msg) bsnprintf(msg, msg_sz, "校验 env 块 %u 页 %u 失败", blk, p);
+				return -1;
+			}
+		}
+		written++;
+	}
+	if (msg) bsnprintf(msg, msg_sz, "env 整区刷写完成（写入好块 %u，跳过坏块 %u）",
+			   written, skipped);
+	return 0;
 }
 
 static int verify_zte_part_on_flash(uint32_t start_blk)

@@ -1168,6 +1168,57 @@ static int ci_prefix(const char *s, const char *p)
 	return 1;
 }
 
+/* Append a JSON string literal, escaping quotes/backslashes/controls. Values
+ * come from U-Boot env (operator text) and must never be concatenated raw. */
+static int json_esc_append(char *buf, size_t cap, int pos, const char *s)
+{
+	const unsigned char *p = (const unsigned char *)s;
+
+	if (pos < 0 || (size_t)pos >= cap)
+		return pos;
+	if (pos + 1 >= (int)cap)
+		return -1;
+	buf[pos++] = '"';
+	while (*p && pos + 6 < (int)cap) {
+		unsigned char ch = *p++;
+		if (ch == '"' || ch == '\\') {
+			buf[pos++] = '\\';
+			buf[pos++] = (char)ch;
+		} else if (ch == '\n') {
+			buf[pos++] = '\\';
+			buf[pos++] = 'n';
+		} else if (ch == '\r') {
+			buf[pos++] = '\\';
+			buf[pos++] = 'r';
+		} else if (ch >= 0x20U && ch < 0x7fU) {
+			buf[pos++] = (char)ch;
+		} else {
+			/* encode non-printable as \u00xx */
+			static const char hex[] = "0123456789abcdef";
+			buf[pos++] = '\\';
+			buf[pos++] = 'u';
+			buf[pos++] = '0';
+			buf[pos++] = '0';
+			buf[pos++] = hex[ch >> 4];
+			buf[pos++] = hex[ch & 0xfU];
+		}
+	}
+	if (pos + 1 >= (int)cap)
+		return -1;
+	buf[pos++] = '"';
+	buf[pos] = '\0';
+	return pos;
+}
+
+/* Key length within a "key=value" string. */
+static int env_kv_keylen(const char *kv)
+{
+	int i = 0;
+	while (kv[i] && kv[i] != '=' && i < 64)
+		i++;
+	return (kv[i] == '=') ? i : -1;
+}
+
 static void dispatch_http_request(struct tcp_conn *c)
 {
 	static char json_buf[1536];
@@ -1192,6 +1243,183 @@ static void dispatch_http_request(struct tcp_conn *c)
 				"Content-Encoding: gzip\r\n",
 				(const uint8_t *)BOOTWEB_HTML,
 				(uint32_t)(sizeof(BOOTWEB_HTML) - 1U), -1);
+		return;
+	}
+
+	/* ---- Saved state query (zxbw_state + kernel-read recipe + env summary) ---- */
+	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/api/state") == 0) {
+		static char sbuf[4096];
+		struct zxbw_state st;
+		int st_ok = (zxbw_load_state(&st) == 0);
+		const char *km = "probe";
+		char bc[ZXBW_ENV_VALUE_MAX + 1], bo[ZXBW_ENV_VALUE_MAX + 1];
+		int pos;
+
+		if (st_ok && st.recipe_magic == ZXBW_RECIPE_MAGIC)
+			km = (st.kern_read_mode == ZXBW_KREAD_RAW_FIT) ? "rawfit" :
+			     ((st.kern_read_mode == ZXBW_KREAD_UBI_VOL) ? "ubi" : "probe");
+		bc[0] = bo[0] = '\0';
+		if (zxbw_env_get("bootcmd", bc, sizeof(bc)) != 0) bc[0] = '\0';
+		if (zxbw_env_get("bootcmd_orig", bo, sizeof(bo)) != 0) bo[0] = '\0';
+
+		pos = bsnprintf(sbuf, sizeof(sbuf),
+			"{\"ok\":true,\"state_valid\":%s,\"mode\":%u,"
+			"\"mac_valid\":%u,\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
+			"\"sn\":\"%s\",\"reserved0\":\"0x%02x\","
+			"\"delegate\":%s,\"layout_lock\":%u,"
+			"\"kernel_read\":\"%s\",\"kern_start\":%u,\"kern_len\":%u,"
+			"\"recipe_valid\":%s,\"env_crc_ok\":%s,\"boot\":\"%s\","
+			"\"kern_start_blk\":%u,\"kern_blocks\":%u,"
+			"\"ubi_start_blk\":%u,\"ubi_blocks\":%u,"
+			"\"bootcmd\":",
+			st_ok ? "true" : "false",
+			st_ok ? (unsigned)st.mode : 0U,
+			st_ok ? (unsigned)st.mac_valid : 0U,
+			st_ok ? st.mac[0] : 0, st_ok ? st.mac[1] : 0,
+			st_ok ? st.mac[2] : 0, st_ok ? st.mac[3] : 0,
+			st_ok ? st.mac[4] : 0, st_ok ? st.mac[5] : 0,
+			st_ok ? st.sn : "",
+			st_ok ? (unsigned)st.reserved0 : 0U,
+			(st_ok && (st.reserved0 & ZXBW_DELEGATE_MASK)) ? "true" : "false",
+			st_ok ? (unsigned)((st.reserved0 & ZXBW_LAYOUT_MASK) >> 1U) : 0U,
+			km, st_ok ? (unsigned)st.kern_start : 0U,
+			st_ok ? (unsigned)st.kern_len : 0U,
+			(st_ok && st.recipe_magic == ZXBW_RECIPE_MAGIC) ? "true" : "false",
+			zxbw_env_crc_ok() ? "true" : "false",
+			bw_bootdelegate_get() ? "bootcmd" : "ram",
+			(unsigned)g_kern_start_blk, (unsigned)g_kern_nr_blks,
+			(unsigned)g_ubi_start_blk, (unsigned)g_ubi_nr_blks);
+		pos = json_esc_append(sbuf, sizeof(sbuf), pos, bc);
+		if (pos > 0 && (size_t)pos < sizeof(sbuf)) {
+			int add = bsnprintf(sbuf + pos, sizeof(sbuf) - (size_t)pos,
+					    ",\"bootcmd_orig\":");
+			if (add > 0) pos += add;
+		}
+		pos = json_esc_append(sbuf, sizeof(sbuf), pos, bo);
+		if (pos >= 0 && (size_t)(pos + 1) < sizeof(sbuf)) {
+			sbuf[pos++] = '}';
+			sbuf[pos] = '\0';
+		}
+		start_http_resp(c, 200, "application/json", NULL,
+				(const uint8_t *)sbuf, (uint32_t)bw_strlen(sbuf), -1);
+		return;
+	}
+
+	/* ---- bootcmd: read single variable as JSON ---- */
+	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/api/bootcmd") == 0) {
+		char bc[ZXBW_ENV_VALUE_MAX + 1];
+		int pos;
+		bc[0] = '\0';
+		if (zxbw_env_get("bootcmd", bc, sizeof(bc)) != 0)
+			bc[0] = '\0';
+		pos = bsnprintf(json_buf, sizeof(json_buf),
+				"{\"ok\":%s,\"env_crc_ok\":%s,\"bootcmd\":",
+				zxbw_env_crc_ok() ? "true" : "false",
+				zxbw_env_crc_ok() ? "true" : "false");
+		pos = json_esc_append(json_buf, sizeof(json_buf), pos, bc);
+		if (pos >= 0 && (size_t)(pos + 2) < sizeof(json_buf)) {
+			json_buf[pos++] = '}';
+			json_buf[pos] = '\0';
+		}
+		if (pos < 0) pos = 0;
+		start_http_resp(c, 200, "application/json", NULL,
+				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		return;
+	}
+
+	/* ---- env: full variable list as JSON array of {k,v} ---- */
+	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/api/env") == 0) {
+		static char env_list[8U * 1024U];
+		int nbytes = zxbw_env_list(env_list, sizeof(env_list));
+		int pos = 0;
+		if (nbytes < 0) {
+			bsnprintf(json_buf, sizeof(json_buf),
+				  "{\"ok\":false,\"msg\":\"env 读取或 CRC 校验失败\"}");
+		} else {
+			char *p = env_list, *end = env_list + nbytes;
+			int first = 1, cnt = 0, add;
+			pos = bsnprintf(json_buf, sizeof(json_buf),
+					"{\"ok\":true,\"env_crc_ok\":%s,\"count\":",
+					zxbw_env_crc_ok() ? "true" : "false");
+			/* count filled below via a second small pass */
+			{
+				char *q = env_list, *e = env_list + nbytes;
+				while (q < e) { size_t l = bw_strlen(q); if (env_kv_keylen(q) > 0) cnt++; q += l + 1; }
+			}
+			if (pos >= 0 && (size_t)pos < sizeof(json_buf)) {
+				add = bsnprintf(json_buf + pos, sizeof(json_buf) - (size_t)pos, "%d,\"vars\":[", cnt);
+				if (add > 0) pos += add;
+			}
+			while (p < end && pos >= 0) {
+				const char *kv = p;
+				int kl = env_kv_keylen(kv);
+				size_t plen = bw_strlen(kv);
+				if (kl <= 0) { p += plen + 1; continue; }
+				add = bsnprintf(json_buf + pos, sizeof(json_buf) - (size_t)pos,
+						"%s{\"k\":\"%.*s\",\"v\":", first ? "" : ",",
+						kl, kv);
+				if (add <= 0) { pos = -1; break; }
+				pos += add;
+				pos = json_esc_append(json_buf, sizeof(json_buf), pos, kv + kl + 1);
+				if (pos >= 0 && (size_t)(pos + 1) < sizeof(json_buf))
+					json_buf[pos++] = '}';
+				first = 0;
+				p += plen + 1;
+			}
+			if (pos >= 0 && (size_t)(pos + 2) < sizeof(json_buf)) {
+				json_buf[pos++] = ']';
+				json_buf[pos++] = '}';
+				json_buf[pos] = '\0';
+			}
+		}
+		if (pos < 0) bsnprintf(json_buf, sizeof(json_buf), "{\"ok\":false,\"msg\":\"env 过大\"}");
+		start_http_resp(c, 200, "application/json", NULL,
+				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		return;
+	}
+
+	/* ---- env text: all variables, one "key=value" per line ---- */
+	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/api/env/text") == 0) {
+		static char env_list[8U * 1024U];
+		int nbytes = zxbw_env_list(env_list, sizeof(env_list));
+		if (nbytes < 0) {
+			static const char err[] = "env read failed (CRC mismatch?)";
+			start_http_resp(c, 200, "text/plain; charset=utf-8", NULL,
+					(const uint8_t *)err, sizeof(err) - 1U, -1);
+		} else {
+			char *p = env_list, *end = env_list + nbytes;
+			while (p < end) { if (*p == '\0') *p = '\n'; p++; }
+			start_http_resp(c, 200, "text/plain; charset=utf-8", NULL,
+					(const uint8_t *)env_list, (uint32_t)nbytes, -1);
+		}
+		return;
+	}
+
+	/* ---- env export: raw 128 KiB block as a download ---- */
+	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/api/env/export") == 0) {
+		if (zxbw_env_export((uint8_t *)UPLOAD_BUF_ADDR, NAND_BLOCK_SIZE) != 0) {
+			bsnprintf(json_buf, sizeof(json_buf), "{\"ok\":false,\"msg\":\"env 导出失败\"}");
+			start_http_resp(c, 200, "application/json", NULL,
+					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		} else {
+			start_http_resp(c, 200, "application/octet-stream",
+				"Content-Disposition: attachment; filename=\"env-mtd1-0x280000-128K.bin\"\r\n",
+				(const uint8_t *)UPLOAD_BUF_ADDR, NAND_BLOCK_SIZE, -1);
+		}
+		return;
+	}
+
+	/* ---- env image export: full 512 KiB skipnand (good blocks compacted) ---- */
+	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/api/env/image") == 0) {
+		if (zxbw_env_export_full((uint8_t *)UPLOAD_BUF_ADDR, ZXBW_ENV_IMAGE_SIZE) != 0) {
+			bsnprintf(json_buf, sizeof(json_buf), "{\"ok\":false,\"msg\":\"env 整区导出失败\"}");
+			start_http_resp(c, 200, "application/json", NULL,
+					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		} else {
+			start_http_resp(c, 200, "application/octet-stream",
+				"Content-Disposition: attachment; filename=\"env-mtd1-0x280000-512K.bin\"\r\n",
+				(const uint8_t *)UPLOAD_BUF_ADDR, ZXBW_ENV_IMAGE_SIZE, -1);
+		}
 		return;
 	}
 
@@ -1273,6 +1501,22 @@ static void dispatch_http_request(struct tcp_conn *c)
 		return;
 	}
 
+	/* 清空配置（factoryreset 等价）：只释放 rootfs_data 已映射的 PEB，
+	 * 不动 kernel/rootfs/卷表，不重建 UBI。无请求体。 */
+	if (bw_strcmp(method, "POST") == 0 && bw_strcmp(path, "/api/clear_overlay") == 0) {
+		static char msg[160];
+		uint32_t freed = 0;
+		int rc = ubi_clear_overlay(&freed, msg, sizeof(msg));
+		g_bkp_cached_mtd = -1;
+		g_bkp_cached_lidx = 0xffffffffU;
+		bsnprintf(json_buf, sizeof(json_buf),
+			  "{\"ok\":%s,\"freed\":%u,\"msg\":\"%s\"}",
+			  rc == 0 ? "true" : "false", freed, msg);
+		start_http_resp(c, 200, "application/json", NULL,
+				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		return;
+	}
+
 	if (bw_strcmp(method, "POST") == 0 && bw_strcmp(path, "/api/layout?set=oem") == 0) {
 		bw_layout_select(BW_LAYOUT_OEM);
 		g_bkp_cached_mtd = -1;
@@ -1285,6 +1529,87 @@ static void dispatch_http_request(struct tcp_conn *c)
 		bw_layout_select(BW_LAYOUT_AUTO);
 		g_bkp_cached_mtd = -1;
 	}
+
+	/* ---- POST /api/bootcmd: body is the raw bootcmd value; single-variable
+	 * set keeps every other env pair and the .flags guard intact. ---- */
+	if (bw_strcmp(method, "POST") == 0 && bw_strcmp(path, "/api/bootcmd") == 0) {
+		static char msg[160];
+		char *body = (char *)UPLOAD_BUF_ADDR;
+		uint32_t len = c->rx_content_len;
+		int rc;
+		while (len > 0 && (body[len - 1] == '\n' || body[len - 1] == '\r'))
+			len--;
+		body[len] = '\0';
+		if (len == 0 || len > ZXBW_ENV_VALUE_MAX) {
+			bsnprintf(json_buf, sizeof(json_buf),
+				  "{\"ok\":false,\"msg\":\"bootcmd 为空或超过 %u 字节\"}",
+				  ZXBW_ENV_VALUE_MAX);
+		} else {
+			rc = zxbw_env_set("bootcmd", body, msg, sizeof(msg));
+			bsnprintf(json_buf, sizeof(json_buf),
+				  "{\"ok\":%s,\"msg\":\"%s\"}",
+				  rc == 0 ? "true" : "false", msg);
+		}
+		start_http_resp(c, 200, "application/json", NULL,
+				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		return;
+	}
+
+	/* ---- POST /api/env/text: body is a full env listing (one key=value per
+	 * line). This REPLACES the whole variable block (MAC/.flags preserved). ---- */
+	if (bw_strcmp(method, "POST") == 0 && bw_strcmp(path, "/api/env/text") == 0) {
+		static char msg[160];
+		char *body = (char *)UPLOAD_BUF_ADDR;
+		uint32_t len = c->rx_content_len;
+		uint32_t i, w = 0;
+		int rc;
+		/* Convert LF/CRLF line endings into the NUL separators zxbw_env_replace
+		 * expects, skipping blank lines and stray CR. */
+		for (i = 0; i < len; i++) {
+			char ch = body[i];
+			if (ch == '\n') {
+				if (w > 0 && body[w - 1] != '\0')
+					body[w++] = '\0';
+			} else if (ch == '\r') {
+				continue;
+			} else {
+				body[w++] = ch;
+			}
+		}
+		if (w > 0 && body[w - 1] != '\0')
+			body[w++] = '\0';
+		rc = zxbw_env_replace(body, w, msg, sizeof(msg));
+		bsnprintf(json_buf, sizeof(json_buf),
+			  "{\"ok\":%s,\"msg\":\"%s\"}",
+			  rc == 0 ? "true" : "false", msg);
+		start_http_resp(c, 200, "application/json", NULL,
+				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		return;
+	}
+
+	/* ---- POST /api/env/image: flash a 512 KiB skipnand env image back to
+	 * blocks 20..23. Body is the raw image; size/CRC guarded in the driver. ---- */
+	if (bw_strcmp(method, "POST") == 0 && bw_strcmp(path, "/api/env/image") == 0) {
+		static char msg[200];
+		int rc;
+		if (c->rx_content_len != ZXBW_ENV_IMAGE_SIZE) {
+			bsnprintf(json_buf, sizeof(json_buf),
+				  "{\"ok\":false,\"msg\":\"env 镜像大小必须是 %u 字节，收到 %u 字节\"}",
+				  (unsigned)ZXBW_ENV_IMAGE_SIZE, (unsigned)c->rx_content_len);
+			start_http_resp(c, 200, "application/json", NULL,
+					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			return;
+		}
+		rc = zxbw_env_import_full((const uint8_t *)UPLOAD_BUF_ADDR,
+					  c->rx_content_len, msg, sizeof(msg));
+		bsnprintf(json_buf, sizeof(json_buf),
+			  "{\"ok\":%s,\"msg\":\"%s\"}",
+			  rc == 0 ? "true" : "false", msg);
+		start_http_resp(c, 200, "application/json", NULL,
+				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		return;
+	}
+
 	/* 引导方式没有独立切换端点: env 只由 /api/flash_commit?boot= 随刷写写入,
 	 * 开机链只读校验 (uboot_env_delegate_chain_ok) + 读内存兜底保证启动。 */
 	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/api/layout") == 0) {
@@ -1298,16 +1623,24 @@ static void dispatch_http_request(struct tcp_conn *c)
 			else if (b == 2U)
 				locked = "compact";
 		}
-		bsnprintf(json_buf, sizeof(json_buf),
-			  "{\"ok\":true,\"locked\":\"%s\",\"kern_start\":%u,\"kern_blocks\":%u,"
-			  "\"ubi_start\":%u,\"ubi_blocks\":%u,\"ubi_mb\":%u,"
-			  "\"boot\":\"%s\",\"k1_fit\":%d}",
-			  locked,
-			  (unsigned)g_kern_start_blk, (unsigned)g_kern_nr_blks,
-			  (unsigned)g_ubi_start_blk, (unsigned)g_ubi_nr_blks,
-			  (unsigned)((uint64_t)g_ubi_nr_blks * NAND_BLOCK_SIZE / 1024U / 1024U),
-			  bw_bootdelegate_get() ? "bootcmd" : "ram",
-			  kernel1_fit_header_ok());
+		{
+			const char *krec = "probe";
+			if (st.recipe_magic == ZXBW_RECIPE_MAGIC)
+				krec = (st.kern_read_mode == ZXBW_KREAD_RAW_FIT) ? "rawfit" :
+				       ((st.kern_read_mode == ZXBW_KREAD_UBI_VOL) ? "ubi" : "probe");
+			bsnprintf(json_buf, sizeof(json_buf),
+				  "{\"ok\":true,\"locked\":\"%s\",\"kern_start\":%u,\"kern_blocks\":%u,"
+				  "\"ubi_start\":%u,\"ubi_blocks\":%u,\"ubi_mb\":%u,"
+				  "\"boot\":\"%s\",\"k1_fit\":%d,"
+				  "\"kernel_read\":\"%s\",\"kern_rec_start\":%u,\"kern_rec_len\":%u}",
+				  locked,
+				  (unsigned)g_kern_start_blk, (unsigned)g_kern_nr_blks,
+				  (unsigned)g_ubi_start_blk, (unsigned)g_ubi_nr_blks,
+				  (unsigned)((uint64_t)g_ubi_nr_blks * NAND_BLOCK_SIZE / 1024U / 1024U),
+				  bw_bootdelegate_get() ? "bootcmd" : "ram",
+				  kernel1_fit_header_ok(),
+				  krec, (unsigned)st.kern_start, (unsigned)st.kern_len);
+		}
 		start_http_resp(c, 200, "application/json", NULL,
 				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
 		return;
@@ -1663,6 +1996,12 @@ static void parse_http_headers(struct tcp_conn *c)
 					max_upload = FIT_MAX_SIZE;
 				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/restore_mtd?mtd=", 26) == 0)
 					max_upload = RESTORE_MAX_SIZE;
+				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/bootcmd ", 18) == 0)
+					max_upload = ZXBW_ENV_VALUE_MAX + 16U;
+				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/env/text ", 19) == 0)
+					max_upload = 0x20000U; /* 128 KiB env block */
+				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/env/image ", 20) == 0)
+					max_upload = ZXBW_ENV_IMAGE_SIZE; /* 512 KiB full env region */
 
 				if (max_upload != 0 && c->rx_content_len > 0 &&
 				    c->rx_content_len <= max_upload) {

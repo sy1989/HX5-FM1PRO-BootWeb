@@ -703,14 +703,56 @@ void bw_layout_init(void)
 {
 	struct zxbw_state st;
 	uint32_t lay = BW_LAYOUT_AUTO, probe, kern;
+	uint32_t rstart, rlen, rk, ru;
 
 	layout_apply(KERNEL1_START_BLK, UBI_PART_START_BLK);
 	if (zxbw_load_state(&st) == 0) {
-		uint8_t b = (uint8_t)(st.reserved0 & ZXBW_LAYOUT_MASK) >> 1U;
-		if (b == 1U)
-			lay = BW_LAYOUT_OEM;
-		else if (b == 2U)
-			lay = BW_LAYOUT_COMPACT;
+		/* 最高优先: 刷写时固化的内核读法(类型 + 字节地址/长度)。
+		 * 内核落点来自当时生效的布局, 其区长度已含 DTB 间隙, 故
+		 *   rawfit: UBI 起点 = 内核起点 + 内核区长度
+		 *   ubi:    内核区 OEM 默认, UBI 起点 = 记录的起点
+		 * 这样所有依赖 g_* 的读取(UBI 扫描/裸 FIT/delegate bootcmd)
+		 * 都自动按记录走, 无需每次开机重新探测猜内核在哪。 */
+		rstart = st.kern_start;
+		rlen = st.kern_len;
+		if (st.recipe_magic == ZXBW_RECIPE_MAGIC &&
+		    (rstart % NAND_BLOCK_SIZE) == 0U && rlen != 0U &&
+		    (rlen % NAND_BLOCK_SIZE) == 0U &&
+		    rstart >= (uint32_t)KERNEL1_START_BLK * NAND_BLOCK_SIZE &&
+		    (uint64_t)rstart + (uint64_t)rlen <=
+		        (uint64_t)NAND_TOTAL_BLOCKS * NAND_BLOCK_SIZE) {
+			rk = rstart / NAND_BLOCK_SIZE;
+			ru = (rstart + rlen) / NAND_BLOCK_SIZE;
+			if (st.kern_read_mode == ZXBW_KREAD_RAW_FIT &&
+			    ru >= rk + 8U && ru <= NAND_TOTAL_BLOCKS - 8U) {
+				layout_apply(rk, ru);
+				bprintf("[BootWeb] layout from kernel recipe (rawfit): "
+					"kern@%u+%u ubi@%u\n",
+					(unsigned)g_kern_start_blk,
+					(unsigned)g_kern_nr_blks,
+					(unsigned)g_ubi_start_blk);
+				return;
+			}
+			if (st.kern_read_mode == ZXBW_KREAD_UBI_VOL &&
+			    rk >= KERNEL1_START_BLK + 8U &&
+			    rk <= NAND_TOTAL_BLOCKS - 8U) {
+				layout_apply(KERNEL1_START_BLK, rk);
+				bprintf("[BootWeb] layout from kernel recipe (ubi): "
+					"kern@%u+%u ubi@%u\n",
+					(unsigned)g_kern_start_blk,
+					(unsigned)g_kern_nr_blks,
+					(unsigned)g_ubi_start_blk);
+				return;
+			}
+		}
+		/* 次级: 手动布局锁 */
+		{
+			uint8_t b = (uint8_t)(st.reserved0 & ZXBW_LAYOUT_MASK) >> 1U;
+			if (b == 1U)
+				lay = BW_LAYOUT_OEM;
+			else if (b == 2U)
+				lay = BW_LAYOUT_COMPACT;
+		}
 	}
 	if (lay == BW_LAYOUT_AUTO) {
 		probe = layout_probe();

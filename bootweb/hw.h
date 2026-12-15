@@ -169,6 +169,21 @@
 #define ZXBW_BOARD_G7615	0x30U
 #define ZXBW_BOARD_HX5_FM1PRO	0x40U
 
+/* ---- Kernel read recipe (state tail, appended after v1 crc32) ----
+ * 刷写系统时把内核的落点与读法固化下来, 下次开机 bootweb 严格按记录把内核
+ * 读回 RAM, 而不是靠 flash 探测猜布局。作为 v1 结构尾部的追加字段:
+ *   - 主状态(magic..crc32)与其 CRC 覆盖范围 [0..51] 完全不变, 老固件可读;
+ *   - 老状态没有 recipe_magic -> 视为未记录 -> 回退到原有探测路径。
+ *   - recipe 用独立 CRC 保护, mode 位等主状态变化不影响它。
+ * kern_start/kern_len 是字节地址/长度(块对齐), 语义依 read_mode:
+ *   RAW_FIT = kernel1 裸 FIT 所在分区的起点/长度;
+ *   UBI_VOL = 统一 UBI 区的起点/长度(内核在该区 kernel 卷内, 无稳定字节地址)。 */
+#define ZXBW_RECIPE_MAGIC	0x5245434bU /* arbitrary stable marker */
+#define ZXBW_KREAD_NONE		0U	/* 无有效记录: 回退探测 */
+#define ZXBW_KREAD_UBI_VOL	1U	/* 内核 FIT 在统一 UBI 的 kernel 卷 */
+#define ZXBW_KREAD_RAW_FIT	2U	/* kernel1 裸 FIT, 跳坏块逐页读 */
+#define ZXBW_RECIPE_CRC_LEN	16U	/* recipe_magic .. recipe_reserved */
+
 struct zxbw_state {
 	uint32_t magic;
 	uint32_t version;
@@ -178,6 +193,12 @@ struct zxbw_state {
 	uint8_t  reserved0;
 	char     sn[32];
 	uint32_t crc32; /* standard IEEE 802.3 CRC32 over bytes [0..51] */
+	uint32_t recipe_magic;
+	uint32_t kern_start;	/* kernel region byte address (block aligned) */
+	uint32_t kern_len;	/* kernel region byte length */
+	uint8_t  kern_read_mode;
+	uint8_t  recipe_reserved[3];
+	uint32_t recipe_crc32; /* CRC32 over the 16 bytes above recipe_crc32 */
 };
 
 struct mtd_info_entry {
@@ -300,6 +321,38 @@ int hw_is_hx5_fm1pro(void);
 const char *hw_get_model_name(void);
 
 /* UBI & Flash manager (ubi_flash.c) */
+/* ---- Generic U-Boot env access (bounded, CRC-checked, readback-verified) ----
+ * env block lives at mtd1 blk MTD1_ENV_START_BLK (0x280000), 128 KiB/block,
+ * CRC32 LE at byte[0] over bytes[4..127], NUL-separated "key=value" pairs.
+ * Every write refuses a CRC-invalid live block, keeps .flags bootcmd guard
+ * (always placed AFTER bootcmd), and reads back before reporting success. */
+#define ZXBW_ENV_VALUE_MAX	1024U
+/* Read one variable. Returns 0=found, 1=absent, -1=read/CRC error. */
+int zxbw_env_get(const char *key, char *out, size_t out_sz);
+/* Rewrite ONE variable, keeping every other pair verbatim. 0=OK. */
+int zxbw_env_set(const char *key, const char *value, char *msg, size_t msg_sz);
+/* Replace the WHOLE variable list. text is NUL-separated "key=value" pairs;
+ * ethaddr/.flags are preserved from the live block if omitted. 0=OK. */
+int zxbw_env_replace(const char *text, size_t len, char *msg, size_t msg_sz);
+/* Serialize all variables as NUL-separated "key=value"; returns byte count
+ * (not including the final NUL) or -1 on read/CRC error. */
+int zxbw_env_list(char *out, size_t out_sz);
+/* Export the raw 128 KiB block (with CRC header) into dst. 0=OK. */
+int zxbw_env_export(uint8_t *dst, size_t dst_sz);
+/* Export the WHOLE env region: 4 blocks x 128 KiB = 512 KiB (blocks 20..23).
+ * skipnand order (matches U-Boot nand_read_skip_bad): good blocks compacted
+ * from image block 0, bad blocks take no slot, tail padded 0xff. dst_sz must
+ * be >= ZXBW_ENV_IMAGE_SIZE. 0=OK. */
+#define ZXBW_ENV_IMAGE_SIZE ((size_t)MTD1_ENV_NR_BLKS * 131072U)
+int zxbw_env_export_full(uint8_t *dst, size_t dst_sz);
+/* Flash a 512 KiB skipnand env image back to blocks 20..23: image blocks go
+ * to the first good physical blocks in order. At least one CRC-valid env
+ * block is required before any erase, and every written page is read back.
+ * 0=OK. */
+int zxbw_env_import_full(const uint8_t *src, size_t len, char *msg, size_t msg_sz);
+/* CRC validity of the live env block: 1=valid, 0=invalid/unreadable. */
+int zxbw_env_crc_ok(void);
+
 int uboot_env_ensure_order(void);
 /* 只读检查 env 的 bootcmd 是否已是委托链(bootm 前含内核分区整区 nand read)。
  * U-Boot 本次开机已读走旧 env, 刚写入的委托链对本次不生效 —— 委托位开着
@@ -353,6 +406,10 @@ int ubi_reuse_probe(uint32_t *kern_res, uint32_t *rootfs_res);
 int ubi_reuse_write(const uint8_t *kern, size_t kern_len,
 		    const uint8_t *root, size_t root_len,
 		    char *msg_buf, size_t msg_sz);
+/* 清空配置（factoryreset 等价）：只把 rootfs_data 卷已映射的 LEB 擦成空闲块，
+ * 不动 kernel/rootfs/卷表/本就空闲的 PEB，不重建 UBI、不换固件。返回释放块数
+ * 经 *freed 输出；卷表缺失/无 rootfs_data 时返回 -1 并写 msg。 */
+int ubi_clear_overlay(uint32_t *freed, char *msg_buf, size_t msg_sz);
 /* ---- 固件包上传探测 (只读, 不写 flash / 不改布局) ----
  * 上传后先探测再提示用户: 包类型、内核是否有独立分区(裸 FIT 落 kernel 区)、
  * DTB 声明的写入布局。写入仍由 mtd8_flash_image 执行。 */
