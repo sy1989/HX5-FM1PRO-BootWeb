@@ -10,7 +10,6 @@ int bootweb_main(int argc, char *const argv[])
 	char sn[32];
 	struct zxbw_state st;
 	int enter_web = 0;
-	int env_upgraded = 0;
 
 	(void)argc;
 	(void)argv;
@@ -31,8 +30,11 @@ int bootweb_main(int argc, char *const argv[])
 	bprintf("\n[BootWeb] ZTE %s BootWeb %s (NAND ID=%02x %02x %02x)\n",
 		hw_get_model_name(), BOOTWEB_VERSION, nand_id[0], nand_id[1], nand_id[2]);
 
-	if (uboot_env_ensure_order() > 0)
-		env_upgraded = 1;
+	/* 解析写入布局 (持久锁 → flash 探测 → OEM 默认)，引导链与刷写引擎都依赖它。
+	 * env 的 bootcmd 不在开机时对账: 刷写/切换引导方式/自升级/启动已安装
+	 * 系统这些「改变状态的操作」各自负责写入; 开机只做只读校验
+	 * (uboot_env_delegate_chain_ok), env 未生效时由读内存兜底保证本次能启动。 */
+	bw_layout_init();
 
 	zxbw_load_state(&st);
 	zxbw_get_identity(mac, sn);
@@ -89,9 +91,22 @@ int bootweb_main(int argc, char *const argv[])
 	dcache_clean_range((void *)FIT_LOAD_ADDR, 64U);
 
 	if (st.mode == ZXBW_MODE_OEM_ONCE) {
-		if (env_upgraded) {
-			bprintf("[BootWeb] U-Boot env upgraded -> rebooting once for OEM boot\n");
-			soc_reset();
+		/* 「启动已安装系统」+ 委托模式: env 委托链若还没生效(刚写入
+		 * 未生效/env 写入失败), 交回后 U-Boot 旧 bootcmd 没有 bootm
+		 * 前的整区 nand read, bootm 0x8c000000 撞空地址落到
+		 * bootcmd_orig -> 这次启动进的是原厂系统而不是已安装系统。
+		 * 此时 bootweb 先把 kernel1 已装内核读入 FIT_LOAD_ADDR
+		 * (0x8c000000) 再交回, 旧链的 bootm 正好接到它。 */
+		if (bw_bootdelegate_get() && kernel1_fit_header_ok() &&
+		    !uboot_env_delegate_chain_ok()) {
+			uint32_t fit_sz = 0;
+			if (kernel1_load_fit_to_ram(FIT_LOAD_ADDR, &fit_sz) == 0) {
+				bprintf("[BootWeb] delegate env 未生效 -> bootweb 先读内核 %u 字节交回\n",
+					fit_sz);
+			} else {
+				mmio_w32(FIT_LOAD_ADDR, 0U);
+				dcache_clean_range((void *)FIT_LOAD_ADDR, 64U);
+			}
 		}
 		bprintf("[BootWeb] One-shot OEM boot flag detected -> clearing to OWRT and booting OEM\n");
 		st.mode = ZXBW_MODE_OWRT;
@@ -102,8 +117,30 @@ int bootweb_main(int argc, char *const argv[])
 	{
 		uint32_t fit_sz = 0;
 		uint64_t t_start = get_time_ms();
+
+		/* 委托引导: 委托位 + kernel1 裸 FIT 在位 + env 确实已是委托链
+		 * (bootm 前含整区 nand read) 三者齐备才交回。U-Boot 本次开机
+		 * 已把 env 读进 RAM —— 委托链刚写入还没生效(env 写入失败/被
+		 * 外部改回/首次设置)时交回, bootm 0x8c000000 撞空地址只能落
+		 * 到 bootcmd_orig 兜底, 已装系统可能起不来; 此时 bootweb 本次
+		 * 不交回, 照旧自己整区读内核引导。env 的补写由刷写/切换引导
+		 * 方式等操作完成, 下次开机起才真正委托。 */
+		if (bw_bootdelegate_get() && kernel1_fit_header_ok() &&
+		    uboot_env_delegate_chain_ok()) {
+			bprintf("[BootWeb] delegate: kernel1 FIT ok -> not loading, hand over to bootcmd_orig\n");
+			led_set(GPIO_LED_POWER, 1);
+			led_set(GPIO_LED_PON, 1);
+			return 0;
+		}
+
 		if (mtd8_load_fit_to_ram(FIT_LOAD_ADDR, &fit_sz) == 0) {
 			bprintf("[BootWeb] Loaded OpenWrt FIT (%u bytes) to 0x%08x in %u ms\n",
+				fit_sz, (unsigned)FIT_LOAD_ADDR,
+				(unsigned)(get_time_ms() - t_start));
+			led_set(GPIO_LED_POWER, 1);
+			led_set(GPIO_LED_PON, 1);
+		} else if (kernel1_load_fit_to_ram(FIT_LOAD_ADDR, &fit_sz) == 0) {
+			bprintf("[BootWeb] Loaded combo kernel FIT (%u bytes) from kernel1 to 0x%08x in %u ms\n",
 				fit_sz, (unsigned)FIT_LOAD_ADDR,
 				(unsigned)(get_time_ms() - t_start));
 			led_set(GPIO_LED_POWER, 1);
@@ -111,10 +148,6 @@ int bootweb_main(int argc, char *const argv[])
 		} else if (oem_k1_is_valid()) {
 			mmio_w32(FIT_LOAD_ADDR, 0U);
 			dcache_clean_range((void *)FIT_LOAD_ADDR, 64U);
-			if (env_upgraded) {
-				bprintf("[BootWeb] U-Boot env upgraded -> rebooting once for OEM boot\n");
-				soc_reset();
-			}
 			bprintf("[BootWeb] No OpenWrt firmware & OEM kernel1 valid -> booting OEM\n");
 			return 0;
 		} else {

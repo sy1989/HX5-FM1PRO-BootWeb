@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 #include "hw.h"
-#include "webui.h"
+#include "web.inc"
 
 static uint8_t g_mac[6];
 
@@ -915,12 +915,23 @@ struct tcp_conn {
 	uint32_t resp_total_len;
 	int resp_active;
 	int pending_reboot;
+	int pending_ramboot;
 };
 
 static struct tcp_conn g_conns[TCP_SLOTS];
 static uint32_t g_iss_seed = 0x13572468U;
 static volatile int g_reboot_requested;
 static uint64_t g_reboot_at_ms;
+/* RAM boot is deferred until the HTTP 200 response has been ACKed and FINed:
+ * do_bootm never returns on success, so it must not run inside a live socket.
+ * The FIT stays in UPLOAD_BUF_ADDR (untouched by the response path). */
+static volatile int g_ramboot_requested;
+static uint64_t g_ramboot_at_ms;
+static const uint8_t *g_ramboot_fit;
+static size_t g_ramboot_len;
+/* 两步刷写: upload_fw 与 flash_commit 共享的已上传固件状态 */
+static size_t g_fw_len;
+static int g_fw_valid;
 
 /* 128 KiB cache for streaming MTD backups (supports all mtd0..mtd12) */
 #define MAX_MTD_PARTS		13U
@@ -1176,7 +1187,9 @@ static void dispatch_http_request(struct tcp_conn *c)
 	path[j] = '\0';
 
 	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/") == 0) {
-		start_http_resp(c, 200, "text/html; charset=utf-8", NULL,
+		/* BOOTWEB_HTML is stored gzip-compressed (see mk_webinc.py). */
+		start_http_resp(c, 200, "text/html; charset=utf-8",
+				"Content-Encoding: gzip\r\n",
 				(const uint8_t *)BOOTWEB_HTML,
 				(uint32_t)(sizeof(BOOTWEB_HTML) - 1U), -1);
 		return;
@@ -1260,6 +1273,46 @@ static void dispatch_http_request(struct tcp_conn *c)
 		return;
 	}
 
+	if (bw_strcmp(method, "POST") == 0 && bw_strcmp(path, "/api/layout?set=oem") == 0) {
+		bw_layout_select(BW_LAYOUT_OEM);
+		g_bkp_cached_mtd = -1;
+	} else if (bw_strcmp(method, "POST") == 0 &&
+		   bw_strcmp(path, "/api/layout?set=compact") == 0) {
+		bw_layout_select(BW_LAYOUT_COMPACT);
+		g_bkp_cached_mtd = -1;
+	} else if (bw_strcmp(method, "POST") == 0 &&
+		   bw_strcmp(path, "/api/layout?set=auto") == 0) {
+		bw_layout_select(BW_LAYOUT_AUTO);
+		g_bkp_cached_mtd = -1;
+	}
+	/* 引导方式没有独立切换端点: env 只由 /api/flash_commit?boot= 随刷写写入,
+	 * 开机链只读校验 (uboot_env_delegate_chain_ok) + 读内存兜底保证启动。 */
+	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/api/layout") == 0) {
+		const char *locked = "auto";
+		struct zxbw_state st;
+
+		if (zxbw_load_state(&st) == 0) {
+			uint8_t b = (uint8_t)(st.reserved0 & ZXBW_LAYOUT_MASK) >> 1U;
+			if (b == 1U)
+				locked = "oem";
+			else if (b == 2U)
+				locked = "compact";
+		}
+		bsnprintf(json_buf, sizeof(json_buf),
+			  "{\"ok\":true,\"locked\":\"%s\",\"kern_start\":%u,\"kern_blocks\":%u,"
+			  "\"ubi_start\":%u,\"ubi_blocks\":%u,\"ubi_mb\":%u,"
+			  "\"boot\":\"%s\",\"k1_fit\":%d}",
+			  locked,
+			  (unsigned)g_kern_start_blk, (unsigned)g_kern_nr_blks,
+			  (unsigned)g_ubi_start_blk, (unsigned)g_ubi_nr_blks,
+			  (unsigned)((uint64_t)g_ubi_nr_blks * NAND_BLOCK_SIZE / 1024U / 1024U),
+			  bw_bootdelegate_get() ? "bootcmd" : "ram",
+			  kernel1_fit_header_ok());
+		start_http_resp(c, 200, "application/json", NULL,
+				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		return;
+	}
+
 	if (bw_strcmp(method, "POST") == 0 && bw_strcmp(path, "/api/reboot") == 0) {
 		bsnprintf(json_buf, sizeof(json_buf),
 			  "{\"ok\":true,\"msg\":\"设备正在重启，请等待约 55~65 秒后访问 http://192.168.1.1/ ...\"}");
@@ -1280,12 +1333,182 @@ static void dispatch_http_request(struct tcp_conn *c)
 			return;
 		}
 		rc = mtd8_flash_image((const uint8_t *)UPLOAD_BUF_ADDR,
-				      c->rx_content_len, msg, sizeof(msg));
+				      c->rx_content_len, 0, msg, sizeof(msg));
 		g_bkp_cached_mtd = -1;
 		g_bkp_cached_lidx = 0xffffffffU;
 		bsnprintf(json_buf, sizeof(json_buf),
 			  "{\"ok\":%s,\"msg\":\"%s\"}",
 			  rc == 0 ? "true" : "false", msg);
+		start_http_resp(c, 200, "application/json", NULL,
+				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		return;
+	}
+
+	/* 两步刷写·第一步: 上传固件到内存并只读探测, 返回包类型/内核独立
+	 * 分区/DTB 声明布局, 前端据此提示用户并联动引导方式选择。 */
+	if (bw_strcmp(method, "POST") == 0 && bw_strcmp(path, "/api/upload_fw") == 0) {
+		static char msg[192];
+		struct fw_probe pr;
+		int rc;
+		const char *kind, *boot_def;
+		int locked;
+
+		if (c->rx_content_len == 0 || c->rx_content_len > UPLOAD_MAX_SIZE) {
+			g_fw_valid = 0;
+			bsnprintf(json_buf, sizeof(json_buf),
+				  "{\"ok\":false,\"msg\":\"上传固件大小无效或超出限制\"}");
+			start_http_resp(c, 200, "application/json", NULL,
+					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			return;
+		}
+		g_fw_len = c->rx_content_len;
+		rc = fw_probe_image((const uint8_t *)UPLOAD_BUF_ADDR, g_fw_len,
+				    &pr, msg, sizeof(msg));
+		if (rc != 0) {
+			g_fw_valid = 0;
+			bsnprintf(json_buf, sizeof(json_buf),
+				  "{\"ok\":false,\"msg\":\"%s\"}", msg);
+			start_http_resp(c, 200, "application/json", NULL,
+					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			return;
+		}
+		g_fw_valid = 1;
+		kind = (pr.kind == FWPROBE_COMBO) ? "combo" : "ubi";
+		locked = pr.has_kernel_part ? 0 : 1;
+		boot_def = pr.has_kernel_part ? "bootcmd" : "ram";
+		{
+			uint32_t kres = 0, rres = 0;
+			int uok = ubi_reuse_probe(&kres, &rres);
+			bsnprintf(json_buf, sizeof(json_buf),
+				  "{\"ok\":true,\"kind\":\"%s\",\"kernel_part\":%d,\"dts\":%d,"
+				  "\"kern_start\":%u,\"kern_blocks\":%u,\"ubi_start\":%u,\"ubi_blocks\":%u,"
+				  "\"kern_mb\":%u,\"ubi_mb\":%u,\"boot_default\":\"%s\",\"boot_locked\":%d,"
+				  "\"ubi_ok\":%s,\"kern_res\":%u,\"rootfs_res\":%u,"
+				  "\"msg\":\"已上传并识别\"}",
+				  kind, pr.has_kernel_part, pr.dts,
+				  (unsigned)pr.kern_start_blk, (unsigned)pr.kern_blks,
+				  (unsigned)pr.ubi_start_blk, (unsigned)pr.ubi_blks,
+				  (unsigned)pr.kern_mb, (unsigned)pr.ubi_mb,
+				  boot_def, locked,
+				  uok ? "true" : "false", uok ? kres : 0, uok ? rres : 0);
+		}
+		start_http_resp(c, 200, "application/json", NULL,
+				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		return;
+	}
+
+	/* 两步刷写·第二步: 确认写入 (使用 upload_fw 已上传的镜像)。
+	 * 引导方式随请求执行: boot=bootcmd 仅在内核有独立分区时生效;
+	 * reuse=1 时 kernel+SquashFS 包优先就地更新（利用之前 UBI 卷），
+	 * 条件不满足自动回退全量重建。 */
+	{
+		size_t i, j;
+		size_t nl, pl;
+		int bootcmd, reuse;
+
+		nl = bw_strlen("boot=bootcmd");
+		pl = bw_strlen(path);
+		bootcmd = 0;
+		if (pl >= nl) {
+			for (i = 0; i + nl <= pl; i++) {
+				for (j = 0; j < nl; j++) {
+					if (path[i + j] != "boot=bootcmd"[j])
+						break;
+				}
+				if (j == nl) {
+					bootcmd = 1;
+					break;
+				}
+			}
+		}
+		nl = bw_strlen("reuse=1");
+		pl = bw_strlen(path);
+		reuse = 0;
+		if (pl >= nl) {
+			for (i = 0; i + nl <= pl; i++) {
+				for (j = 0; j < nl; j++) {
+					if (path[i + j] != "reuse=1"[j])
+						break;
+				}
+				if (j == nl) {
+					reuse = 1;
+					break;
+				}
+			}
+		}
+		if (bw_strcmp(method, "POST") == 0 &&
+		    bw_strncmp(path, "/api/flash_commit", 17) == 0) {
+			static char msg[192];
+			struct fw_probe pr;
+			int rc, has_part;
+
+			if (!g_fw_valid || g_fw_len == 0) {
+				bsnprintf(json_buf, sizeof(json_buf),
+					  "{\"ok\":false,\"msg\":\"尚未上传固件，请先执行「上传并检测」\"}");
+				start_http_resp(c, 200, "application/json", NULL,
+						(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+				return;
+			}
+			has_part = (fw_probe_image((const uint8_t *)UPLOAD_BUF_ADDR, g_fw_len,
+						   &pr, msg, sizeof(msg)) == 0) &&
+				   pr.has_kernel_part;
+			rc = mtd8_flash_image((const uint8_t *)UPLOAD_BUF_ADDR, g_fw_len,
+					      reuse, msg, sizeof(msg));
+			g_bkp_cached_mtd = -1;
+			g_bkp_cached_lidx = 0xffffffffU;
+			g_fw_valid = 0;
+			if (rc != 0) {
+				bsnprintf(json_buf, sizeof(json_buf),
+					  "{\"ok\":false,\"msg\":\"%s\"}", msg);
+				start_http_resp(c, 200, "application/json", NULL,
+						(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+				return;
+			}
+			if (has_part && bootcmd) {
+				int erc = uboot_env_apply_boot_mode(1);
+				bsnprintf(json_buf, sizeof(json_buf),
+					  erc == 0 ? "{\"ok\":true,\"msg\":\"%s；引导方式：委托 bootcmd（bootm 前整区读内核分区）\"}"
+						   : "{\"ok\":true,\"msg\":\"%s；委托 bootcmd 写入 env 失败：本次开机仍由 bootweb 读内核引导，下次开机自动补写委托链\"}",
+					  msg);
+			} else {
+				uboot_env_apply_boot_mode(0);
+				bsnprintf(json_buf, sizeof(json_buf),
+					  "{\"ok\":true,\"msg\":\"%s%s\"}", msg,
+					  bootcmd ? "；内核在 UBI 卷内，引导方式已按默认设为 bootweb 读内存"
+						  : "；引导方式：bootweb 读内存");
+			}
+			start_http_resp(c, 200, "application/json", NULL,
+					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			return;
+		}
+	}
+
+	if (bw_strcmp(method, "POST") == 0 && bw_strcmp(path, "/api/boot_ram") == 0) {
+		static char msg[200];
+
+		if (c->rx_content_len == 0 || c->rx_content_len > FIT_MAX_SIZE) {
+			bsnprintf(json_buf, sizeof(json_buf),
+				  "{\"ok\":false,\"msg\":\"内存引导镜像大小无效或超过 31 MiB 上限\"}");
+			start_http_resp(c, 200, "application/json", NULL,
+					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			return;
+		}
+		if (fit_validate_initramfs((const uint8_t *)UPLOAD_BUF_ADDR,
+					   c->rx_content_len, msg, sizeof(msg)) != 0) {
+			bsnprintf(json_buf, sizeof(json_buf),
+				  "{\"ok\":false,\"msg\":\"%s\"}", msg);
+			start_http_resp(c, 200, "application/json", NULL,
+					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			return;
+		}
+
+		/* Accepted: run do_bootm only after this response is fully ACKed.
+		 * No flash write and no env/bootcmd change on this path. */
+		g_ramboot_fit = (const uint8_t *)UPLOAD_BUF_ADDR;
+		g_ramboot_len = c->rx_content_len;
+		c->pending_ramboot = 1;
+		bsnprintf(json_buf, sizeof(json_buf),
+			  "{\"ok\":true,\"msg\":\"校验通过，正在引导内存系统；页面随后会断开，断电或重启即回到原系统\"}");
 		start_http_resp(c, 200, "application/json", NULL,
 				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
 		return;
@@ -1316,7 +1539,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 	if (bw_strcmp(method, "POST") == 0 && bw_strncmp(path, "/api/restore_mtd?mtd=", 21) == 0) {
 		static char msg[256];
 		const char *p = path + 21;
-		int mtd_idx = 0, has_digit = 0, rc;
+		int mtd_idx = 0, has_digit = 0, rc, mode = 0;
 		while (*p >= '0' && *p <= '9') {
 			mtd_idx = mtd_idx * 10 + (*p - '0');
 			has_digit = 1;
@@ -1331,6 +1554,22 @@ static void dispatch_http_request(struct tcp_conn *c)
 					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
 			return;
 		}
+		/* 可选 &mode=padnand|skipnand|oob；缺省 0=自动 */
+		if (*p == '&') {
+			if (bw_strncmp(p, "&mode=padnand", 13) == 0)
+				mode = 1;
+			else if (bw_strncmp(p, "&mode=skipnand", 14) == 0)
+				mode = 2;
+			else if (bw_strncmp(p, "&mode=oob", 9) == 0)
+				mode = 3;
+			else if (bw_strncmp(p, "&mode=auto", 10) != 0) {
+				bsnprintf(json_buf, sizeof(json_buf),
+					  "{\"ok\":false,\"msg\":\"无效的还原模式参数\"}");
+				start_http_resp(c, 200, "application/json", NULL,
+						(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+				return;
+			}
+		}
 		if (c->rx_content_len == 0 || c->rx_content_len > RESTORE_MAX_SIZE) {
 			bsnprintf(json_buf, sizeof(json_buf),
 				  "{\"ok\":false,\"msg\":\"上传备份文件大小无效或超出 100 MiB 上限\"}");
@@ -1339,7 +1578,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 			return;
 		}
 		rc = mtd_restore_partition((uint32_t)mtd_idx, (const uint8_t *)UPLOAD_BUF_ADDR,
-					   c->rx_content_len, msg, sizeof(msg));
+					   c->rx_content_len, mode, msg, sizeof(msg));
 		g_bkp_cached_mtd = -1;
 		g_bkp_cached_lidx = 0xffffffffU;
 		bsnprintf(json_buf, sizeof(json_buf),
@@ -1420,6 +1659,8 @@ static void parse_http_headers(struct tcp_conn *c)
 					max_upload = UPLOAD_MAX_SIZE;
 				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/update_bootweb ", 25) == 0)
 					max_upload = BOOTWEB_MAX_UIMAGE_SIZE;
+				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/boot_ram ", 19) == 0)
+					max_upload = FIT_MAX_SIZE;
 				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/restore_mtd?mtd=", 26) == 0)
 					max_upload = RESTORE_MAX_SIZE;
 
@@ -1550,6 +1791,10 @@ static void handle_tcp(int port, const uint8_t *eth_src, uint32_t src_ip,
 					g_reboot_requested = 1;
 					g_reboot_at_ms = now + 150ULL;
 				}
+				if (c->pending_ramboot && !g_ramboot_requested) {
+					g_ramboot_requested = 1;
+					g_ramboot_at_ms = now + 150ULL;
+				}
 				c->state = TS_FREE;
 				return;
 			}
@@ -1607,6 +1852,10 @@ static void handle_tcp(int port, const uint8_t *eth_src, uint32_t src_ip,
 		if (c->pending_reboot && !g_reboot_requested) {
 			g_reboot_requested = 1;
 			g_reboot_at_ms = now + 150ULL;
+		}
+		if (c->pending_ramboot && !g_ramboot_requested) {
+			g_ramboot_requested = 1;
+			g_ramboot_at_ms = now + 150ULL;
 		}
 		tcp_send_seg(c, TCP_ACK_F, c->snd_nxt, NULL, 0);
 		if (c->state == TS_FIN_WAIT) {
@@ -1752,6 +2001,9 @@ void bootweb_server_run(const uint8_t mac[6], const char *sn)
 	bw_memcpy(g_mac, mac, 6);
 	bw_memset(g_conns, 0, sizeof(g_conns));
 	g_reboot_requested = 0;
+	g_ramboot_requested = 0;
+	g_ramboot_fit = (const uint8_t *)0;
+	g_ramboot_len = 0U;
 	g_bkp_cached_mtd = -1;
 	g_bkp_cached_lidx = 0xffffffffU;
 	bw_memset(g_bkp_map_ready, 0, sizeof(g_bkp_map_ready));
@@ -1793,6 +2045,18 @@ void bootweb_server_run(const uint8_t mac[6], const char *sn)
 			last_led_ms = now;
 			led_on = !led_on;
 			led_set(GPIO_LED_FAULT, led_on);
+		}
+
+		/* One-shot RAM boot runs only after the 200 response was ACKed and
+		 * the socket closed. do_bootm never returns on success; on failure
+		 * it returns here and the recovery page stays available. */
+		if (g_ramboot_requested && now >= g_ramboot_at_ms) {
+			static char rbmsg[200];
+			g_ramboot_requested = 0;
+			bootweb_boot_ram_fit(g_ramboot_fit, g_ramboot_len, rbmsg, sizeof(rbmsg));
+			bprintf("[BootWeb] RAM boot rejected: %s\n", rbmsg);
+			g_ramboot_fit = (const uint8_t *)0;
+			g_ramboot_len = 0U;
 		}
 
 		if (g_reboot_requested && now >= g_reboot_at_ms)

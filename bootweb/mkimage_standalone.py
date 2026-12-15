@@ -10,6 +10,11 @@ IH_ARCH_ARM64 = 22
 IH_TYPE_STANDALONE = 1
 IH_COMP_NONE = 0
 
+# Pad the file out to a whole 128 KiB multiple (NAND-friendly), matching the
+# U-Boot "nand read ... 0x40000" whole-region read.  The uImage header keeps
+# the real payload length, so bootm never loads the 0xFF tail.
+ALIGN = 128 * 1024
+
 
 def main():
     if len(sys.argv) not in (4, 5):
@@ -52,10 +57,15 @@ def main():
         IH_COMP_NONE,
         name,
     )
+    # 128 KiB alignment; 0xFF tail keeps NAND pages in erased state.
+    pad = -(len(data) + 64) % ALIGN
     with open(out_path, "wb") as f:
         f.write(hdr)
         f.write(data)
-    print(f"Created {out_path}: payload={len(data)} B, total={len(data)+64} B, dcrc=0x{dcrc:08x}")
+        f.write(b"\xff" * pad)
+    total = 64 + len(data) + pad
+    print(f"Created {out_path}: payload={len(data)} B, total={total} B "
+          f"(aligned to {ALIGN // 1024} KiB), dcrc=0x{dcrc:08x}")
     return 0
 
 

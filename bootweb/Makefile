@@ -21,13 +21,16 @@ OBJS_G7615 := start.g7615.o $(SRCS_C:.c=.g7615.o)
 
 all: bootweb.uImage bootweb-g7615.uImage ctl/zx_bootweb_ctl ctl/zx_bootweb_ctl_ponwrt
 
-%.o: %.c hw.h webui.h
+web.inc: ../tools/page.py ../tools/mk_webinc.py ../web/index.html ../web/app.css ../web/core.js ../web/app.js
+	python3 ../tools/mk_webinc.py web.inc
+
+%.o: %.c hw.h web.inc
 	$(CC) $(CFLAGS) -c $< -o $@
 
 start.o: start.S
 	$(CC) $(CFLAGS) -c $< -o $@
 
-%.g7615.o: %.c hw.h webui.h eth_zx279132_hw.h
+%.g7615.o: %.c hw.h web.inc eth_zx279132_hw.h
 	$(CC) $(CFLAGS) -DSOC_ZX279132 -c $< -o $@
 
 start.g7615.o: start.S
@@ -58,6 +61,6 @@ ctl/zx_bootweb_ctl_ponwrt: ctl/zx_bootweb_ctl.c
 	$(LINUX_CC) -DPONWRT_FIRMWARE -Os -s -static -Wall -Wextra -Werror $< -o $@
 
 clean:
-	rm -f *.o *.elf *.bin bootweb.uImage bootweb-g7615.uImage ctl/zx_bootweb_ctl ctl/zx_bootweb_ctl_ponwrt
+	rm -f *.o *.elf *.bin web.inc bootweb.uImage bootweb-g7615.uImage ctl/zx_bootweb_ctl ctl/zx_bootweb_ctl_ponwrt
 
 .PHONY: all clean

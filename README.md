@@ -6,6 +6,25 @@
 
 ---
 
+## 本轮主要更新
+
+1. **两步刷写流程（先检测、后写入）**：
+   - 固件「上传」与「写入」拆分为两步：上传后先在设备端只读探测固件（包类型 / 是否含独立 kernel 分区 / 设备树声明的分区布局），页面以高亮行展示识别结果、当前分区布局与本次写入将覆盖的原厂 `mtd` 分区，确认无误后再点「确认写入」。
+   - 引导方式随检测结果联动：固件含独立 kernel 分区时默认「委托 bootcmd」且可改；kernel 位于 UBI 内时锁定「BootWeb 读内存引导」不可选。
+2. **委托 bootcmd 引导（独立 kernel 分区机型）**：
+   - 刷写时自动改写 U-Boot `bootcmd`：在 `bootm` 前插入按内核分区固定长度的 `nand read`（换内核无需再改 env），由 U-Boot 直接整区读内核引导，BootWeb 不再经手内存加载；委托位持久化在 `zxbw` 状态区。
+   - 启动安全兜底：每次开机只读校验 env 中委托链是否已生效，未生效（刚写入待下次 / 写失败 / 被外部改回）时本次仍由 BootWeb 自己读内核引导；「启动已安装系统」路径同样兜底，两条启动路径均闭环，不会落回异常的原厂 bootcmd。
+   - env 写入时机收敛：仅在刷写确认时写入引导方式相关 env，开机与日常操作只读不写。
+3. **UBI 就地更新（免全量重建）**：
+   - 取消手动「重建 UBI」按钮：首次刷机自动建区；已有健康 UBI（卷表 CRC + 卷名匹配校验通过）时仅擦写 `kernel`/`rootfs`/`data` 卷映射的物理块并清空 `rootfs_data`，二次刷机擦写量远小于全量重建；布局或卷不兼容时自动回退全量重建。
+4. **镜像与网页瘦身**：
+   - 网页资源经 esbuild 压缩（JS/CSS minify）后 gzip 内嵌（56.6 KB → 19 KB，约 33%），HTTP 响应带 `Content-Encoding: gzip`。
+   - `bootweb-g7615.uImage` 以 `0xFF`（NAND 擦除态）补齐至 128 KiB 整数倍，头部记录真实 payload 大小与 CRC，实际本版镜像恰为 128 KiB 整。
+5. **BootWeb 自升级浏览器端预检**：
+   - 选择升级镜像时即在浏览器本地解析 uImage 魔数 / 头 CRC / 数据 CRC / 体积范围，任何一项不通过直接提示原因且禁止上传；设备端原有 8 项校验与试写预检保持不变。
+
+---
+
 ## 界面预览
 
 ### 1. Windows 一键刷机工具
@@ -26,8 +45,8 @@
 2. **开箱即用网页恢复台（`http://192.168.1.1/`）**：
    - 裸机直接驱动 **`ZX279131` / `ZX279132`（含 G7615 2.5G + 3×1G LAN）** 交换机 / PP DMA / MDIO（自动清除原厂 U-Boot 对 PHY 设置的掉电标志），网线插入任意 LAN 口即可连接。
    - 内置轻量 DHCP 服务（自动为电脑下发 `192.168.1.100/24`）及流式 HTTP / TCP 栈，支持浏览器直接上传大容量固件。
-3. **一键「重建 UBI」释放大空间 + 运行时设备树兼容**：
-   - 首次刷机前可在恢复台一键点击 **「重建 UBI」**，将原厂拆分的多段后端应用/数据分区整理为完整连续的大 UBI 分区（`ZX279131` 为 **201.5 MiB**，`G7615` 为 **193 MiB**）。
+3. **UBI 布局自动整理 + 运行时设备树兼容**：
+   - 首次刷机时自动将原厂拆分的多段后端应用/数据分区整理为完整连续的大 UBI 分区（`ZX279131` 为 **201.5 MiB**，`G7615` 为 **193 MiB**）；已存在健康 UBI 时就地增量更新（仅擦写 kernel/rootfs/data 卷映射块），无需全量重建。
    - 同时内置 **运行时 FIT-FDT 动态修补**：即使刷入按旧版分区表打包的固件，BootWeb 也会在加载进内存引导时自动修补设备树分区的长度与节点，并重算外层 FIT 哈希（CRC32 + SHA-1）。
 4. **网页自升级与全部分区单独备份**：
    - 内置 **「更新 BootWeb」** 卡片：上传新版 `bootweb.uImage`（`G7615` 对应 `bootweb-g7615.uImage`）时自动执行 8 项安全校验（体积范围、Legacy `uImage` 魔数、头/数据 CRC32、加载/入口地址 `0x8f000000`、ARM64 Standalone 类型与镜像标识），仅刷写恢复引导块并保留状态分区，支持一键重启直接体验新版。
@@ -43,16 +62,22 @@ ZTE-BootWeb/
 ├── docs/
 │   ├── bootweb-ui.jpg          # ZTE BootWeb 网页恢复台实拍截图
 │   └── windows-flasher-ui.png  # Windows 一键刷机工具界面截图
+├── web/                        # 恢复台单页界面源码（构建时经 esbuild 压缩 + gzip 内嵌）
+│   ├── index.html / app.css
+│   ├── core.js                 # 基础工具（HTTP、CRC32、DOM）
+│   └── app.js                  # 页面逻辑（刷写检测、备份、还原、自升级）
+├── tools/
+│   ├── page.py                 # 合并压缩网页资源，产出单页 HTML
+│   └── mk_webinc.py            # 将页面 gzip 后生成为 C 头 web.inc
 ├── bootweb/                    # AArch64 裸机恢复控制台与控制工具源码
 │   ├── start.S                 # 入口上下文保存、栈切换、BSS 清零、Cache/Timer 汇编原语
 │   ├── bootweb.ld              # 链接脚本（加载/运行基址 0x8f000000）
-│   ├── main.c                  # 引导控制、3 秒物理按键检测窗、FIT 加载跳转
+│   ├── main.c                  # 引导控制、3 秒物理按键检测窗、委托引导交接、FIT 加载跳转
 │   ├── hw.h / hw.c             # SPIFC SPI-NAND 驱动、GPIO/LED、UART0、CRC32/SHA-1、写保护白名单
-│   ├── ubi_flash.c             # UBI 扫描/合成、重建 UBI、FIT-FDT 动态修补、BootWeb 自升级
+│   ├── ubi_flash.c             # UBI 扫描/就地更新、固件探测、FIT-FDT 动态修补、env 引导方式管理、BootWeb 自升级
 │   ├── eth_httpd.c             # PP/Switch/MDIO 裸机网卡驱动 + ARP/ICMP/DHCP/TCP/HTTP 服务
 │   ├── eth_zx279132_hw.h       # ZX279132 (G7615) 交换机/MDIO/2.5G PHY 硬件初始化
-│   ├── webui.h                 # 恢复台单页 HTML/JS 界面
-│   ├── mkimage_standalone.py   # 生成带 64 字节 Legacy uImage 头的 bootweb.uImage / bootweb-g7615.uImage
+│   ├── mkimage_standalone.py   # 生成带 64 字节 Legacy uImage 头的镜像（128 KiB 对齐填充）
 │   ├── install_from_telnet.py  # Linux 下通过原厂 Telnet 免拆安装与分区备份脚本
 │   └── ctl/
 │       ├── zx_bootweb_ctl.c    # 设备端管理与安装工具（支持 OEM 与 OpenWrt）
@@ -103,11 +128,11 @@ python3 bootweb/install_from_telnet.py --host 192.168.1.1
 ### 第二步：在 BootWeb 网页刷入系统固件
 
 1. 在浏览器打开 **`http://192.168.1.1/`**（如首次安装完工具已自动弹出，可直接使用）。
-2. **【首次刷机必做】** 如需留存原厂系统各分区，请先在页面下方 **「全部分区备份下载」** 逐个下载 `mtd0` ~ `mtd12`（尤其是即将被合并覆盖的 `mtd8` ~ `mtd12`），再点击页面「刷入 OpenWrt」区域内的 **「重建 UBI」** 按钮并确认，等待约 5~10 秒至提示「重建 UBI 完成」（此后日常升级固件**无需**重复点击重建）。
-3. 点击文件选择框选取 OpenWrt 固件（支持 `*-squashfs-sysupgrade.bin` 或 `*-squashfs-factory-ubi.bin`），再点击 **「上传并刷入固件」**。
+2. **【首次刷机建议】** 如需留存原厂系统各分区，请先在页面下方 **「全部分区备份下载」** 逐个下载原厂分区备份（尤其是即将被覆盖的 `mtd8` ~ 末尾分区）。
+3. 在 **「系统刷写」** 区域选择 OpenWrt 固件文件（支持 `*-squashfs-sysupgrade.bin` 或 `*-squashfs-factory-ubi.bin`），点击 **「上传固件」**。设备端将自动识别固件类型与分区布局，页面展示识别结果、当前布局与本次写入覆盖的原厂分区；确认无误后点击 **「确认写入」**（未上传或检测未通过时按钮保持禁用）。
 4. 等待进度条走完并提示写入校验完成后，点击 **「立即重启设备」**，等待约 **55~65 秒**即可进入新系统。
 
-> **注意**：点击「重建 UBI」合并释放大空间后，`kernel2` 及之后的原厂后端应用分区将被格式化为单一 OpenWrt UBI 区（原厂主系统 `kernel1` 与底层引导仍只读保留）；如后续想回到原厂系统，可在恢复台下方 **「分区还原与原厂系统」** 展开上传还原 `kernel2` ~ 末尾原厂分区备份后切回或卸载恢复原厂引导（详见下文第五步）。
+> **注意**：首次刷入 OpenWrt 时会自动将 `kernel2` 及之后的原厂后端应用分区整理为单一连续 UBI 区（原厂主系统 `kernel1` 与底层引导仍只读保留）；如后续想回到原厂系统，可在恢复台下方 **「分区还原与原厂系统」** 展开上传还原原厂分区备份后切回或卸载恢复原厂引导（详见下文第五步）。
 
 ---
 
@@ -145,10 +170,10 @@ python3 bootweb/install_from_telnet.py --host 192.168.1.1
 `bootrom`、`u-boot`、配置校准分区及原厂主系统 `kernel1`（`ZX279131` 为 `mtd0 ~ mtd7`；`G7615` 为 `mtd0 ~ mtd6`）始终保持只读保护且未被改动，回原厂无需还原这些分区。
 
 1. **未刷入 OpenWrt 时自动引导原厂系统**：
-   - 若用户尚未点击「重建 UBI」或未刷入 OpenWrt（或已还原 `kernel2 ~ 末尾`），后续断电或正常重启设备时 BootWeb 会自动检测到原厂 `kernel1` 有效并直接引导进入原厂系统（通电时按住 WiFi / WPS / LED 键仍可随时回到 BootWeb 恢复台）。
-2. **还原 `kernel2` ~ 末尾原厂分区（可展开/叠合批量上传）**：
-   - 若此前执行过「重建 UBI」，请在 **「分区还原与原厂系统」** 区域点击展开 **`▶ 展开原厂分区还原列表`**。
-   - 按行逐个选齐被「重建 UBI」覆盖的分区原厂备份文件（F7610 / F7610M0 为 `mtd8~mtd11`；F7610U / F4610U 为 `mtd8~mtd12`；G7615 网页恢复台对应为 `mtd7~mtd10`）后，点击底部唯一的 **「上传并还原」** 按钮（未选齐时按钮保持禁用），BootWeb 将按顺序直接擦写覆盖原有 UBI 头并逐页校验写回原厂格式（无需预先手动还原 UBI 格式）。
+   - 若用户尚未刷入 OpenWrt（或已还原原厂分区），后续断电或正常重启设备时 BootWeb 会自动检测到原厂 `kernel1` 有效并直接引导进入原厂系统（通电时按住 WiFi / WPS / LED 键仍可随时回到 BootWeb 恢复台）。
+2. **还原原厂后端分区（可展开/叠合批量上传）**：
+   - 若此前已刷入 OpenWrt（原厂后端分区已被整理为 UBI），请在 **「分区还原与原厂系统」** 区域点击展开 **`▶ 展开原厂分区还原列表`**。
+   - 按行逐个选齐被覆盖分区的原厂备份文件（F7610 / F7610M0 为 `mtd8~mtd11`；F7610U / F4610U 为 `mtd8~mtd12`；G7615 网页恢复台对应为 `mtd7~mtd10`）后，点击底部唯一的 **「上传并还原」** 按钮（未选齐时按钮保持禁用），BootWeb 将按顺序直接擦写覆盖原有 UBI 头并逐页校验写回原厂格式（无需预先手动还原 UBI 格式）。
 3. **引导进入原厂或彻底卸载 BootWeb**：
    - **「引导进入原厂系统（保留 BootWeb）」**：写入单次原厂启动标记并立即重启进入原厂 `kernel1`，同时保留 BootWeb 与按键进入能力。
    - **「卸载 BootWeb 并恢复原厂引导」**：校验原厂 `kernel1` 头完好后，自动恢复原厂 U-Boot 环境变量（移除 `.flags` 锁）并清空 BootWeb 所在分区（`middleware` / `middle`），重启后彻底卸载 BootWeb 并回到原厂系统。
@@ -198,7 +223,7 @@ make dist
 | `others` / `parameter-tags`(`parameter_tags`) / `wlan` / `usercfg` | `0x00100000 .. 0x00580000` | 4.5 MiB | **严格只读**，仅支持网页备份下载（含 Wi-Fi 校准与 MAC/SN） |
 | `middleware` / `middle` (`mtd6`) | `0x00580000 .. 0x00680000` | 1 MiB | 前 512 KiB 存 `bootweb.uImage`，后 512 KiB 存 `zxbw_state` 启动状态；卸载回原厂时自动清空 |
 | `kernel1` (`mtd7`) | F7610U / F4610U: `0x00680000 .. 0x03680000`<br>F7610 / F7610M0: `0x00680000 .. 0x02980000` | 48 MiB / 35 MiB | **严格只读**，支持网页备份下载，保留不触碰 |
-| 统一 OpenWrt UBI 区 | `0x03680000 .. 0x10000000` | 201.5 MiB | F7610U / F4610U（13 分区 `mtd0~mtd12`）与 F7610 / F7610M0（12 分区 `mtd0~mtd11`：`kernel2`/`osgi1`/`osgi2`/`plugin_data`）均支持重建 UBI 前逐个下载备份；点击「重建 UBI」后整段管理为单一连续 UBI（自动跳过硬件坏块） |
+| 统一 OpenWrt UBI 区 | `0x03680000 .. 0x10000000` | 201.5 MiB | F7610U / F4610U（13 分区 `mtd0~mtd12`）与 F7610 / F7610M0（12 分区 `mtd0~mtd11`：`kernel2`/`osgi1`/`osgi2`/`plugin_data`）均支持刷机前逐个下载备份；首次刷入 OpenWrt 时自动整理为单一连续 UBI（自动跳过硬件坏块） |
 
 ### 2. `ZX279132`（G7615 / HX5-FM1Pro，256 MiB SPI-NAND）
 
@@ -209,10 +234,10 @@ make dist
 | `others` / `parameter_tags` / `wlan` / `usercfg` (`mtd2~mtd5`) | `0x00300000 .. 0x01100000` | 14 MiB | **严格只读**，仅支持网页备份下载（含 Wi-Fi 校准与 MAC/SN） |
 | `middle` (`mtd6`) | `0x01100000 .. 0x01700000` | 6 MiB | 存放 `bootweb-g7615.uImage` 与 `zxbw_state` 启动状态；卸载回原厂时自动清空 |
 | `kernel1` (`mtd7`) | `0x01700000 .. 0x03F00000` | 40 MiB | **严格只读**，保留原厂主系统不触碰，支持网页备份下载 |
-| 统一 OpenWrt UBI 区 (`mtd8~mtd11`) | `0x03F00000 .. 0x10000000` | 193 MiB | 重建 UBI 前支持逐个下载 `kernel2`/`osgi1`/`osgi2`/`plugin_data` 备份；点击「重建 UBI」后整段管理为单一连续 UBI（自动跳过硬件坏块） |
+| 统一 OpenWrt UBI 区 (`mtd8~mtd11`) | `0x03F00000 .. 0x10000000` | 193 MiB | 刷机前支持逐个下载 `kernel2`/`osgi1`/`osgi2`/`plugin_data` 备份；首次刷入 OpenWrt 时自动整理为单一连续 UBI（自动跳过硬件坏块） |
 
 ---
 
 ## 开源协议与免责声明
 
-本项目基于 **GNU General Public License v2.0**（详见 [LICENSE](LICENSE)）开源发布。刷机存在一定风险，请在刷写任何固件或执行「重建 UBI」前务必先在网页恢复台下载保存全部分区备份；因个人操作不当造成的设备损坏需自行承担责任。
+本项目基于 **GNU General Public License v2.0**（详见 [LICENSE](LICENSE)）开源发布。刷机存在一定风险，请在刷写任何固件或还原分区前务必先在网页恢复台下载保存全部分区备份；因个人操作不当造成的设备损坏需自行承担责任。

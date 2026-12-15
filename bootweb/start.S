@@ -60,6 +60,26 @@ _uboot_ctx:
 	.space	112
 
 	.section .text
+	/* Call a resident U-Boot function with its own gd in x18.
+	 * r0=target, r1=a0, r2=a1, r3=a2, r4=a3, r5=gd.
+	 * U-Boot's do_bootm() expects x0=cmdtp, w1=flag, w2=argc, x3=argv
+	 * and dereferences x18 as gd on every call. */
+	.global bw_call_uboot
+	.type bw_call_uboot, %function
+bw_call_uboot:
+	stp	x29, x30, [sp, #-0x20]!
+	mov	x29, sp
+	mov	x9, x0
+	mov	x0, x1
+	mov	w1, w2
+	mov	w2, w3
+	mov	x3, x4
+	mov	x18, x5
+	blr	x9
+	ldp	x29, x30, [sp], #0x20
+	ret
+	.size bw_call_uboot, . - bw_call_uboot
+
 	.global dcache_clean_range
 dcache_clean_range:
 	cbz	x1, 2f

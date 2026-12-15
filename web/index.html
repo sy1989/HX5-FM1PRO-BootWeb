@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>设备恢复</title>
+<link rel="stylesheet" href="app.css">
+<div class="shell" id="shell">
+<aside id="side">
+<div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg></span><div class="brand-text"><h1 id="title">设备轻量恢复</h1><small>U-Boot WebUI</small></div><button id="theme" type="button" title="切换亮色/暗色">亮色</button></div>
+<div class="side-scroll">
+<div class="nav-group"><div class="nav-label">启动布局</div><div id="sideTable" hidden>
+<label for="ptable">NAND 布局（决定下方分区与校验目标）
+<select id="ptable"><option value="">跟随设备当前布局</option></select></label>
+<p id="pnote" class="hint"></p>
+</div></div>
+<div class="nav-group"><div class="nav-label">恢复功能</div><nav class="vnav" aria-label="恢复功能"><button id="vSys" type="button" class="on">系统刷写</button><button id="vWhole" type="button" hidden>整片写</button></nav></div>
+<div class="nav-group"><div class="nav-label">高级功能</div><nav class="vnav" aria-label="高级功能"><button id="vParts" type="button">分区刷写</button><button id="vRam" type="button" hidden>内存引导</button><button id="vTools" type="button">bootweb 与 env</button></nav></div>
+<div class="nav-group"><div class="nav-label">系统</div><nav class="vnav" aria-label="系统"><button id="vDiag" type="button" hidden>自检</button></nav></div>
+<div class="nav-group"><div class="nav-label">分区列表</div><nav id="pnav" aria-label="分区列表"></nav></div>
+</div>
+<div class="side-actions" aria-label="设备操作">
+<button id="boot" disabled>启动已安装系统</button>
+<button id="reboot" disabled>重启</button>
+</div>
+</aside>
+<main class="content">
+<section id="notice" class="warning" role="alert" hidden></section>
+<section id="win" class="win" role="status" hidden></section>
+<section id="readyWarn" class="warning" role="status" hidden>有一个已上传并通过校验、但尚未确认写入的任务。它不会擦写 Flash，也不会占住设备：直接开始其他写入会自动放弃它，或点「放弃未确认任务」立即清除。<button id="dropReady" type="button">放弃未确认任务</button></section>
+<section id="devSec"><h2 id="devHead" title="点标题展开/收起完整信息">设备信息 <small id="devBrief">正在连接…</small><span id="devCaret">▸</span></h2>
+<pre id="device" hidden>正在连接…</pre>
+<small>本页地址 <code id="here">…</code> · 设备恢复地址 <code id="addr">…</code> · 电脑请设为同网段静态地址（如 <code id="pcip">…</code>/24），链路自动协商（100M/1G/2.5G）</small></section>
+<section id="restoreSel" class="hidden"><h2>分区刷写 <label class="adv" id="advBox" title="ZWRT 表下显示全部分区卡片"><input id="advMode" type="checkbox">高级模式</label></h2>
+<p id="cardHint" class="hint">每分区一张卡片：选镜像 → 选模式 → 刷写；带锁分区先点卡片解锁。BTL（0x0–0x20000）与 U-Boot 代码（0x20000–0x180000）始终拒绝。</p>
+<p id="bootcmdWarn" class="warning" hidden>bootcmd 里没有加载本页的命令（<code>nand read 0x93000000 0x4300000 0x80000</code> → <code>bootm 0x93000000</code>，读长度旧了也算）：下次开机会直接启动系统。ZWRT 表下 <code>zxboot</code> 会跳过已失效的 kernel0 自动起 kernel1，<b>不改也不影响进系统</b>，只是下次不再自动进本页。<button id="bootcmdFix" type="button">补上启动命令</button>把它接到原命令前面、原命令兜底，写入前确认完整内容。</p>
+<div id="cards"></div>
+<p class="hint">模式按大小判别：等于分区→padbad；更小→skipbad（紧凑）；页数×(页+OOB)→oob；手动也要复检。</p>
+<details id="partInfo"><summary>详细信息（不整块、OOB、坏块、env、others）</summary>
+<small>末尾不满整块的固件（如 0x6ea800 的 FIT）上传前确认一次、带 <code>_pad</code> 才收：擦整块、只写文件覆盖的页，其余读回 0xFF；dump 请整块对齐。<br>
+OOB 属于芯片（并口 64 B、SPI-NAND 128 B），只收与设备几何一致的 stride；spare 前两字节非 0xFF 才算坏块标记，原厂工具不支持 <code>--bb=dumpall</code>，这类备份 spare 恒为 0xFF，坏块由开机扫描与擦写失败决定。<br>
+坏块只损失自己那 128 KiB：padbad 遇镜像为 0xFF 的坏块原位跳过并计数，有真实数据才在擦除前失败；skipbad 顺延到后面的好块，好块用尽即停在分区末尾。紧凑备份不能切片。<br>
+env 不在分区刷写里：改 bootcmd、整块备份/刷写 env 在「bootweb 与 env」页（整块在高级模式）。<br>
+写 <code>others</code> 就是写 bootweb（分区内 +1 MiB 起 4 MiB）：选文件时检查这 4 MiB，空就提示会刷掉 bootweb。</small></details>
+</section>
+<section id="viewSys" class="hidden"><h2>系统刷写</h2>
+<p class="hint">HX5 恢复台：上传固件包自动识别格式并分区写入；mtd1–mtd6（引导区与出厂参数）永不写入。</p>
+<div class="pc" id="sysFullCard"><div class="ph"><b>刷入系统</b><span class="sz">自动识别：sysupgrade / factory-ubi / kernel+UBI 组合包</span></div>
+<div class="pd" id="sysFullDesc">自动按<b>内容魔数</b>识别固件包并拆包写入（不依赖包内文件名）：<b>factory-ubi</b>（UBI#）直写统一 UBI 区；<b>sysupgrade.tar</b> 成员按魔数配对——FIT 内核 + SquashFS → 合成 UBI 写统一区（可选利用之前 UBI 卷就地更新），FIT 内核 + 现成 UBI 镜像（root.ubi）→ 内核裸写内核区、UBI 写统一区，仅 UBI 镜像 → 直写统一区；<b>kernel+UBI 组合包</b>（裸 FIT 在前、UBI# 128 KiB 对齐紧跟）→ 同上。<b>写入位置优先按包内 DTB 的 fixed-partitions 声明</b>（包自带布局，写到声明位置）；无声明则自动探测。uImage 内核 / 越界 / 侵入保护区（mtd6 及之前）一律拒绝。首次刷机无需准备，直接上传即可。上传后先检测并提示，确认后才写入；刷写后重启，bootweb 自动探测找回布局并按所选引导方式启动；都无效再回原厂。</div>
+<div class="row"><input id="sysFullFile" type="file" accept=".bin,.img,.itb,.tar" aria-label="OpenWrt 固件"><button id="sysFullGo" type="button" disabled>上传并检测</button><button id="sysCommitGo" type="button" disabled>确认写入</button></div>
+<div class="row"><span class="hint">当前布局</span><span class="hint" id="sysLayoutSt">由固件包内 DTB 声明决定，无声明时自动探测</span></div>
+<div class="row"><span class="hint" id="sysProbe" hidden></span></div>
+<div class="row"><span class="hint" id="sysProbeLayout" hidden style="color:#2a7fff;font-weight:bold"></span></div>
+<div class="row"><span class="hint">引导方式</span><select id="sysBootSel" aria-label="引导方式" disabled><option value="ram">bootweb 读内存引导</option><option value="bootcmd">委托 bootcmd（bootm 前整区 nand read 内核）</option></select><span class="hint" id="sysBootSt">上传固件后按检测结果自动设定</span></div>
+<div class="row" id="sysReuseRow" hidden><label for="sysReuseChk"><input type="checkbox" id="sysReuseChk" checked>利用之前 UBI 卷（只擦已用块就地更新，rootfs_data 会清空）</label><span class="hint" id="sysReuseSt"></span></div>
+<div class="row"><span class="hint" id="sysFullNote">首次刷机无需任何准备：直接上传固件，检测通过后确认写入即可（未格式化时自动全量建区）。</span></div>
+<div class="prow" id="sysFullRow" hidden><progress class="pbar" id="sysFullBar" max="100" value="0"></progress><span class="hint" id="sysFullSt"></span></div></div>
+<div class="pc" id="sysRamBootCard"><div class="ph"><b>引导内存镜像</b><span class="sz">只写 RAM · 掉电回原系统</span></div>
+<div class="pd" id="sysRamBootDesc">上传 <code>*-initramfs.itb</code> 这种<b>裸 FIT</b>（开头是 FIT 魔数，不需要 ZTE 槽头）。后端先校验 kernel / device tree / ramdisk 与配置，再直接调用本机的 <code>do_bootm</code>；<b>不写 Flash、不改 bootcmd、不动 UBI</b>。引导成功后页面会断开，断电或重启即回到已安装系统；若仍回到本页，说明 U-Boot 拒绝了镜像，原因见串口。</div>
+<div class="row"><input id="sysRamBootFile" type="file" accept=".itb,.bin,.img" aria-label="内存引导镜像"><button id="sysRamBootGo" type="button" disabled>上传并引导</button></div>
+<div class="row"><span id="sysRamBootNote" class="hint">引导入口经 HX5 U-Boot 指纹校验：仅匹配 <code>U-Boot 2016.01-rc3 (Jul 23 2024)</code> 的 bootm 命令表记录，指纹不符或镜像结构不合法都会拒绝，不会跳到未知地址。</span></div>
+<div class="prow" id="sysRamBootRow" hidden><progress id="sysRamBootBar" class="pbar" max="100" value="0"></progress><span id="sysRamBootSt" class="hint"></span></div></div>
+</section>
+<section id="viewRam" class="hidden"></section>
+<section id="viewWhole" class="hidden"><h2>整片写</h2>
+<p class="hint">文件偏移即 Flash 偏移，按原厂 DTB 表切片。默认跳过整个 boot 分区，放开写的构建可勾选。</p>
+<div class="row"><button id="rpick" type="button">选择整片备份文件…</button><input id="rfile" type="file" hidden aria-label="整片备份镜像"><span id="rname" class="hint">未选择文件</span></div>
+<div id="wlist"></div>
+<p id="wsum" class="warning"></p>
+<label class="chk" id="wbwLine" hidden><input id="wbw" type="checkbox">同时把 bootcmd 改成系统启动命令（不打算重刷 bootweb 时勾选）</label>
+<label class="chk" id="ubootLine"><input id="includeUboot" type="checkbox" disabled><span id="ubootNote">同时写入 boot 分区（0x0–0x200000：BTL + U-Boot + env，写坏只能串口救砖）</span></label>
+<div class="row"><button id="restoreWholeBtn" type="button" disabled>一键刷写整片</button><span id="wholeNote" class="hint"></span></div>
+<small>按原厂 mtd1–mtd14 写回；env 不随整片写；每片 ≤16 MiB，失败即停。整片会覆盖 0x4300000 的 bootweb，写后到该页重刷。</small></section>
+<section id="viewTools" class="hidden"><h2>bootweb 与 env <label class="adv" id="upgAdvBox" title="指定 bootweb 写入地址，并打开 env 块备份与刷写"><input id="upgAdv" type="checkbox">高级模式</label></h2>
+<details open id="upgBox"><summary>更新 BootWeb（写入 mtd6，写完回读校验）</summary>
+<label for="upgfile">bootweb 镜像（.img）</label><input id="upgfile" type="file" accept=".img,.bin">
+<label id="upgAddrLine" for="upgAddr">目标地址<span id="upgAddrLbl" hidden>（十六进制，128 KiB 对齐，下限 <code>0x4300000</code>，<span id="upgAddrHint">上限选好文件后计算</span>）</span>
+<span class="row"><code>0x</code><input id="upgAddr" type="text" value="4300000" spellcheck="false" size="12" disabled></span></label>
+<div class="row"><button id="upgrade" type="button" disabled>升级 bootweb</button><span id="upgNote" class="hint"></span></div>
+<label class="chk"><input id="autoFix" type="checkbox">升级后自动检查并补上 bootcmd 启动命令（默认勾选；本浏览器首次执行确认一次，之后直接写 env）</label>
+<small id="upgFine" hidden>校验 uImage 头/数据 CRC → 紧凑写入（窗口内坏块自动跳过，与 <code>nand_read_skip_bad</code> 一致）→ 按同样好块顺序整块回读 SHA256（镜像尾部按 <code>0xFF</code> 补齐后比对）。无暂存副本：写坏/断电只能 TTL+tftp 恢复。高级模式可写到 4 MiB 窗口（<code>0x4300000</code>–<code>0x4700000</code>）内任意地址，未对齐自动上取整到下一个 128 KiB 块首，并打开 env 块；好块不够时提示换地址；地址越界、未对齐或不是十六进制时自动改成合法值，并在括号里说明原因。写别处默认不改 bootcmd；勾选自动补命令时会把链改到目标地址（地址相同则不动）。自动补命令默认勾选：升级完读 bootcmd，缺链就按目标地址接到原命令前面、地址不同则只改偏移，本浏览器首次写入前确认一次；env CRC 异常时不写。</small></details>
+<details open id="bootcmdBox" hidden><summary>bootcmd（env 块里只改这一个变量）</summary>
+<label for="bootcmd">bootcmd</label>
+<textarea id="bootcmd" rows="3" spellcheck="false" placeholder="例如：zxboot，或 nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; zxboot"></textarea>
+<div class="row" id="bootcmdBuilder"><span class="hint">系统启动 <code>zxboot</code>（固定，不在这里改）</span><label for="bcEntry" class="hint">本页入口</label><select id="bcEntry"><option value="">不加（开机直接启动系统）</option><option value="1">加在前面（先给 5 秒进本页）</option></select></div>
+<div class="row"><span id="bcNote" class="hint">系统启动固定 zxboot（双槽校验，kernel0 坏了自动切 kernel1）；这里只决定开机是否先进本页，点「写入 bootcmd」才生效。</span></div>
+<div class="row"><button id="bootcmdRead" type="button">重新读取</button><button id="bootcmdWrite" type="button" disabled>写入 bootcmd</button><span id="bootcmdNote" class="hint"></span></div>
+<small>只替换 bootcmd，其余变量（MAC、mtdparts、bootargs）逐字节保留；只擦写首个好块（首块坏时写第二块），尾部块保持不动，4 字节 CRC 覆盖整块并整块回读校验。写错可能无法启动，仍需整片备份或串口救援。</small></details>
+<details id="envBox" open hidden><summary>bootenv 块（0x180000–0x200000，512 KiB）</summary>
+<p id="envInfo" class="hint"></p>
+<div class="row"><button id="envRead" type="button">读出全部变量</button><button id="envExport" type="button">导出 512 KiB 文件</button><span id="envNote" class="hint"></span></div>
+<label for="envText">env 文本（<code>key=value</code> 每行一个，改完点「写入文本」）</label>
+<textarea id="envText" rows="12" spellcheck="false" placeholder="bootcmd=nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; zxboot&#10;ethaddr=00:29:47:00:00:32"></textarea>
+<div class="row"><button id="envTextWrite" type="button" disabled>写入文本</button><button id="envTextReload" type="button">还原为设备内容</button><span id="envTextNote" class="hint"></span></div>
+<small>文本写入是<b>整块替换</b>：不在文本框里的变量会消失（MAC、mtdparts、bootargs 都会跟着变），改完先核对。写入前整块读、重算 4 字节 CRC、擦写首个好块、整块回读校验；只改启动命令请用上面的编辑器。</small>
+<details><summary>整块 .bin 备份与刷写</summary>
+<label for="envfile">env 镜像（必须整块 512 KiB）</label><input id="envfile" type="file" accept=".bin">
+<div class="row"><button id="envWrite" type="button" disabled>写入 env 块</button></div>
+<small>整块覆盖：bootcmd、MAC、mtdparts 都变成镜像里的值，别机备份会连 MAC 一起改。</small></details></details>
+<div class="row" style="margin-top:12px"><button id="bootOem" type="button">引导进入原厂系统（保留 BootWeb）</button><button id="restoreOem" type="button">卸载 BootWeb 并恢复原厂引导</button></div>
+</section>
+<section id="viewDiag" class="hidden"><h2>设备自检</h2>
+<p class="hint">只读检查：不擦除、不写入、不改 env。bootcmd 缺链、页面还没接上启动命令时也能跑。</p>
+<div class="row"><button id="diagRun" type="button">运行自检</button><span id="diagMs" class="hint"></span></div>
+<div id="diagList"></div>
+<details id="diagSerialBox" hidden><summary>启动串口日志（gd / relocaddr / 坏块）</summary><pre id="diagSerial"></pre></details>
+<div class="row"><button id="keyRun" type="button">读取 Reset 键</button><span id="keyNote" class="hint">先松开读一次，再按住读一次；两次结论不同就说明引脚和极性都对</span></div>
+<div id="keyList"></div>
+<h3 class="sub">串口 / 探测</h3>
+<p class="hint">bootweb 接管串口时 U-Boot 的命令解释器并不在跑，所以这里不是 U-Boot 终端；提供的是两条<b>只读</b>探测（不擦不写、不带令牌）：<code>bad [地址] [块数]</code> 查坏块表，<code>read 地址 [长度]</code> 分块试读。它们正好替代 TTL 上的 <code>nand bad</code> / <code>nand read</code>。上框是探测结果，下框是设备正在往串口打的内容（2 秒刷新，可直接复制）。</p>
+<div class="row"><input id="cmdIn" type="text" placeholder="bad 0x4300000 8" autocomplete="off" spellcheck="false"><button id="cmdRun" type="button">执行</button><button id="cmdCopy" type="button">复制输出</button><button id="cmdClear" type="button">清屏</button></div>
+<pre id="termOut" class="term" data-blank="1">（还没有执行。先试 bad 0x4300000 8 或 read 0x180000 0x80000）</pre>
+<details id="serBox" open><summary>串口输出（设备实时 log）</summary><pre id="serTail" class="term">正在读取…</pre></details>
+<small>判据：mtd 入口与 OOB、分区表连续性、BTL 指纹、env CRC、bootcmd 链、升级窗口好块、计时器单调、同块两次读取、栈与 bss、上传缓冲边界。任何一项红都先别刷写。按键是<b>手动</b>读取的（不进自动自检）：要读 0x10e20000/0x10d10000 这两段寄存器，U-Boot 没映射它们时会当场异常，所以第一次请接着串口再点。</small></section>
+<section id="pkg1" class="pkg hidden"><h2>上传并校验更新包</h2><p>选择系统 sysupgrade.bin 或 uboot-update.tar。完整上传并通过全部检查之前，不擦除 Flash。</p><p>单包上限：<span id="limit">120 MiB</span>。</p>
+<input id="file" type="file" accept=".bin,.tar,.img,.ubi,.itb" aria-label="更新包"><br>
+<button id="upload" disabled>上传并校验</button><button id="cancel" disabled>清除未执行任务</button>
+<label for="up">上传进度</label><progress id="up" max="100" value="0"></progress><div id="uploadText"></div></section>
+<section id="pkg2" class="pkg hidden"><h2>校验结果与确认</h2><pre id="summary">尚未上传</pre>
+<div id="confirmation" class="hidden"><p class="warning">U-Boot 更新中断电可能无法开机，需要前级串口救援。本工具不承诺自动回滚。请保持供电和网线连接。</p>
+<label>输入 <span id="boardName">设备型号</span> 确认板型 <input id="board" type="text" autocomplete="off" spellcheck="false"></label>
+<label><input id="agree" type="checkbox">我已阅读校验结果，确认本次更新，并已准备串口救援。</label>
+<button id="confirm" class="danger" disabled>确认写入</button></div></section>
+<section id="logSec"><pre id="logs" aria-live="polite" hidden></pre>
+<small>浏览器断连不会自动重试刷写。重新打开本页只查询现有任务；写入后仍需重启验证。启动系统 / 重启在左侧栏底部。</small></section>
+</main>
+</div>
+<script src="core.js"></script>
+<script src="app.js"></script>
+</html>
