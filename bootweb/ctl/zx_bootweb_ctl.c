@@ -1104,15 +1104,27 @@ static int write_bootweb_image(int mtd6_idx, const struct board_cfg *cfg,
 	uint32_t hcrc_stored = be32_r(hdr_copy + 4);
 	memset(hdr_copy + 4, 0, 4);
 	uint32_t ih_size = be32_r(img_buf + 12);
+	size_t tail, t;
+	int tail_bad = 0;
+	/* 允许 128 KiB 对齐的 0xFF 尾部填充：64+payload <= 文件大小，多出部分必须全 0xFF。 */
+	if (ih_size >= 4096U && ih_size <= (size_t)st_file.st_size - 64U) {
+		for (t = 64U + ih_size; t < (size_t)st_file.st_size; t++) {
+			if (img_buf[t] != 0xFFU) { tail_bad = 1; break; }
+		}
+		tail = (size_t)st_file.st_size - 64U - ih_size;
+	} else {
+		tail_bad = 1;
+		tail = 0;
+	}
 	if (be32_r(img_buf) != 0x27051956U ||
 	    crc32_ieee(hdr_copy, 64) != hcrc_stored ||
-	    ih_size + 64U != (size_t)st_file.st_size ||
+	    tail_bad ||
 	    be32_r(img_buf + 16) != 0x8f000000U ||
 	    be32_r(img_buf + 20) != 0x8f000000U ||
 	    crc32_ieee(img_buf + 64, ih_size) != be32_r(img_buf + 24) ||
 	    strncmp((const char *)(img_buf + 32), cfg->ih_name, strlen(cfg->ih_name)) != 0) {
-		fprintf(stderr, "Error: '%s' is not a valid '%s' uImage\n",
-			img_path, cfg->ih_name);
+		fprintf(stderr, "Error: '%s' is not a valid '%s' uImage (ih_size=%u, file=%ld, tail=%u)\n",
+			img_path, cfg->ih_name, ih_size, (long)st_file.st_size, (unsigned)tail);
 		free(img_buf);
 		free(verify_buf);
 		return 1;

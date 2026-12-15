@@ -2816,9 +2816,21 @@ int validate_bootweb_uimage(const uint8_t *img, size_t img_len,
 	}
 
 	ih_size = be32_r(img + 12U);
-	if (ih_size > img_len - 64U || 64U + ih_size != img_len) {
+	/* 镜像可按 128 KiB 对齐用 0xFF 补齐（NAND 擦除态）；允许 64+payload <= 文件大小，
+	 * 但多出来的尾部必须全是 0xFF，且总长不超过上限。 */
+	if (ih_size < 4096U || ih_size > img_len - 64U) {
 		bsnprintf(msg_buf, msg_sz, "BootWeb 镜像长度字段与文件大小不匹配");
 		return -1;
+	}
+	{
+		size_t t, tail = img_len - 64U - ih_size;
+		for (t = 64U + ih_size; t < img_len; t++) {
+			if (img[t] != 0xFFU) {
+				bsnprintf(msg_buf, msg_sz, "BootWeb 镜像尾部不是擦除态填充 (0xFF)");
+				return -1;
+			}
+		}
+		(void)tail;
 	}
 	if (be32_r(img + 16U) != 0x8f000000U || be32_r(img + 20U) != 0x8f000000U) {
 		bsnprintf(msg_buf, msg_sz, "加载/入口地址校验失败，非 BootWeb 镜像");
