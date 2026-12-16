@@ -72,7 +72,34 @@ env save
 
 `env save` 是 `env` 命令的 `save` 子命令，处理函数与 `saveenv` 相同（`0x88019aa0`），不受字符串替换影响。
 
-## 7. 待验证 / 风险
+## 7. 在刷机工具里检测 / 打补丁 / 撤销
+
+Windows / Linux 刷机工具提供三个独立入口，**只改这 8 字节字符串，不动 bootcmd / sv env、不擦分区、不重启**：
+
+| 功能 | Windows GUI | 一键刷机.bat / PowerShell | Linux CLI |
+|---|---|---|---|
+| 检测补丁状态 | 「检测补丁状态」 | `[4]` | `./flasher-linux-cli check-hook [host] [port]` |
+| 单独打入补丁 | 「单独打补丁」 | `[5]` | `./flasher-linux-cli apply-hook` |
+| 撤销补丁 | 「撤销补丁」 | `[6]` | `./flasher-linux-cli revert-hook` |
+
+流程：Telnet 登录 → MTD 分区表安全校验 → 推送 `zx_recv` + `zx_bootweb_ctl` → `saveenv-hook check`（读当前状态）→ 视情况执行 `apply`/`revert` → 再次 `check` 回读验证 → 清理临时文件。`check` 只读不写；目标状态已满足时直接返回不写 flash；`not-applicable` 机型直接返回。
+
+底层共用 `flasher_saveenv_hook()`（`windows-flasher/flasher_core.c`），它调用 ctl 的 `saveenv-hook {check|apply|revert}`；写操作自带地址门禁、上下文校验、失败回滚。
+
+三个操作都需在**原厂系统 / OpenWrt** 的 Telnet 下执行；设备停在 BootWeb 控制台时工具会拒绝并提示先重启进原厂系统。
+
+### 刷机时选择是否打补丁
+
+- Windows GUI：勾选框「刷入时打入 saveenv 补丁」（默认勾选），确认框会显示本次是否打补丁。
+- 一键刷机.bat / PowerShell：刷机前会问「是否打入 saveenv 补丁以保持引导跨重启？(Y/n，默认 Y)」。
+- Linux CLI：`install` 默认打补丁；加 `--no-hook` 则不打。
+- ctl 层：`zx_bootweb_ctl install <img> [--no-hook]`。
+
+不打补丁时 `do_settings()` 会在下次启动把 bootcmd 恢复成原厂模板并真正 `saveenv`，BootWeb 引导会失效——仅用于排障或交还设备前不想要钩子的场景。
+
+注意：撤销/不打补丁只恢复原厂保存动作，flash 里的 `bootcmd` / `sv` 未清；要彻底卸载 BootWeb（恢复原厂 bootcmd + 清分区）请用网页恢复台里的「卸载 BootWeb 并恢复原厂引导」。
+
+## 8. 待验证 / 风险
 
 - 真机验证：冷启动、重启 2 次以上确认 bootcmd 不再回写；串口无验错。
 - 若某机型 U-Boot 构建中 `"saveenv"` 字符串上下文不同，`ctl` 返回 `not-applicable`，安装仍继续但 bootcmd 可能回写；`status` 会显示。

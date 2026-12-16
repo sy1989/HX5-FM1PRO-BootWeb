@@ -46,15 +46,22 @@ static void emit_log(const struct flasher_callbacks *cb, const char *fmt, ...)
 	cb->log(cb->ctx, buf);
 }
 
-static void emit_prog(const struct flasher_callbacks *cb, int pct, const char *stage)
+static void emit_prog(const struct flasher_callbacks *cb, int pct, const char *fmt, ...)
 {
+	char buf[2048];
+	va_list ap;
+
 	if (!cb || !cb->progress)
 		return;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap);
+	va_end(ap);
+	buf[sizeof(buf) - 1] = '\0';
 	if (pct < 0)
 		pct = 0;
 	if (pct > 100)
 		pct = 100;
-	cb->progress(cb->ctx, pct, stage ? stage : "");
+	cb->progress(cb->ctx, pct, buf);
 }
 
 int flasher_net_init(void)
@@ -816,9 +823,12 @@ int flasher_install_bootweb(const struct flasher_config *cfg,
 
 	emit_prog(cb, 65, "正在将 BootWeb 写入 mtd6 并配置 U-Boot 引导项...");
 	emit_log(cb, "正在将 BootWeb 安装到 mtd6 并配置 U-Boot 引导保护（切勿断电）...");
+	emit_log(cb, cfg->no_hook
+		 ? "补丁选项：本次不打 saveenv 钩子（bootcmd 可能下次启动被原厂恢复）。"
+		 : "补丁选项：本次将打入 saveenv 钩子（保持 BootWeb 引导跨重启有效）。");
 	snprintf(cmd, sizeof(cmd),
-		 "chmod 755 /tmp/zx_bootweb_ctl && /tmp/zx_bootweb_ctl install /tmp/%s",
-		 bw_name);
+		 "chmod 755 /tmp/zx_bootweb_ctl && /tmp/zx_bootweb_ctl install /tmp/%s%s",
+		 bw_name, cfg->no_hook ? " --no-hook" : "");
 	if (tn_exec(&tn, cmd, 30000, out, sizeof(out), &rc, NULL, NULL) != 0 || rc != 0) {
 		emit_log(cb, "安装失败 (rc=%d):\n%s", rc, out);
 		tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
@@ -857,6 +867,124 @@ int flasher_install_bootweb(const struct flasher_config *cfg,
 	tn_close(&tn);
 
 	return poll_bootweb_ready(cfg->host, cb, 75);
+}
+
+#define FLASHER_CLEAN_TMP_CMD \
+	"rm -f /tmp/zx_recv /tmp/zx_bootweb_ctl /upgtempfile/zx_recv"
+
+int flasher_saveenv_hook(const struct flasher_config *cfg,
+			 const struct flasher_callbacks *cb, int action)
+{
+	const struct embedded_asset *a = find_asset("zx_bootweb_ctl");
+	const char *verb = action == FLASHER_HOOK_APPLY ? "apply" :
+			   action == FLASHER_HOOK_REVERT ? "revert" : "check";
+	const char *label = action == FLASHER_HOOK_APPLY ? "打补丁" :
+			    action == FLASHER_HOOK_REVERT ? "撤销" : "检测";
+	const char *want = action == FLASHER_HOOK_APPLY ? "applied" : "original";
+	struct telnet_conn tn;
+	char out[4096];
+	char cmd[160];
+	int rc = -1, applicable = 1, state_applied = 0;
+	int is_check = (action == FLASHER_HOOK_CHECK);
+
+	if (probe_http_bootweb(cfg->host)) {
+		emit_log(cb, "%s钩子需要设备运行在原厂系统 / OpenWrt 下（当前处于 BootWeb 控制台）。", label);
+		emit_log(cb, "请先重启进入原厂系统或 OpenWrt，再执行%s。", label);
+		return -1;
+	}
+	if (!a)
+		return -1;
+
+	emit_prog(cb, 10, "正在连接原厂 Telnet...");
+	if (tn_connect_login(&tn, cfg, cb) != 0)
+		return -1;
+
+	/* Same MTD safety gate as install: only touch known-good layouts. */
+	{
+		const char *model = NULL, *bw = NULL;
+		if (tn_exec(&tn, "uname -n 2>/dev/null; cat /proc/mtd", 8000,
+			    out, sizeof(out), &rc, NULL, NULL) != 0 ||
+		    check_oem_mtd_table(out, &model, &bw) != 0) {
+			emit_log(cb, "安全校验拦截：设备 MTD 分区表与已适配机型预期不符，已中止。\n%s", out);
+			tn_close(&tn);
+			return -1;
+		}
+		emit_log(cb, "设备 MTD 安全校验通过（%s）。", model ? model : "已识别机型");
+	}
+
+	emit_prog(cb, 30, "正在注入临时控制组件...");
+	if (upload_zx_recv(&tn, cb) != 0 ||
+	    push_buf_via_zx_recv(&tn, cfg, cb, a->name, a->data, a->size,
+				 a->crc32, 45, 20, "正在推送 zx_bootweb_ctl...") != 0) {
+		tn_close(&tn);
+		return -1;
+	}
+
+	emit_prog(cb, 70, "正在读取当前 saveenv 钩子状态...");
+	if (tn_exec(&tn, "chmod 755 /tmp/zx_bootweb_ctl && /tmp/zx_bootweb_ctl saveenv-hook check",
+		    8000, out, sizeof(out), &rc, NULL, NULL) != 0) {
+		emit_log(cb, "读取钩子状态失败:\n%s", out);
+		tn_exec(&tn, FLASHER_CLEAN_TMP_CMD, 5000, out, sizeof(out), &rc, NULL, NULL);
+		tn_close(&tn);
+		return -1;
+	}
+	emit_log(cb, "当前状态:\n%s", out);
+	if (strstr(out, "not-applicable") != NULL)
+		applicable = 0;
+	else if (strstr(out, "applied") != NULL)
+		state_applied = 1;
+
+	if (is_check) {
+		emit_log(cb, applicable
+			 ? (state_applied ? "结论：saveenv 钩子已打入（run sv）。" :
+					    "结论：saveenv 钩子未打入（原厂 saveenv）。")
+			 : "结论：本机 U-Boot 构建不含该字符串，钩子不适用。");
+		tn_exec(&tn, FLASHER_CLEAN_TMP_CMD, 5000, out, sizeof(out), &rc, NULL, NULL);
+		tn_close(&tn);
+		emit_prog(cb, 100, "检测完成，设备未改动。");
+		return 0;
+	}
+	if (!applicable) {
+		emit_log(cb, "该机型 / 固件未包含 saveenv 字符串钩子，无需%s。", label);
+		tn_exec(&tn, FLASHER_CLEAN_TMP_CMD, 5000, out, sizeof(out), &rc, NULL, NULL);
+		tn_close(&tn);
+		return 0;
+	}
+	/* Already in target state -> no write needed. */
+	if ((action == FLASHER_HOOK_APPLY && state_applied) ||
+	    (action == FLASHER_HOOK_REVERT && !state_applied)) {
+		emit_log(cb, "钩子已处于目标状态（%s），无需%s。", want, label);
+		tn_exec(&tn, FLASHER_CLEAN_TMP_CMD, 5000, out, sizeof(out), &rc, NULL, NULL);
+		tn_close(&tn);
+		return 0;
+	}
+
+	emit_prog(cb, 80, "正在%s（仅改 8 字节）...", label);
+	snprintf(cmd, sizeof(cmd), "/tmp/zx_bootweb_ctl saveenv-hook %s", verb);
+	if (tn_exec(&tn, cmd, 20000, out, sizeof(out), &rc, NULL, NULL) != 0 || rc != 0) {
+		emit_log(cb, "%s失败 (rc=%d):\n%s", label, rc, out);
+		tn_exec(&tn, FLASHER_CLEAN_TMP_CMD, 5000, out, sizeof(out), &rc, NULL, NULL);
+		tn_close(&tn);
+		return -1;
+	}
+	emit_log(cb, "%s", out);
+
+	emit_prog(cb, 95, "正在回读验证...");
+	if (tn_exec(&tn, "/tmp/zx_bootweb_ctl saveenv-hook check",
+		    8000, out, sizeof(out), &rc, NULL, NULL) != 0 ||
+	    strstr(out, want) == NULL) {
+		emit_log(cb, "%s后回读校验异常:\n%s", label, out);
+		tn_exec(&tn, FLASHER_CLEAN_TMP_CMD, 5000, out, sizeof(out), &rc, NULL, NULL);
+		tn_close(&tn);
+		return -1;
+	}
+	emit_log(cb, "回读验证通过:\n%s", out);
+	emit_log(cb, "注意：本次仅改动 saveenv 字符串；bootcmd / sv 环境变量与分区均未改动。");
+
+	tn_exec(&tn, FLASHER_CLEAN_TMP_CMD, 5000, out, sizeof(out), &rc, NULL, NULL);
+	tn_close(&tn);
+	emit_prog(cb, 100, "saveenv 钩子%s完成，设备未重启。", label);
+	return 0;
 }
 
 int flasher_enter_bootweb(const struct flasher_config *cfg,

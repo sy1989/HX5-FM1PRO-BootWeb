@@ -264,9 +264,12 @@ $Pass = Read-Host "Telnet 密码 (直接回车默认 Zte521)"
 if ([string]::IsNullOrWhiteSpace($Pass)) { $Pass = "Zte521" }
 
 Write-Host "`n请选择操作:"
-Write-Host "  [1] 一键刷入网页版 U-Boot (BootWeb)（可选是否自动重启进控制台）"
+Write-Host "  [1] 一键刷入网页版 U-Boot (BootWeb)（可选是否自动重启 / 是否打补丁）"
 Write-Host "  [2] 检测当前设备状态"
 Write-Host "  [3] 从原厂系统重启进入 BootWeb 网页控制台"
+Write-Host "  [4] 检测 saveenv 补丁状态（只读，不改设备）"
+Write-Host "  [5] 单独打入 saveenv 补丁（saveenv -> run sv，不改 env/分区、不重启）"
+Write-Host "  [6] 撤销 saveenv 补丁（run sv -> saveenv，不改 env/分区、不重启）"
 $Choice = Read-Host "输入数字 (默认 1)"
 if ([string]::IsNullOrWhiteSpace($Choice)) { $Choice = "1" }
 
@@ -328,6 +331,81 @@ if ($Choice -eq "3") {
     exit 0
 }
 
+if ($Choice -eq "4" -or $Choice -eq "5" -or $Choice -eq "6") {
+    $HookAction = switch ($Choice) { "4" { "check" } "5" { "apply" } "6" { "revert" } }
+    $HookLabel  = switch ($Choice) { "4" { "检测" } "5" { "打入" } "6" { "撤销" } }
+    if (Test-BootWebUp $HostIp) {
+        Write-Host "`n[提示] 设备当前处于 BootWeb 控制台，saveenv 钩子操作需在原厂系统 / OpenWrt 下进行。" -ForegroundColor Yellow
+        Write-Host "请先重启进入原厂系统或 OpenWrt，再重新运行本脚本。" -ForegroundColor Yellow
+        exit 1
+    }
+    $RecvB64 = ([System.IO.File]::ReadAllText((Join-Path $SupportDir "zx_recv.b64"))).Trim()
+    $RecvBytes = [System.Convert]::FromBase64String($RecvB64)
+    Write-Host "`n[$HookLabel] 连接原厂 Telnet 并读取 saveenv 钩子状态..."
+    $tn = [TelnetClient]::new($HostIp, 23)
+    $tn.Login($User, $Pass)
+    $mtd = $tn.Exec("cat /proc/mtd", 8000)
+    if (-not ($mtd.Output -match '"u-boot"')) {
+        $tn.Close(); throw "安全校验失败：/proc/mtd 未找到 u-boot 分区！`n$($mtd.Output)"
+    }
+    Write-Host "[1/4] 注入高速接收器 zx_recv..."
+    $null = $tn.Exec("rm -f /tmp/zx_recv /upgtempfile/zx_recv && : > /tmp/zx_recv", 5000)
+    for ($off = 0; $off -lt $RecvBytes.Length; $off += 96) {
+        $chunk = [Math]::Min(96, $RecvBytes.Length - $off)
+        $sb = New-Object System.Text.StringBuilder("printf '")
+        for ($i = 0; $i -lt $chunk; $i++) {
+            $b = $RecvBytes[$off + $i]
+            if ($b -eq 37) { [void]$sb.Append("%%") }
+            elseif ($b -ge 32 -and $b -le 126 -and $b -ne 39 -and $b -ne 92) { [void]$sb.Append([char]$b) }
+            else { [void]$sb.AppendFormat("\x{0:x2}", $b) }
+        }
+        [void]$sb.Append("' >> /tmp/zx_recv")
+        $r = $tn.Exec($sb.ToString(), 8000)
+        if ($r.Code -ne 0) { $tn.Close(); throw "注入 zx_recv 失败" }
+    }
+    $null = $tn.Exec("chmod 755 /tmp/zx_recv", 5000)
+    Write-Host "[2/4] 推送控制工具 zx_bootweb_ctl..."
+    $ctlBytes = [System.IO.File]::ReadAllBytes((Join-Path $SupportDir "zx_bootweb_ctl"))
+    Push-FileOut $tn $HostIp "zx_bootweb_ctl" $ctlBytes
+    Write-Host "[3/4] 检查当前钩子状态..."
+    $chk = $tn.Exec("chmod 755 /tmp/zx_bootweb_ctl && /tmp/zx_bootweb_ctl saveenv-hook check", 8000)
+    Write-Host $chk.Output
+    $applicable = ($chk.Output -notmatch 'not-applicable')
+    $applied = ($chk.Output -match 'applied')
+
+    if ($HookAction -eq "check") {
+        if (-not $applicable) { Write-Host "`n[结论] 本机 U-Boot 不含该字符串，钩子不适用。" -ForegroundColor Cyan }
+        elseif ($applied) { Write-Host "`n[结论] saveenv 钩子已打入（run sv）。" -ForegroundColor Green }
+        else { Write-Host "`n[结论] saveenv 钩子未打入（原厂 saveenv）。" -ForegroundColor Yellow }
+        $null = $tn.Exec("rm -f /tmp/zx_recv /tmp/zx_bootweb_ctl /upgtempfile/zx_recv", 5000)
+        $tn.Close(); exit 0
+    }
+    if (-not $applicable) {
+        Write-Host "`n[完成] 本机 U-Boot 不含该字符串，无需$HookLabel。" -ForegroundColor Green
+        $null = $tn.Exec("rm -f /tmp/zx_recv /tmp/zx_bootweb_ctl /upgtempfile/zx_recv", 5000)
+        $tn.Close(); exit 0
+    }
+    if (($HookAction -eq "apply" -and $applied) -or ($HookAction -eq "revert" -and -not $applied)) {
+        Write-Host "`n[完成] 钩子已处于目标状态，无需$HookLabel。" -ForegroundColor Green
+        $null = $tn.Exec("rm -f /tmp/zx_recv /tmp/zx_bootweb_ctl /upgtempfile/zx_recv", 5000)
+        $tn.Close(); exit 0
+    }
+    $want = if ($HookAction -eq "apply") { "applied" } else { "original" }
+    Write-Host "[4/4] $HookLabel 钩子（仅改 8 字节）并回读验证..."
+    $act = $tn.Exec("/tmp/zx_bootweb_ctl saveenv-hook $HookAction", 20000)
+    if ($act.Code -ne 0) { $tn.Close(); throw "$HookLabel 失败:`n$($act.Output)" }
+    Write-Host $act.Output
+    $chk2 = $tn.Exec("/tmp/zx_bootweb_ctl saveenv-hook check", 8000)
+    if ($chk2.Output -notmatch $want) {
+        $tn.Close(); throw "$HookLabel 后回读校验失败:`n$($chk2.Output)"
+    }
+    Write-Host $chk2.Output
+    $null = $tn.Exec("rm -f /tmp/zx_recv /tmp/zx_bootweb_ctl /upgtempfile/zx_recv", 5000)
+    $tn.Close()
+    Write-Host "`n[成功] saveenv 钩子已$HookLabel；env/分区未改，设备未重启。" -ForegroundColor Green
+    exit 0
+}
+
 # Choice 1: BootWeb-only installation
 if (Test-BootWebUp $HostIp) {
     Write-Host "`n[状态] 设备当前已在 BootWeb 网页恢复控制台 (http://$HostIp/)" -ForegroundColor Green
@@ -338,6 +416,9 @@ if (Test-BootWebUp $HostIp) {
 $NoReboot = $false
 $RebootAns = Read-Host "刷入完成后是否自动重启进入 BootWeb？(Y/n，默认 Y)"
 if ($RebootAns -match '^[nN]') { $NoReboot = $true }
+$NoHook = $false
+$HookAns = Read-Host "是否打入 saveenv 补丁以保持引导跨重启？(Y/n，默认 Y)"
+if ($HookAns -match '^[nN]') { $NoHook = $true }
 
 $RecvB64 = ([System.IO.File]::ReadAllText((Join-Path $SupportDir "zx_recv.b64"))).Trim()
 $RecvBytes = [System.Convert]::FromBase64String($RecvB64)
@@ -375,7 +456,9 @@ foreach ($name in @($bwName, "zx_bootweb_ctl")) {
     Push-FileOut $tn $HostIp $name $bytes
 }
 
-$inst = $tn.Exec("chmod 755 /tmp/zx_bootweb_ctl && /tmp/zx_bootweb_ctl install /tmp/$bwName", 30000)
+$HookArg = if ($NoHook) { " --no-hook" } else { "" }
+Write-Host "补丁选项：$(if ($NoHook) { '不打 saveenv 补丁' } else { '打入 saveenv 补丁' })"
+$inst = $tn.Exec("chmod 755 /tmp/zx_bootweb_ctl && /tmp/zx_bootweb_ctl install /tmp/$bwName$HookArg", 30000)
 if ($inst.Code -ne 0) { $tn.Close(); throw "安装 BootWeb 失败:`n$($inst.Output)" }
 $st = $tn.Exec("/tmp/zx_bootweb_ctl status", 8000)
 Write-Host $st.Output

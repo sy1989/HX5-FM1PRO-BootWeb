@@ -1541,7 +1541,7 @@ static void unmount_mtd6_if_mounted(int mtd6_idx)
 }
 
 static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
-		       const struct board_cfg *cfg)
+		       int apply_hook, const struct board_cfg *cfg)
 {
 	if (verify_oem_kernel1_intact() != 0)
 		return 1;
@@ -1665,10 +1665,10 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 	printf("[OK] Updated U-Boot env (%s+0x%x, first good block); code CRC=0x%08x intact.\n",
 	       dev1, env_off, post_code_crc);
 
-	/* 4b. Apply the saveenv -> run sv hook so do_settings() restores our
-	 * bootcmd in RAM without overwriting the env we just wrote. Not fatal
-	 * when the literal is not present on this U-Boot build. */
-	{
+	/* 4b. Optionally apply the saveenv -> run sv hook so do_settings()
+	 * restores our bootcmd in RAM without overwriting the env we just wrote.
+	 * Not fatal when the literal is not present on this U-Boot build. */
+	if (apply_hook) {
 		int hook_rc = cmd_saveenv_hook(mtd1_idx, cfg, "apply");
 		if (hook_rc == 0)
 			printf("[OK] saveenv hook applied; do_settings will run sv.\n");
@@ -1676,6 +1676,9 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 			printf("[WARN] saveenv hook not applicable on this U-Boot build.\n");
 		else
 			fprintf(stderr, "WARNING: saveenv hook apply failed; bootcmd may revert.\n");
+	} else {
+		printf("[INFO] saveenv hook NOT applied (--no-hook); "
+		       "bootcmd may be restored by do_settings on next boot.\n");
 	}
 
 	/* 5. Remove legacy dual-system / oem-kboot artifacts if present */
@@ -1815,11 +1818,15 @@ int main(int argc, char **argv)
 
 #ifndef PONWRT_FIRMWARE
 	if (strcmp(argv[1], "install") == 0) {
+		int apply_hook = 1;
 		if (argc < 3) {
-			fprintf(stderr, "Usage: %s install <bootweb.uImage>\n", argv[0]);
+			fprintf(stderr, "Usage: %s install <bootweb.uImage> [--no-hook]\n", argv[0]);
 			return 1;
 		}
-		return cmd_install(mtd1_idx, mtd6_idx, argv[2], &cfg);
+		for (int i = 3; i < argc; i++)
+			if (strcmp(argv[i], "--no-hook") == 0)
+				apply_hook = 0;
+		return cmd_install(mtd1_idx, mtd6_idx, argv[2], apply_hook, &cfg);
 	}
 #endif
 
@@ -1837,7 +1844,7 @@ int main(int argc, char **argv)
 		argv[0]);
 #else
 	fprintf(stderr,
-		"Usage: %s {status|state|mode <owrt|bootweb|oem>|install <bootweb.uImage>|env <get [key]|set <key> <value>|list|export-image <file>|import-image <file>>|update-bootweb <bootweb.uImage>}\n",
+		"Usage: %s {status|state|mode <owrt|bootweb|oem>|install <bootweb.uImage> [--no-hook]|saveenv-hook <check|apply|revert>|env <get [key]|set <key> <value>|list|export-image <file>|import-image <file>>|update-bootweb <bootweb.uImage>}\n",
 		argv[0]);
 #endif
 	return 1;

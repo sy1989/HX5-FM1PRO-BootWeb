@@ -27,6 +27,10 @@
 #define IDC_STATIC_STAGE 109
 #define IDC_EDIT_LOG     110
 #define IDC_CHK_REBOOT   112
+#define IDC_BTN_REVERT   113
+#define IDC_BTN_CHECKHOOK 114
+#define IDC_BTN_APPLYHOOK 115
+#define IDC_CHK_HOOK     116
 
 #define WM_APP_LOG       (WM_APP + 1)
 #define WM_APP_PROGRESS  (WM_APP + 2)
@@ -36,6 +40,9 @@ enum worker_action {
 	ACT_CHECK = 1,
 	ACT_INSTALL = 2,
 	ACT_BOOTWEB = 3,
+	ACT_HOOK_CHECK = 4,
+	ACT_HOOK_APPLY = 5,
+	ACT_HOOK_REVERT = 6,
 };
 
 struct worker_arg {
@@ -52,7 +59,8 @@ struct prog_payload {
 static HWND g_hwnd;
 static HWND g_hIp, g_hPort, g_hUser, g_hPass;
 static HWND g_hCheck, g_hInstall, g_hBootweb;
-static HWND g_hChkReboot;
+static HWND g_hCheckHook, g_hApplyHook, g_hRevertHook;
+static HWND g_hChkReboot, g_hChkHook;
 static HWND g_hProg, g_hStage, g_hLog;
 static HFONT g_hFont;
 static volatile int g_busy = 0;
@@ -125,7 +133,12 @@ static DWORD WINAPI worker_thread(LPVOID lp)
 		rc = flasher_install_bootweb(&arg->cfg, &cb);
 	} else if (arg->action == ACT_BOOTWEB) {
 		rc = flasher_enter_bootweb(&arg->cfg, &cb);
-
+	} else if (arg->action == ACT_HOOK_CHECK) {
+		rc = flasher_saveenv_hook(&arg->cfg, &cb, FLASHER_HOOK_CHECK);
+	} else if (arg->action == ACT_HOOK_APPLY) {
+		rc = flasher_saveenv_hook(&arg->cfg, &cb, FLASHER_HOOK_APPLY);
+	} else if (arg->action == ACT_HOOK_REVERT) {
+		rc = flasher_saveenv_hook(&arg->cfg, &cb, FLASHER_HOOK_REVERT);
 	}
 
 	PostMessageW(arg->hwnd, WM_APP_DONE, (WPARAM)arg->action, (LPARAM)(rc == 0 ? 1 : 0));
@@ -139,7 +152,11 @@ static void set_busy(int busy)
 	EnableWindow(g_hCheck, !busy);
 	EnableWindow(g_hInstall, !busy);
 	EnableWindow(g_hBootweb, !busy);
+	EnableWindow(g_hCheckHook, !busy);
+	EnableWindow(g_hApplyHook, !busy);
+	EnableWindow(g_hRevertHook, !busy);
 	EnableWindow(g_hChkReboot, !busy);
+	EnableWindow(g_hChkHook, !busy);
 }
 
 static void read_config_from_ui(struct flasher_config *cfg)
@@ -162,6 +179,7 @@ static void read_config_from_ui(struct flasher_config *cfg)
 	wide_to_utf8(wbuf, cfg->pass, sizeof(cfg->pass));
 
 	cfg->no_reboot = (SendMessageW(g_hChkReboot, BM_GETCHECK, 0, 0) != BST_CHECKED);
+	cfg->no_hook = (SendMessageW(g_hChkHook, BM_GETCHECK, 0, 0) != BST_CHECKED);
 }
 
 static void start_action(enum worker_action act)
@@ -183,15 +201,40 @@ static void start_action(enum worker_action act)
 		const wchar_t *reboot_line = arg->cfg.no_reboot
 			? L"• 按当前选项，刷入完成后不会自动重启，需稍后手动重启进入 BootWeb。\n"
 			: L"• 刷入完成后约 20~25 秒自动重启进入 BootWeb 网页台。\n";
-		wchar_t msg[768];
-		_snwprintf(msg, 768,
+		const wchar_t *hook_line = arg->cfg.no_hook
+			? L"• 不打入 saveenv 钩子：下次启动 bootcmd 可能被原厂 U-Boot 恢复，BootWeb 引导或失效。\n"
+			: L"• 将打入 saveenv 钩子：保持 BootWeb 引导跨重启有效（仅改 8 字节字符串）。\n";
+		wchar_t msg[1024];
+		_snwprintf(msg, 1024,
 			   L"确认将网页版 U-Boot (ZTE-BootWeb) 刷入当前设备吗？\n\n"
 			   L"• 仅写入空闲分区 mtd6 并配置 U-Boot 引导项，原厂分区与 U-Boot 代码主体保持不动。\n"
 			   L"%s"
+			   L"%s"
 			   L"• 届时可在浏览器中自行选择 OpenWrt 固件上传刷入，刷写期间切勿断电。",
-			   reboot_line);
+			   reboot_line, hook_line);
 		if (MessageBoxW(g_hwnd, msg, L"确认刷入网页版 U-Boot (BootWeb)",
 				MB_YESNO | MB_ICONQUESTION) != IDYES) {
+			free(arg);
+			return;
+		}
+	} else if (act == ACT_HOOK_REVERT) {
+		if (MessageBoxW(g_hwnd,
+				L"确认撤销 saveenv 钩子吗？\n\n"
+				L"• 仅把 Stage 2 的 run sv 改回原厂 saveenv（8 字节）。\n"
+				L"• 不改动 bootcmd / sv 等环境变量，不擦写任何分区，不重启设备。\n"
+				L"• 撤销后 U-Boot 恢复原厂保存动作；下次启动 bootcmd 可能被改回原厂。\n"
+				L"• 需在原厂系统 / OpenWrt 下执行（不能在 BootWeb 控制台里）。",
+				L"确认撤销 saveenv 钩子", MB_YESNO | MB_ICONQUESTION) != IDYES) {
+			free(arg);
+			return;
+		}
+	} else if (act == ACT_HOOK_APPLY) {
+		if (MessageBoxW(g_hwnd,
+				L"确认单独打入 saveenv 钩子吗？\n\n"
+				L"• 仅把 Stage 2 的 saveenv 改成 run sv（8 字节），不改 env/分区、不重启。\n"
+				L"• 需先确认设备 env 里已有 sv 变量（正常刷入 BootWeb 时会自动写入）。\n"
+				L"• 需在原厂系统 / OpenWrt 下执行。",
+				L"确认打入 saveenv 钩子", MB_YESNO | MB_ICONQUESTION) != IDYES) {
 			free(arg);
 			return;
 		}
@@ -243,13 +286,22 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		g_hInstall = mk_ctrl(L"BUTTON", L"一键刷入 BootWeb 引导", BS_DEFPUSHBUTTON, 206, 56, 280, 34, IDC_BTN_INSTALL);
 		g_hBootweb = mk_ctrl(L"BUTTON", L"原厂重启进 BootWeb", BS_PUSHBUTTON, 504, 56, 196, 34, IDC_BTN_BOOTWEB);
 
+		mk_ctrl(L"STATIC", L"saveenv 钩子：", 0, 18, 100, 108, 20, 0);
+		g_hCheckHook = mk_ctrl(L"BUTTON", L"检测补丁状态", BS_PUSHBUTTON, 126, 96, 160, 28, IDC_BTN_CHECKHOOK);
+		g_hApplyHook = mk_ctrl(L"BUTTON", L"单独打补丁", BS_PUSHBUTTON, 294, 96, 160, 28, IDC_BTN_APPLYHOOK);
+		g_hRevertHook = mk_ctrl(L"BUTTON", L"撤销补丁", BS_PUSHBUTTON, 462, 96, 160, 28, IDC_BTN_REVERT);
+
 		g_hChkReboot = mk_ctrl(L"BUTTON", L"刷入后自动重启进入 BootWeb 网页台",
-				       BS_AUTOCHECKBOX, 18, 132, 360, 22, IDC_CHK_REBOOT);
+				       BS_AUTOCHECKBOX, 18, 132, 300, 22, IDC_CHK_REBOOT);
 		SendMessageW(g_hChkReboot, BM_SETCHECK, BST_CHECKED, 0);
 
-		g_hStage = mk_ctrl(L"STATIC", L"就绪：请先用网线直连已开启 Telnet 的设备。", 0, 18, 158, 682, 20, IDC_STATIC_STAGE);
+		g_hChkHook = mk_ctrl(L"BUTTON", L"刷入时打入 saveenv 补丁（保持引导跨重启有效）",
+				    BS_AUTOCHECKBOX, 330, 132, 370, 22, IDC_CHK_HOOK);
+		SendMessageW(g_hChkHook, BM_SETCHECK, BST_CHECKED, 0);
+
+		g_hStage = mk_ctrl(L"STATIC", L"就绪：请先用网线直连已开启 Telnet 的设备。", 0, 18, 162, 682, 20, IDC_STATIC_STAGE);
 		g_hProg = CreateWindowExW(0, PROGRESS_CLASSW, NULL, WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-					  18, 182, 682, 20, hwnd, (HMENU)IDC_PROGRESS,
+					  18, 186, 682, 20, hwnd, (HMENU)IDC_PROGRESS,
 					  GetModuleHandleW(NULL), NULL);
 		SendMessageW(g_hProg, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
@@ -277,6 +329,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			return 0;
 		case IDC_BTN_BOOTWEB:
 			start_action(ACT_BOOTWEB);
+			return 0;
+		case IDC_BTN_CHECKHOOK:
+			start_action(ACT_HOOK_CHECK);
+			return 0;
+		case IDC_BTN_APPLYHOOK:
+			start_action(ACT_HOOK_APPLY);
+			return 0;
+		case IDC_BTN_REVERT:
+			start_action(ACT_HOOK_REVERT);
 			return 0;
 		}
 		break;
@@ -306,7 +367,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		enum worker_action act = (enum worker_action)wp;
 		int ok = (int)lp;
 		set_busy(0);
-		if (ok && act == ACT_INSTALL &&
+		if (ok && (act == ACT_HOOK_CHECK || act == ACT_HOOK_APPLY || act == ACT_HOOK_REVERT)) {
+			const wchar_t *done = act == ACT_HOOK_CHECK ? L"检测完成（详见日志）。" :
+					      act == ACT_HOOK_APPLY ? L"已打入 saveenv 钩子（详见日志）。" :
+								      L"已撤销 saveenv 钩子（详见日志）。";
+			wchar_t m[512];
+			_snwprintf(m, 512, L"%s\n\n仅涉及 Stage 2 的 8 字节字符串；bootcmd / sv 环境变量与分区未改动，设备未重启。", done);
+			MessageBoxW(hwnd, m, L"saveenv 钩子操作完成", MB_OK | MB_ICONINFORMATION);
+		} else if (ok && act == ACT_INSTALL &&
 		    SendMessageW(g_hChkReboot, BM_GETCHECK, 0, 0) != BST_CHECKED) {
 			MessageBoxW(hwnd,
 				    L"BootWeb 已安装完成，按当前选项未重启设备。\n\n"

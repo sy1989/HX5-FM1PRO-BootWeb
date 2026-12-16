@@ -24,6 +24,9 @@ struct flasher_config {
 	/* When nonzero, flasher_install_bootweb() writes BootWeb but does NOT
 	 * reboot the device.  Caller must reboot / enter BootWeb manually. */
 	int no_reboot;
+	/* When nonzero, flasher_install_bootweb() passes --no-hook to ctl install,
+	 * i.e. does NOT apply the saveenv -> run sv patch.  Default 0 (apply). */
+	int no_hook;
 };
 
 struct flasher_callbacks {
@@ -57,6 +60,19 @@ int flasher_install_bootweb(const struct flasher_config *cfg,
 /* Reboot from OEM firmware (with BootWeb already installed) directly into BootWeb HTTP console. */
 int flasher_enter_bootweb(const struct flasher_config *cfg,
 			  const struct flasher_callbacks *cb);
+
+/* Inspect / apply / revert the saveenv -> run sv Stage 2 string hook
+ * (mtd1 0x69e78).  Action is one of FLASHER_HOOK_CHECK / APPLY / REVERT.
+ * Only the 8-byte literal is changed; bootcmd/sv env, the BootWeb image and
+ * all partitions are left alone, and the device is NOT rebooted.
+ * Must be run from the OEM/OpenWrt system (not the BootWeb console).
+ * Returns 0 on success, -1 on failure. */
+#define FLASHER_HOOK_CHECK  0
+#define FLASHER_HOOK_APPLY  1
+#define FLASHER_HOOK_REVERT 2
+
+int flasher_saveenv_hook(const struct flasher_config *cfg,
+			 const struct flasher_callbacks *cb, int action);
 
 
 #ifdef __cplusplus
