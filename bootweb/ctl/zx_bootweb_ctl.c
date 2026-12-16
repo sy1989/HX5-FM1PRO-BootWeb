@@ -857,6 +857,228 @@ static int cmd_env(int argc, char **argv, int mtd1_idx, const struct board_cfg *
 	return 1;
 }
 
+/* ---- Stage 2 "saveenv" -> "run sv" hook ----
+ * do_settings() calls run_command("saveenv", 0) through the 8-byte literal at
+ * mtd1 0x69e78 (VA 0x88049678). Changing that literal to "run sv\0\0" makes
+ * the same call run the env script "sv", which restores our bootcmd in RAM
+ * without writing flash. The "env save" subcommand stays fully functional.
+ *
+ * Unlike the abandoned 0x26264 NOP, this literal lives in the second half of
+ * Stage 2 (mtd1 block 3), outside the RSA-verified prefix that caused uE14.
+ * We still locate it by strict context and refuse ambiguous matches.
+ */
+#define S2HK_LITERAL_LEN	8U
+#define S2HK_MIN_OFF		0x60000U	/* never touch Stage 1 / verified prefix */
+static const uint8_t s2hk_orig[8] = {
+	's', 'a', 'v', 'e', 'e', 'n', 'v', 0x00
+};
+static const uint8_t s2hk_new[8] = {
+	'r', 'u', 'n', ' ', 's', 'v', 0x00, 0x00
+};
+/* "lseek=0x%lx\n\0\0\0\0U-Boot" immediately follows the literal. */
+static const uint8_t s2hk_after[22] = {
+	'l', 's', 'e', 'e', 'k', '=', '0', 'x', '%', 'l', 'x', '\n',
+	0x00, 0x00, 0x00, 0x00, 'U', '-', 'B', 'o', 'o', 't'
+};
+
+/* Validate the literal plus its unique trailing context. abs_off is an
+ * absolute mtd1 offset; base is where buf starts. Sets *applied: 0=original,
+ * 1=hooked. Returns 0 on strict match, -1 otherwise. */
+static int s2hk_context_ok(const uint8_t *buf, uint32_t base, uint32_t len,
+			   uint32_t abs_off, int *applied)
+{
+	const uint8_t *p;
+	uint32_t rel;
+
+	if (abs_off < S2HK_MIN_OFF || abs_off < base)
+		return -1;
+	rel = abs_off - base;
+	if (rel == 0U || rel + S2HK_LITERAL_LEN + sizeof(s2hk_after) > len)
+		return -1;
+	if (buf[rel - 1U] != 0U)	/* must start a NUL-terminated string */
+		return -1;
+	p = buf + rel;
+	if (memcmp(p, s2hk_orig, sizeof(s2hk_orig)) == 0)
+		*applied = 0;
+	else if (memcmp(p, s2hk_new, sizeof(s2hk_new)) == 0)
+		*applied = 1;
+	else
+		return -1;
+	if (memcmp(p + S2HK_LITERAL_LEN, s2hk_after, sizeof(s2hk_after)) != 0)
+		return -1;
+	return 0;
+}
+
+/* Scan the writable Stage 2 region; require exactly one match. */
+static int s2hk_scan(const uint8_t *buf, uint32_t len,
+		     uint32_t *off_out, int *applied_out)
+{
+	uint32_t p;
+	int n = 0, ap = 0, last = 0;
+
+	for (p = S2HK_MIN_OFF;
+	     p + S2HK_LITERAL_LEN + sizeof(s2hk_after) < len; p++) {
+		if (s2hk_context_ok(buf, 0U, len, p, &ap) != 0)
+			continue;
+		if (n == 0) {
+			last = (int)p;
+			*applied_out = ap;
+		}
+		n++;
+	}
+	if (n != 1) {
+		if (n > 1)
+			fprintf(stderr, "Error: saveenv literal not unique (%d matches); refusing.\n", n);
+		return -1;
+	}
+	*off_out = (uint32_t)last;
+	return 0;
+}
+
+/* Hard address gate: the whole erase block must be in the writable Stage 2
+ * tail, never Stage 1 (0x0..0x1ffff) or the env region. */
+static int s2hk_addr_ok(uint32_t off, uint32_t env_off)
+{
+	uint32_t blk = off & ~(MTD_BLOCK_SIZE - 1U);
+	return (off & 7U) == 0U &&
+	       off >= S2HK_MIN_OFF &&
+	       blk >= S2HK_MIN_OFF &&
+	       blk + MTD_BLOCK_SIZE <= env_off &&
+	       off + S2HK_LITERAL_LEN <= blk + MTD_BLOCK_SIZE;
+}
+
+/* Read-modify-write one 128 KiB block; verify every other byte is unchanged
+ * and roll back on any failure. */
+static int s2hk_write(int fd, uint32_t off, uint32_t env_off,
+		      const uint8_t *new_lit, uint8_t *orig, uint8_t *patched)
+{
+	uint32_t blk = off & ~(MTD_BLOCK_SIZE - 1U);
+	uint32_t rel = off - blk;
+	int ok = 0, ap, expect_ap = (memcmp(new_lit, s2hk_new, 8) == 0) ? 0 : 1;
+
+	if (!s2hk_addr_ok(off, env_off)) {
+		fprintf(stderr, "Error: refusing unsafe saveenv hook address (off=0x%x blk=0x%x).\n",
+			off, blk);
+		return -1;
+	}
+	if (is_bad_block(fd, blk)) {
+		fprintf(stderr, "Error: Stage 2 block @0x%x is bad; refusing hook.\n", blk);
+		return -1;
+	}
+	if (read_exact(fd, (off_t)blk, orig, MTD_BLOCK_SIZE) != 0) {
+		fprintf(stderr, "Error: read Stage 2 block @0x%x failed.\n", blk);
+		return -1;
+	}
+	/* Re-check on the freshly read block; require the exact pre-state. */
+	if (s2hk_context_ok(orig, blk, MTD_BLOCK_SIZE, off, &ap) != 0 || ap != expect_ap) {
+		fprintf(stderr, "Error: saveenv literal state changed between scan and write @0x%x.\n", off);
+		return -1;
+	}
+
+	memcpy(patched, orig, MTD_BLOCK_SIZE);
+	memcpy(patched + rel, new_lit, S2HK_LITERAL_LEN);
+	if (erase_block(fd, blk) == 0 &&
+	    write_exact(fd, (off_t)blk, patched, MTD_BLOCK_SIZE) == 0 &&
+	    read_exact(fd, (off_t)blk, patched, MTD_BLOCK_SIZE) == 0 &&
+	    memcmp(patched + rel, new_lit, S2HK_LITERAL_LEN) == 0) {
+		uint8_t save[8];
+		memcpy(save, patched + rel, sizeof(save));
+		memcpy(patched + rel, orig + rel, sizeof(save));
+		if (memcmp(orig, patched, MTD_BLOCK_SIZE) == 0)
+			ok = 1;
+		memcpy(patched + rel, save, sizeof(save));
+	}
+	if (!ok) {
+		fprintf(stderr, "Error: saveenv hook verify failed @0x%x; rolling back.\n", off);
+		if (erase_block(fd, blk) == 0 &&
+		    write_exact(fd, (off_t)blk, orig, MTD_BLOCK_SIZE) == 0) {
+			uint8_t rb[64];
+			if (read_exact(fd, (off_t)blk, rb, sizeof(rb)) == 0 &&
+			    memcmp(rb, orig, sizeof(rb)) == 0)
+				fprintf(stderr, "Rollback OK: original block restored.\n");
+			else
+				fprintf(stderr, "WARNING: rollback read-back mismatch!\n");
+		} else {
+			fprintf(stderr, "WARNING: rollback write FAILED - manual recovery may be needed!\n");
+		}
+		return -1;
+	}
+	return 0;
+}
+
+/* Compute the code-area CRC with the 8-byte hook window normalized to its
+ * original value, so pre/post comparison is unaffected by applying the hook.
+ * buf is temporarily modified and always restored. hook_off >= len disables. */
+#ifndef PONWRT_FIRMWARE
+static uint32_t code_crc_ex(uint8_t *buf, uint32_t len, uint32_t hook_off)
+{
+	uint8_t save[S2HK_LITERAL_LEN];
+	uint32_t crc;
+
+	if (hook_off + S2HK_LITERAL_LEN > len)
+		return crc32_ieee(buf, len);
+	memcpy(save, buf + hook_off, sizeof(save));
+	memcpy(buf + hook_off, s2hk_orig, sizeof(save));
+	crc = crc32_ieee(buf, len);
+	memcpy(buf + hook_off, save, sizeof(save));
+	return crc;
+}
+#endif /* !PONWRT_FIRMWARE */
+
+/* Returns 0=ok, -1=error, -2=not applicable (literal not found on this build). */
+static int cmd_saveenv_hook(int mtd1_idx, const struct board_cfg *cfg, const char *action)
+{
+	char dev[32];
+	uint8_t *img = NULL, *orig = NULL, *patched = NULL;
+	uint32_t len = cfg->mtd1_env_off, off = 0U;
+	int fd = -1, ap = 0, rc = -1;
+	int apply = (strcmp(action, "apply") == 0);
+	int revert = (strcmp(action, "revert") == 0);
+
+	if (strcmp(action, "check") != 0 && !apply && !revert) {
+		fprintf(stderr, "Usage: zx_bootweb_ctl saveenv-hook {check|apply|revert}\n");
+		return -1;
+	}
+	img = malloc(len);
+	orig = malloc(MTD_BLOCK_SIZE);
+	patched = malloc(MTD_BLOCK_SIZE);
+	if (!img || !orig || !patched)
+		goto out;
+
+	snprintf(dev, sizeof(dev), "/dev/mtd%d", mtd1_idx);
+	fd = open(dev, O_RDWR);
+	if (fd < 0) {
+		perror(dev);
+		goto out;
+	}
+	if (read_exact(fd, 0, img, len) != 0) {
+		fprintf(stderr, "Error: read %s failed.\n", dev);
+		goto out;
+	}
+	if (s2hk_scan(img, len, &off, &ap) != 0) {
+		printf("saveenv_hook: not-applicable (literal not found)\n");
+		rc = -2;
+		goto out;
+	}
+	printf("saveenv_hook: %s (mtd%d+0x%x)\n", ap ? "applied" : "original", mtd1_idx, off);
+	if (strcmp(action, "check") == 0 || (apply && ap == 1) || (revert && ap == 0)) {
+		rc = 0;
+		goto out;
+	}
+	rc = s2hk_write(fd, off, cfg->mtd1_env_off,
+			apply ? s2hk_new : s2hk_orig, orig, patched);
+	if (rc == 0)
+		printf("[OK] saveenv hook %s @mtd%d+0x%x.\n",
+		       apply ? "applied" : "reverted", mtd1_idx, off);
+out:
+	if (fd >= 0)
+		close(fd);
+	free(img);
+	free(orig);
+	free(patched);
+	return rc;
+}
+
 static int cmd_status(int mtd6_idx, const struct board_cfg *cfg)
 {
 	struct zxbw_state st;
@@ -1004,8 +1226,13 @@ static int update_env_block(uint8_t *env_blk, const struct board_cfg *cfg)
 		{ "ethrotate", "no" },
 		{ "serverip", "0.0.0.0" },
 		{ "bootcmd", "" },
+		{ "sv", "" },
 	};
 	snprintf(updates[4].val, sizeof(updates[4].val), "%s", cfg->bootcmd_val);
+	/* do_settings() calls run_command("saveenv"), which we hook to "run sv".
+	 * sv restores bootcmd in RAM only - no save, so flash keeps our chain. */
+	snprintf(updates[5].val, sizeof(updates[5].val), "setenv bootcmd '%s'",
+		 cfg->bootcmd_val);
 
 	for (size_t u = 0; u < sizeof(updates) / sizeof(updates[0]); u++) {
 		int found = 0;
@@ -1021,12 +1248,9 @@ static int update_env_block(uint8_t *env_blk, const struct board_cfg *cfg)
 		}
 	}
 
-	/* Remove obsolete dual-system oemboot variable and the old, unreliable
-	 * .flags=bootcmd:sr guard so upgrades from older installs do not carry a
-	 * stale guard. */
+	/* Remove the obsolete dual-system oemboot variable. */
 	for (int i = 0; i < nkv; ) {
-		if (strcmp(kvs[i].key, "oemboot") == 0 ||
-		    strcmp(kvs[i].key, ".flags") == 0) {
+		if (strcmp(kvs[i].key, "oemboot") == 0) {
 			for (int j = i; j + 1 < nkv; j++)
 				kvs[j] = kvs[j + 1];
 			nkv--;
@@ -1363,7 +1587,17 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 		free(mtd1_post);
 		return 1;
 	}
-	uint32_t pre_code_crc = crc32_ieee(mtd1_buf, cfg->mtd1_env_off);
+	/* Locate the saveenv hook literal once; code-area CRC below normalizes
+	 * this 8-byte window so applying the hook is not mistaken for tampering.
+	 * Stage 1 and the RSA-verified prefix remain fully covered by the CRC. */
+	uint32_t hook_off = cfg->mtd1_env_off;
+	{
+		uint32_t scan_off = 0U;
+		int scan_ap = 0;
+		if (s2hk_scan(mtd1_buf, cfg->mtd1_env_off, &scan_off, &scan_ap) == 0)
+			hook_off = scan_off;
+	}
+	uint32_t pre_code_crc = code_crc_ex(mtd1_buf, cfg->mtd1_env_off, hook_off);
 
 	/* 2. Write bootweb uImage to mtd6 starting blocks (skipping bad blocks) */
 	if (write_bootweb_image(mtd6_idx, cfg, img_path) != 0) {
@@ -1420,7 +1654,7 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 	}
 	close(fd1);
 
-	uint32_t post_code_crc = crc32_ieee(mtd1_post, cfg->mtd1_env_off);
+	uint32_t post_code_crc = code_crc_ex(mtd1_post, cfg->mtd1_env_off, hook_off);
 	free(mtd1_buf);
 	free(mtd1_post);
 	if (pre_code_crc != post_code_crc) {
@@ -1430,6 +1664,19 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 	}
 	printf("[OK] Updated U-Boot env (%s+0x%x, first good block); code CRC=0x%08x intact.\n",
 	       dev1, env_off, post_code_crc);
+
+	/* 4b. Apply the saveenv -> run sv hook so do_settings() restores our
+	 * bootcmd in RAM without overwriting the env we just wrote. Not fatal
+	 * when the literal is not present on this U-Boot build. */
+	{
+		int hook_rc = cmd_saveenv_hook(mtd1_idx, cfg, "apply");
+		if (hook_rc == 0)
+			printf("[OK] saveenv hook applied; do_settings will run sv.\n");
+		else if (hook_rc == -2)
+			printf("[WARN] saveenv hook not applicable on this U-Boot build.\n");
+		else
+			fprintf(stderr, "WARNING: saveenv hook apply failed; bootcmd may revert.\n");
+	}
 
 	/* 5. Remove legacy dual-system / oem-kboot artifacts if present */
 	struct stat st_apps;
@@ -1557,6 +1804,14 @@ int main(int argc, char **argv)
 
 	if (strcmp(argv[1], "env") == 0)
 		return cmd_env(argc, argv, mtd1_idx, &cfg);
+
+	if (strcmp(argv[1], "saveenv-hook") == 0) {
+		if (argc < 3) {
+			fprintf(stderr, "Usage: %s saveenv-hook {check|apply|revert}\n", argv[0]);
+			return 1;
+		}
+		return cmd_saveenv_hook(mtd1_idx, &cfg, argv[2]) < 0 ? 1 : 0;
+	}
 
 #ifndef PONWRT_FIRMWARE
 	if (strcmp(argv[1], "install") == 0) {

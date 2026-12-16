@@ -17,6 +17,8 @@ OUT_DIR ?= $(abspath ../dist)
 GUI_EXE := ZTE-BootWeb刷机工具.exe
 CLI_BIN := flasher-linux-cli
 ZIP_OUT := $(OUT_DIR)/ZTE-BootWeb-Windows刷机工具.zip
+# Unpacked copy kept alongside the zip so it can be flashed directly.
+ZIP_DIR := $(OUT_DIR)/ZTE-BootWeb-Windows刷机工具
 
 EMBED_DEPS := zx_recv \
 	$(BOOTWEB_DIR)/bootweb.uImage \
@@ -50,7 +52,7 @@ $(CLI_BIN): linux_cli.c flasher_core.c flasher_core.h embedded_payloads.h
 
 dist: all
 	mkdir -p "$(OUT_DIR)"
-	rm -rf .dist_stage "$(ZIP_OUT)"
+	rm -rf .dist_stage "$(ZIP_OUT)" "$(ZIP_DIR)"
 	mkdir -p .dist_stage/support
 	cp "$(GUI_EXE)" .dist_stage/
 	cp support/* .dist_stage/support/
@@ -61,8 +63,12 @@ dist: all
 	  zf = zipfile.ZipFile("$(ZIP_OUT)", "w", compression=zipfile.ZIP_DEFLATED); \
 	  [zf.write(p, p.relative_to(stage).as_posix()) for p in sorted(stage.rglob("*")) if p.is_file()]; \
 	  zf.close()'
+	# Keep the unpacked staging tree next to the zip for direct flashing.
+	mkdir -p "$(ZIP_DIR)"
+	cp -a .dist_stage/. "$(ZIP_DIR)/"
 	rm -rf .dist_stage
 	ls -lh "$(ZIP_OUT)"
+	find "$(ZIP_DIR)" -type f -printf '  %p\n'
 
 clean:
 	rm -rf zx_recv embedded_payloads.h app_res.o "$(GUI_EXE)" "$(CLI_BIN)" support .dist_stage

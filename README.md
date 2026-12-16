@@ -52,7 +52,7 @@
 ## 核心特性
 
 1. **免拆安装、零变砖写保护**：
-   - 不替换原厂 RSA 校验链中的引导主体，仅将约 `50 KiB` 的裸机 `bootweb.uImage` / `bootweb-g7615.uImage` 写入空闲 `middleware` / `middle`（`mtd6`）分区，并在原厂 U-Boot 环境变量区配置引导指令；`bootcmd` 跨重启保持由可选的 Stage 2 NOP 补丁保证，不再依赖 `.flags` 护栏。
+   - 不替换原厂 RSA 校验链中的引导主体，仅将约 `50 KiB` 的裸机 `bootweb.uImage` / `bootweb-g7615.uImage` 写入空闲 `middleware` / `middle`（`mtd6`）分区，并在原厂 U-Boot 环境变量区配置引导指令；`bootcmd` 跨重启保持由 Stage 2 的 `saveenv` → `run sv` 字符串钩子保证（把原厂回写动作改成在 RAM 中恢复 bootcmd，不写 flash），不修改验签区、不使用 `.flags` 护栏。
    - 内核与闪存驱动内置物理块写保护白名单，严格禁止擦写引导主体、`others`、`parameter-tags`/`parameter_tags`（设备参数）、`wlan`（Wi-Fi 校准）、`usercfg`（原厂配置）与 `kernel1`（原厂主系统）。
 2. **开箱即用网页恢复台（`http://192.168.1.1/`）**：
    - 裸机直接驱动 **`ZX279131` / `ZX279132`（含 G7615 2.5G + 3×1G LAN）** 交换机 / PP DMA / MDIO（自动清除原厂 U-Boot 对 PHY 设置的掉电标志），网线插入任意 LAN 口即可连接。

@@ -3078,8 +3078,8 @@ static int write_verified_env_block(uint32_t env_blk, uint8_t *env_buf, uint32_t
  * All helpers share s_env_buf/s_env_new (single-threaded bare metal). Every
  * mutation refuses an env block whose CRC does not verify and calls
  * write_verified_env_block() which erases/writes page-by-page and reads
- * every page back before returning success. The .flags guard is deliberately
- * not used (U-Boot saveenv reorders env by key). */
+ * every page back before returning success. bootcmd persistence relies on the
+ * Stage 2 saveenv->"run sv" hook, not on env-side guards. */
 #define ENV_MAX_ENTRIES	128U
 
 /* Number of the first good env block, or -1 if none is usable. */
@@ -4026,7 +4026,9 @@ static int uboot_env_restore_oem(char *msg_buf, size_t msg_sz)
 		const char *kv = (const char *)&s_env_buf[ent_off[i]];
 		uint32_t len = ent_len[i];
 
-		if ((len >= 7U && bw_strncmp(kv, ".flags=", 7) == 0) ||
+		/* Drop sv when restoring OEM env: with the saveenv->run sv hook in
+		 * place a leftover sv would re-apply the BootWeb bootcmd. */
+		if ((len >= 3U && bw_strncmp(kv, "sv=", 3) == 0) ||
 		    (len >= 10U && bw_strncmp(kv, "ethrotate=", 10) == 0) ||
 		    (len >= 8U && bw_strncmp(kv, "oemboot=", 8) == 0) ||
 		    (len >= 13U && bw_strncmp(kv, "bootcmd_orig=", 13) == 0))
