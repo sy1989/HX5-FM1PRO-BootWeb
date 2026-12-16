@@ -103,7 +103,7 @@ donor 路径：`D:/work/sg350h/sg350h-bootweb`。**只移植通用机制，不�
 ## 安全红线
 
 - 没有完整带 OOB 备份前，不点「重建 UBI」、不写 kernel1 与参数区。
-- 不写 BTL/u-boot 代码段，不删除 `.flags=bootcmd:sr`。
+- 不写 BTL/u-boot 代码段（Stage 2 NOP 补丁是唯一例外且需显式确认）；不再写入 `.flags=bootcmd:sr` 护栏，`bootcmd` 保持由 Stage 2 补丁保证。
 - 恢复原厂/卸载前，逐字核对 HX5 bootcmd 回退串。
 - 任何写路径先只读探测，校验 magic/CRC/长度，失败即停。
 

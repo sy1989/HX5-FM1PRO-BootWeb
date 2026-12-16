@@ -393,7 +393,7 @@ function bootcmdLoad(quiet){
 function doBootcmdWrite(){
   var t=$('bootcmd');if(!t)return;
   var v=t.value;
-  if(!confirm('确认写入 bootcmd？\n\n'+v+'\n\n只改 bootcmd，其余 env 变量与 .flags 护栏保留。写错可能无法启动。'))return;
+  if(!confirm('确认写入 bootcmd？\n\n'+v+'\n\n只改 bootcmd，其余 env 变量保留。写错可能无法启动。'))return;
   var n=$('bootcmdNote');if(n)n.textContent='写入中…';
   postText('/api/bootcmd',v).then(function(j){
     if(n)n.textContent=j.msg||(j.ok?'已写入':'失败');
@@ -410,7 +410,7 @@ function envLoad(){
 function doEnvTextWrite(){
   var t=$('envText');if(!t)return;
   if(!t.value.trim()){notice('env 文本为空，拒绝写入');return;}
-  if(!confirm('确认整块替换 env 变量？\n\n不在文本里的变量会消失（MAC 与 .flags 护栏自动保留）。\n写入前校验 CRC，写错可能无法启动。'))return;
+  if(!confirm('确认整块替换 env 变量？\n\n不在文本里的变量会消失（MAC 自动保留）。\n写入前校验 CRC，写错可能无法启动。'))return;
   var n=$('envTextNote');if(n)n.textContent='写入中…';
   postText('/api/env/text',t.value).then(function(j){
     if(n)n.textContent=j.msg||(j.ok?'已写入':'失败');

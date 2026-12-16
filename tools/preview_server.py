@@ -52,8 +52,7 @@ ENV_TEXT = (
     "bootcmd_orig=" + STATE["bootcmd_orig"] + "\n"
     "ethaddr=00:29:47:12:34:56\n"
     "mtdparts=spi-nand0:3M(u-boot),2M(others),2M(parameter),2M(wlan),8M(usercfg),6M(middle),40M(kernel1),-(ubi)\n"
-    "bootargs=console=ttyS0,115200 root=ubi0:rootfs rw\n"
-    ".flags=bootcmd:sr"
+    "bootargs=console=ttyS0,115200 root=ubi0:rootfs rw"
 )
 
 OEM_NAMES = ["u-boot", "others", "parameter tags", "wlan", "usercfg", "middle",

@@ -629,22 +629,18 @@ static int ctl_env_parse(const uint8_t *blk, struct ctl_kv *kvs, int max)
 	return n;
 }
 
-/* Rebuild an env block from kvs[], forcing ".flags" last. Returns 0 or -1. */
+/* Rebuild an env block from kvs[]. Returns 0 or -1. */
 static int ctl_env_build(uint8_t *blk, const struct ctl_kv *kvs, int n,
 			 const struct board_cfg *cfg)
 {
 	size_t off = 4;
-	int i, flags = -1;
+	int i;
 	memset(blk, 0xff, MTD1_ENV_SIZE);
 	for (i = 0; i < n; i++) {
-		if (strcmp(kvs[i].key, ".flags") == 0) { flags = i; continue; }
 		off += (size_t)snprintf((char *)(blk + off), MTD1_ENV_SIZE - off,
 					"%s=%s", kvs[i].key, kvs[i].val) + 1;
 		if (off + 1 >= MTD1_ENV_SIZE) return -1;
 	}
-	if (flags >= 0)
-		off += (size_t)snprintf((char *)(blk + off), MTD1_ENV_SIZE - off,
-					".flags=%s", kvs[flags].val) + 1;
 	blk[off] = '\0';
 	le32_w(blk, crc32_ieee(blk + 4, MTD1_ENV_SIZE - 4));
 	(void)cfg;
@@ -1008,7 +1004,6 @@ static int update_env_block(uint8_t *env_blk, const struct board_cfg *cfg)
 		{ "ethrotate", "no" },
 		{ "serverip", "0.0.0.0" },
 		{ "bootcmd", "" },
-		{ ".flags", "bootcmd:sr" },
 	};
 	snprintf(updates[4].val, sizeof(updates[4].val), "%s", cfg->bootcmd_val);
 
@@ -1026,28 +1021,18 @@ static int update_env_block(uint8_t *env_blk, const struct board_cfg *cfg)
 		}
 	}
 
-	/* Remove obsolete dual-system oemboot variable if present */
-	for (int i = 0; i < nkv; i++) {
-		if (strcmp(kvs[i].key, "oemboot") == 0) {
+	/* Remove obsolete dual-system oemboot variable and the old, unreliable
+	 * .flags=bootcmd:sr guard (persistence now relies on the Stage 2 NOP
+	 * patch) so upgrades from older installs do not carry a stale guard. */
+	for (int i = 0; i < nkv; ) {
+		if (strcmp(kvs[i].key, "oemboot") == 0 ||
+		    strcmp(kvs[i].key, ".flags") == 0) {
 			for (int j = i; j + 1 < nkv; j++)
 				kvs[j] = kvs[j + 1];
 			nkv--;
-			break;
+		} else {
+			i++;
 		}
-	}
-
-	/* Ensure ".flags" is placed AFTER "bootcmd" so env_import creates bootcmd first */
-	int flags_idx = -1, bootcmd_idx = -1;
-	for (int i = 0; i < nkv; i++) {
-		if (strcmp(kvs[i].key, ".flags") == 0)
-			flags_idx = i;
-		else if (strcmp(kvs[i].key, "bootcmd") == 0)
-			bootcmd_idx = i;
-	}
-	if (flags_idx >= 0 && bootcmd_idx >= 0 && flags_idx < bootcmd_idx) {
-		struct kv_pair tmp = kvs[flags_idx];
-		kvs[flags_idx] = kvs[bootcmd_idx];
-		kvs[bootcmd_idx] = tmp;
 	}
 
 	memset(env_blk, 0xff, MTD1_ENV_SIZE);
@@ -1443,7 +1428,7 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 			dev1, pre_code_crc, post_code_crc);
 		return 1;
 	}
-	printf("[OK] Updated U-Boot env (%s+0x%x, first good block) with .flags=bootcmd:sr; code CRC=0x%08x intact.\n",
+	printf("[OK] Updated U-Boot env (%s+0x%x, first good block); code CRC=0x%08x intact.\n",
 	       dev1, env_off, post_code_crc);
 
 	/* 5. Remove legacy dual-system / oem-kboot artifacts if present */

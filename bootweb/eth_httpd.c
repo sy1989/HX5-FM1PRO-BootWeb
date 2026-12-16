@@ -1531,7 +1531,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 	}
 
 	/* ---- POST /api/bootcmd: body is the raw bootcmd value; single-variable
-	 * set keeps every other env pair and the .flags guard intact. ---- */
+	 * set keeps every other env pair intact. ---- */
 	if (bw_strcmp(method, "POST") == 0 && bw_strcmp(path, "/api/bootcmd") == 0) {
 		static char msg[160];
 		char *body = (char *)UPLOAD_BUF_ADDR;
@@ -1556,7 +1556,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 	}
 
 	/* ---- POST /api/env/text: body is a full env listing (one key=value per
-	 * line). This REPLACES the whole variable block (MAC/.flags preserved). ---- */
+	 * line). This REPLACES the whole variable block (MAC preserved). ---- */
 	if (bw_strcmp(method, "POST") == 0 && bw_strcmp(path, "/api/env/text") == 0) {
 		static char msg[160];
 		char *body = (char *)UPLOAD_BUF_ADDR;

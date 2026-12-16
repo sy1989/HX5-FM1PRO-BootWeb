@@ -3053,10 +3053,10 @@ static int write_verified_env_block(uint32_t env_blk, uint8_t *env_buf, uint32_t
 
 /* ---- Generic, bounded U-Boot env access --------------------------------
  * All helpers share s_env_buf/s_env_new (single-threaded bare metal). Every
- * mutation refuses an env block whose CRC does not verify, keeps the
- * ".flags=bootcmd:sr" guard by always rewriting it LAST (after bootcmd), and
- * calls write_verified_env_block() which erases/writes page-by-page and reads
- * every page back before returning success. */
+ * mutation refuses an env block whose CRC does not verify and calls
+ * write_verified_env_block() which erases/writes page-by-page and reads
+ * every page back before returning success. bootcmd persistence is now
+ * guaranteed by the Stage 2 NOP patch, not by an env .flags guard. */
 #define ENV_MAX_ENTRIES	128U
 
 /* Number of the first good env block, or -1 if none is usable. */
@@ -3182,9 +3182,7 @@ int zxbw_env_get(const char *key, char *out, size_t out_sz)
 }
 
 /* Rebuild the env image from an array of NUL-terminated "key=value" strings
- * into s_env_new. Any ".flags" item is written LAST so it follows bootcmd
- * (U-Boot env_import must create bootcmd before the .flags marker). Then the
- * image is written and read back by write_verified_env_block(). */
+ * into s_env_new, then write and read it back by write_verified_env_block(). */
 static int env_write_items(char *const items[], int n_items, char *msg, size_t msg_sz)
 {
 	uint32_t dst_off;
@@ -3196,24 +3194,10 @@ static int env_write_items(char *const items[], int n_items, char *msg, size_t m
 	}
 	bw_memset(s_env_new, 0xff, NAND_BLOCK_SIZE);
 	dst_off = 4U;
-	/* First pass: every entry except ".flags". */
 	for (i = 0; i < n_items; i++) {
-		int kl = env_item_keylen(items[i]);
-		if (kl == 7 && bw_memcmp(items[i], ".flags", 7) == 0)
-			continue;
 		if (env_append_pair(s_env_new, &dst_off, NULL, 0, items[i],
 				    (uint32_t)bw_strlen(items[i])) != 0) {
 			if (msg) bsnprintf(msg, msg_sz, "env 空间不足，无法写入");
-			return -1;
-		}
-	}
-	/* Second pass: ".flags" always last, after bootcmd. */
-	for (i = 0; i < n_items; i++) {
-		int kl = env_item_keylen(items[i]);
-		if (kl == 7 && bw_memcmp(items[i], ".flags", 7) == 0 &&
-		    env_append_pair(s_env_new, &dst_off, NULL, 0, items[i],
-				    (uint32_t)bw_strlen(items[i])) != 0) {
-			if (msg) bsnprintf(msg, msg_sz, "env 空间不足，无法写入 .flags");
 			return -1;
 		}
 	}
@@ -3276,8 +3260,8 @@ int zxbw_env_replace(const char *text, size_t len, char *msg, size_t msg_sz)
 {
 	uint32_t ent_off[ENV_MAX_ENTRIES], ent_len[ENV_MAX_ENTRIES];
 	char *items[ENV_MAX_ENTRIES + 2];
-	int n, i, ni = 0, have_eth = 0, have_flags = 0, have_bootcmd = 0;
-	const char *old_eth = NULL, *old_flags = NULL;
+	int n, i, ni = 0, have_eth = 0, have_bootcmd = 0;
+	const char *old_eth = NULL;
 	size_t pos = 0;
 
 	/* Parse incoming NUL-separated key=value pairs, validating each. */
@@ -3294,8 +3278,7 @@ int zxbw_env_replace(const char *text, size_t len, char *msg, size_t msg_sz)
 				if (msg) bsnprintf(msg, msg_sz, "env 文本第 %d 项格式或字符非法", ni + 1);
 				return -1;
 			}
-			if (kl == 7 && bw_memcmp(kv, ".flags", 7) == 0) have_flags = 1;
-			else if (kl == 7 && bw_memcmp(kv, "ethaddr", 7) == 0) have_eth = 1;
+			if (kl == 7 && bw_memcmp(kv, "ethaddr", 7) == 0) have_eth = 1;
 			else if (kl == 7 && bw_memcmp(kv, "bootcmd", 7) == 0) have_bootcmd = 1;
 		}
 		items[ni++] = (char *)kv; /* caller buffer is NUL-separated already */
@@ -3306,8 +3289,8 @@ int zxbw_env_replace(const char *text, size_t len, char *msg, size_t msg_sz)
 		return -1;
 	}
 
-	/* Refuse to overwrite a CRC-invalid block; remember MAC/.flags so an
-	 * operator editing the text cannot drop the hardware identity or guard. */
+	/* Refuse to overwrite a CRC-invalid block; remember MAC so an operator
+	 * editing the text cannot drop the hardware identity. */
 	if (env_load_live(ent_off, ent_len, &n) < 0) {
 		if (msg) bsnprintf(msg, msg_sz, "env 块读取或 CRC 校验失败，拒绝写入");
 		return -1;
@@ -3316,12 +3299,9 @@ int zxbw_env_replace(const char *text, size_t len, char *msg, size_t msg_sz)
 		const char *e = (const char *)&s_env_buf[ent_off[i]];
 		int kl = env_item_keylen(e);
 		if (!old_eth && kl == 7 && bw_memcmp(e, "ethaddr", 7) == 0) old_eth = e;
-		if (!old_flags && kl == 7 && bw_memcmp(e, ".flags", 7) == 0) old_flags = e;
 	}
 	if (!have_eth && old_eth)
 		items[ni++] = (char *)old_eth;
-	if (!have_flags && old_flags)
-		items[ni++] = (char *)old_flags;
 
 	return env_write_items(items, ni, msg, msg_sz);
 }
@@ -3515,7 +3495,7 @@ static const char *maybe_normalize_g7615_orig(const char *orig_val, uint32_t ori
 
 /*
  * Returns:
- *   0  - env already has BootWeb bootcmd (with "; run bootcmd_orig"), bootcmd_orig, and proper .flags order
+ *   0  - env already has BootWeb bootcmd (with "; run bootcmd_orig") and bootcmd_orig
  *   1  - env was updated and written to flash (caller may need reboot so U-Boot reloads bootcmd)
  *  -1  - warning / error reading or updating env
  */
@@ -3526,8 +3506,8 @@ static int env_ensure_order_kv(const char *bcmd_kv, uint32_t bcmd_kv_len)
 	uint32_t p, off, dst_off;
 	uint32_t stored_crc, calc_crc;
 	uint32_t ent_off[128], ent_len[128];
-	int n = 0, flags_idx = -1, bootcmd_idx = -1, orig_idx = -1, i;
-	int need_bootcmd, need_orig, need_order, npages;
+	int n = 0, bootcmd_idx = -1, orig_idx = -1, i;
+	int need_bootcmd, need_orig, npages;
 	const char *orig_val = get_oem_bootcmd_fallback();
 	uint32_t orig_val_len = (uint32_t)bw_strlen(orig_val);
 #ifdef SOC_ZX279132
@@ -3577,9 +3557,7 @@ static int env_ensure_order_kv(const char *bcmd_kv, uint32_t bcmd_kv_len)
 		ent_off[n] = off;
 		ent_len[n] = end - off;
 		kv = (const char *)&s_env_buf[off];
-		if (ent_len[n] >= 7U && bw_strncmp(kv, ".flags=", 7) == 0)
-			flags_idx = n;
-		else if (ent_len[n] >= 8U && bw_strncmp(kv, "bootcmd=", 8) == 0)
+		if (ent_len[n] >= 8U && bw_strncmp(kv, "bootcmd=", 8) == 0)
 			bootcmd_idx = n;
 		else if (ent_len[n] >= 13U && bw_strncmp(kv, "bootcmd_orig=", 13) == 0)
 			orig_idx = n;
@@ -3614,15 +3592,14 @@ static int env_ensure_order_kv(const char *bcmd_kv, uint32_t bcmd_kv_len)
 	if (orig_norm)
 		need_orig = 1;
 #endif
-	need_order = (flags_idx >= 0) && (bootcmd_idx < 0 || flags_idx < bootcmd_idx);
 
-	if (!need_bootcmd && !need_orig && !need_order)
+	if (!need_bootcmd && !need_orig)
 		return 0;
 
 	bw_memset(s_env_new, 0xff, NAND_BLOCK_SIZE);
 	dst_off = 4;
 	for (i = 0; i < n; i++) {
-		if (i == flags_idx || i == bootcmd_idx || i == orig_idx)
+		if (i == bootcmd_idx || i == orig_idx)
 			continue;
 		if (env_append_pair(s_env_new, &dst_off, NULL, 0,
 				    (const char *)&s_env_buf[ent_off[i]], ent_len[i]) != 0) {
@@ -3634,11 +3611,7 @@ static int env_ensure_order_kv(const char *bcmd_kv, uint32_t bcmd_kv_len)
 	if (env_append_pair(s_env_new, &dst_off, NULL, 0,
 			    bcmd_kv, bcmd_kv_len) != 0 ||
 	    env_append_pair(s_env_new, &dst_off, "bootcmd_orig=", 13U,
-			    orig_val, orig_val_len) != 0 ||
-	    (flags_idx >= 0 &&
-	     env_append_pair(s_env_new, &dst_off, NULL, 0,
-			     (const char *)&s_env_buf[ent_off[flags_idx]],
-			     ent_len[flags_idx]) != 0)) {
+			    orig_val, orig_val_len) != 0) {
 		bprintf("[BootWeb] warn: U-Boot env overflow adding bootcmd/orig\n");
 		return -1;
 	}
@@ -3649,7 +3622,7 @@ static int env_ensure_order_kv(const char *bcmd_kv, uint32_t bcmd_kv_len)
 		return -1;
 	}
 
-	bprintf("[BootWeb] Updated U-Boot env bootcmd/orig/order (blk=%u, %d pages)\n",
+	bprintf("[BootWeb] Updated U-Boot env bootcmd/orig (blk=%u, %d pages)\n",
 		env_blk, npages);
 	return 1;
 }

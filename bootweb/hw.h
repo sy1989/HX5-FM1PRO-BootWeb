@@ -324,15 +324,15 @@ const char *hw_get_model_name(void);
 /* ---- Generic U-Boot env access (bounded, CRC-checked, readback-verified) ----
  * env block lives at mtd1 blk MTD1_ENV_START_BLK (0x280000), 128 KiB/block,
  * CRC32 LE at byte[0] over bytes[4..127], NUL-separated "key=value" pairs.
- * Every write refuses a CRC-invalid live block, keeps .flags bootcmd guard
- * (always placed AFTER bootcmd), and reads back before reporting success. */
+ * Every write refuses a CRC-invalid live block and reads back before reporting
+ * success. bootcmd persistence relies on the Stage 2 NOP patch, not .flags. */
 #define ZXBW_ENV_VALUE_MAX	1024U
 /* Read one variable. Returns 0=found, 1=absent, -1=read/CRC error. */
 int zxbw_env_get(const char *key, char *out, size_t out_sz);
 /* Rewrite ONE variable, keeping every other pair verbatim. 0=OK. */
 int zxbw_env_set(const char *key, const char *value, char *msg, size_t msg_sz);
 /* Replace the WHOLE variable list. text is NUL-separated "key=value" pairs;
- * ethaddr/.flags are preserved from the live block if omitted. 0=OK. */
+ * ethaddr is preserved from the live block if omitted. 0=OK. */
 int zxbw_env_replace(const char *text, size_t len, char *msg, size_t msg_sz);
 /* Serialize all variables as NUL-separated "key=value"; returns byte count
  * (not including the final NUL) or -1 on read/CRC error. */
