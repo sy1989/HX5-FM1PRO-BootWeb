@@ -1,7 +1,9 @@
-# HX5-FM1Pro mtd1 Stage 2 补丁分析记录
+# HX5-FM1Pro mtd1 Stage 补丁分析记录
+
+> ⚠️ **警示（2026-12-16 更新）**：本文的 Stage 2 NOP 补丁方案经真机证实**会触发 `uE14` 验签失败并变砖**（Stage 2 也在 RSA 验签覆盖范围内）。该方案**已从代码中彻底撤销，禁止实施**。救砖过程与根因见 `docs/BRICK-RECOVERY.md`。本文仅保留作为静态分析研究记录。
 
 > 日期：2026-12-15
-> 状态：静态分析完成，尚未写入设备/尚未改 ctl 代码。
+> 状态：静态分析完成（方案已废弃，勿实施）。
 > 分析样本：`hx5-fm1pro/mtd1_skip.bin`（HX5-FM1Pro 原厂 mtd1 dump）、`mtd1_stage2.bin`、`g7615-install-uboot-20261214`（M6.17-OPEN 安装器，991,224 B，SHA-256 `43c70f02b90fef147cc1d910771c6a7b99264c7f58e7103ffbca5bc3c4589aa8`）。
 
 ## 1. 背景
