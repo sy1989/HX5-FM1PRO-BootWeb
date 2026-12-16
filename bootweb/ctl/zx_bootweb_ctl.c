@@ -261,7 +261,7 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 		cfg->ih_name = "G7615 BootWeb";
 		cfg->bootcmd_val =
 			"mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; "
-			"setenv bootargs; bootm 0x8c000000; run bootcmd_orig";
+			"bootm 0x8e000000; setenv bootargs; run bootcmd_orig";
 		cfg->oem_bootcmd_fallback = is_hx5 ?
 			"setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
 			"rootfstype=jffs2 pcie_pme=nomsi  vid=155 mem=$(memsize) patch=9ef80000;"
@@ -297,7 +297,7 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 		cfg->ih_name = "F7610U BootWeb";
 		cfg->bootcmd_val =
 			"mw.l 0x8c000000 0; nand read 0x8e000000 0x580000 0x40000; "
-			"setenv bootargs; bootm 0x8c000000; run bootcmd_orig";
+			"bootm 0x8e000000; setenv bootargs; run bootcmd_orig";
 		if (cfg->board_flag == ZXBW_BOARD_F7610M0) {
 			cfg->oem_bootcmd_fallback =
 				"setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "

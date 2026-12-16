@@ -105,8 +105,9 @@ env 不在分区刷写里：改 bootcmd、整块备份/刷写 env 在「bootweb 
 <div class="prow" id="envImgProgRow" hidden><progress class="pbar" id="envImgBar" max="100" value="0"></progress><span class="hint" id="envImgProgNote"></span></div>
 <small>写入前校验镜像里至少有一个 CRC 合法的 env 块，随机的 512 KiB 文件会被拒绝；但镜像里的 MAC、bootcmd、mtdparts 会<b>原样覆盖</b>（别机备份会连同 MAC 一起改掉）。镜像是好块紧凑顺序（skipnand），可刷到坏块分布不同的设备上；刷坏 env 只能串口救援，务必先在本机留一份当前镜像。</small></details></details>
 <details id="oemBox"><summary>原厂引导与卸载 BootWeb（高级操作，点击展开）</summary>
-<div class="row" style="margin-top:12px"><button id="bootOem" type="button">引导进入原厂系统（保留 BootWeb）</button><button id="restoreOem" type="button">卸载 BootWeb 并恢复原厂引导</button></div>
-<small>「引导进入原厂」仅下一次开机生效、BootWeb 保留；「卸载并恢复原厂引导」会擦除 mtd6 并还原原厂 env，不可逆。若曾重建 UBI，卸载前请先在「分区刷写」还原 mtd8 ~ mtd11 原厂备份。</small></details>
+<div class="row" style="margin-top:12px"><button id="restoreOem" type="button">卸载 BootWeb 并恢复原厂引导</button></div>
+<label class="chk"><input id="restoreSaveenv" type="checkbox" checked>卸载时同时恢复原厂 saveenv（撤销 run sv 补丁；取消勾选则保留补丁，仅还原 env）</label>
+<small>「卸载并恢复原厂引导」会还原原厂 env（不擦除 mtd6；可勾选是否同时恢复原厂 <code>saveenv</code>；若恢复 saveenv 失败不会阻塞卸载，env 已无 <code>sv</code> 不影响启动，可稍后用刷机工具撤销补丁）。<b>卸载后 BootWeb 将无法使用，也无法再启动第三方系统</b>；请先确认已把原厂其他分区（mtd8 ~ mtd11 等）刷回原厂备份。</small></details>
 </section>
 <section id="viewDiag" class="hidden"><h2>设备自检</h2>
 <p class="hint">只读检查：不擦除、不写入、不改 env。bootcmd 缺链、页面还没接上启动命令时也能跑。</p>

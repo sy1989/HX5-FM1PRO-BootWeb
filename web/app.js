@@ -355,14 +355,20 @@ function doBwUpdate(){
     busy(false);notice(j.ok?(j.msg||'更新完成，请重启'):('失败: '+j.msg));
   }).catch(function(j){busy(false);notice('更新失败: '+(j.msg||'传输中断'));});
 }
-function doBootOem(){
-  if(!confirm('确认保存单次原厂启动标记并立即重启？BootWeb 会保留，后续可按住 WiFi / LED 键返回恢复台。'))return;
-  busy(true);postJSON('/api/boot_oem').then(function(j){busy(false);notice(j.ok?(j.msg||'正在重启进入原厂系统'):('失败: '+j.msg));})
+function doBootInstalled(){
+  if(!confirm('确认重启并启动已安装系统？\n设备重启后 BootWeb 默认 3 秒内无按键将引导已安装的 OpenWrt 系统。'))return;
+  busy(true);postJSON('/api/reboot').then(function(j){busy(false);notice(j.ok?(j.msg||'设备正在重启'):('失败: '+j.msg));})
     .catch(function(e){busy(false);notice('请求失败');});
 }
 function doRestoreOem(){
-  if(!confirm('确认卸载 BootWeb 并恢复原厂 U-Boot 引导？\n若曾「重建 UBI」，请先在「分区刷写」还原 mtd8 ~ mtd11 的原厂备份。'))return;
-  busy(true);postJSON('/api/restore_oem_boot').then(function(j){busy(false);notice(j.ok?(j.msg||'正在重启回原厂系统'):('失败: '+j.msg));})
+  var rs=$('restoreSaveenv'),restore=rs?rs.checked:true;
+  if(!confirm('确认卸载 BootWeb 并恢复原厂引导？\n\n'
+    +'注意：卸载后 BootWeb 将无法使用，也无法再启动第三方系统（OpenWrt 等）！\n'
+    +'请先确认已把原厂其他分区（如 mtd8 ~ mtd11）刷回原厂备份；若曾「重建 UBI」，请先在「分区刷写」还原。\n\n'
+    +'将执行：'+(restore?'恢复原厂 saveenv（撤销 run sv 钩子）→ ':'保留 saveenv 补丁（不撤销 run sv）→ ')
+    +'还原原厂 U-Boot env（不擦除 mtd6；原厂 bootcmd 恢复后不会再从 mtd6 启动），完成后自动重启进入原厂系统。'))return;
+  busy(true);notice(restore?'正在恢复原厂 saveenv 并卸载 BootWeb...':'正在卸载 BootWeb（保留 saveenv 补丁）...');
+  postJSON('/api/restore_oem_boot?restore_saveenv='+(restore?1:0)).then(function(j){busy(false);notice(j.ok?(j.msg||'正在重启回原厂系统'):('失败: '+j.msg));})
     .catch(function(e){busy(false);notice('请求失败');});
 }
 function doReboot(){
@@ -506,7 +512,7 @@ function init(){
   unsupported.forEach(function(id){setHidden(id,true);});
   for(var k in VIEW_MAP){var b=$(k);if(b)b.onclick=function(){switchView(this.id);};}
   var t=$('theme');if(t)t.onclick=function(){var dark=document.documentElement.dataset.theme==='dark';document.documentElement.dataset.theme=dark?'light':'dark';this.textContent=dark?'亮色':'暗色';};
-  var e=$('boot');if(e){e.onclick=doBootOem;e.disabled=false;}   /* 设备级操作，页面加载即可用；busy() 会在忙时临时禁用 */
+  var e=$('boot');if(e){e.onclick=doBootInstalled;e.disabled=false;}   /* 设备级操作，页面加载即可用；busy() 会在忙时临时禁用 */
   e=$('reboot');if(e){e.onclick=doReboot;e.disabled=false;}
   e=$('sysFullGo');if(e)e.onclick=doUploadProbe;
   e=$('sysClrGo');if(e)e.onclick=doClearOverlay;
@@ -521,7 +527,6 @@ function init(){
   e=$('sysRamBootGo');if(e)e.onclick=doRamBoot;
   e=$('upgrade');if(e)e.onclick=doBwUpdate;
   e=$('upgfile');if(e)e.onchange=probeBwImg;
-  e=$('bootOem');if(e)e.onclick=doBootOem;
   e=$('restoreOem');if(e)e.onclick=doRestoreOem;
   var desc=$('sysFullDesc');if(desc)desc.textContent='刷写分两步：先「上传并检测」（识别包类型、内核是否有独立分区、DTB 声明布局并提示写入涉及哪些原厂 mtd 分区），确认后再「确认写入」。写入位置按包内 DTB 声明，无声明自动探测；保护区 mtd1–6 永不写入。内核有独立分区时默认委托 bootcmd 引导（可切换）；内核在 UBI 卷内则固定 bootweb 读内存。检测到可利用的 UBI 卷时默认就地更新（只擦已用块），否则全量建区。';
   var upgNote=$('upgNote');if(upgNote)upgNote.textContent='上传 bootweb-g7615.uImage（4 KiB ~ 256 KiB），仅替换 mtd6 中的恢复引导块。';

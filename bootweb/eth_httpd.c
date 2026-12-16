@@ -1922,22 +1922,13 @@ static void dispatch_http_request(struct tcp_conn *c)
 		return;
 	}
 
-	if (bw_strcmp(method, "POST") == 0 && bw_strcmp(path, "/api/boot_oem") == 0) {
+	if (bw_strcmp(method, "POST") == 0 &&
+	    (bw_strcmp(path, "/api/restore_oem_boot") == 0 ||
+	     bw_strcmp(path, "/api/restore_oem_boot?restore_saveenv=1") == 0 ||
+	     bw_strcmp(path, "/api/restore_oem_boot?restore_saveenv=0") == 0)) {
 		static char msg[256];
-		int rc = bootweb_boot_oem_once(msg, sizeof(msg));
-		if (rc == 0)
-			c->pending_reboot = 1;
-		bsnprintf(json_buf, sizeof(json_buf),
-			  "{\"ok\":%s,\"msg\":\"%s\"}",
-			  rc == 0 ? "true" : "false", msg);
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
-		return;
-	}
-
-	if (bw_strcmp(method, "POST") == 0 && bw_strcmp(path, "/api/restore_oem_boot") == 0) {
-		static char msg[256];
-		int rc = bootweb_restore_oem_boot(msg, sizeof(msg));
+		int restore_saveenv = !(bw_strcmp(path, "/api/restore_oem_boot?restore_saveenv=0") == 0);
+		int rc = bootweb_restore_oem_boot(msg, sizeof(msg), restore_saveenv);
 		g_bkp_cached_mtd = -1;
 		g_bkp_cached_lidx = 0xffffffffU;
 		if (rc == 0)

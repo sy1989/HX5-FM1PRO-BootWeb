@@ -21,7 +21,7 @@
      | `0x8f000000` | 原厂 env `bootm 0x8f000000`，也是 BootWeb 链接原点 | 原厂 / `bootweb.ld` |
      | `0x88000xxx` | 原厂 `bootcmd_orig` 的 `bootm 0x88000xxx#conf@132SG`（do_settings 每次改写） | 原厂 U-Boot |
 
-     `0x8c000000` 是刻意选的空闲区：`FIT_MAX_SIZE = 31 MiB`，`0x8c000000 + 0x1f00000 = 0x8df00000` 正好接上 force-web magic，其上依次是 BootWeb uImage 暂存 `0x8e000000`、BootWeb 运行区 `0x8f000000`、上传缓冲 `0x90000000`、合成 UBI `0x96000000`，互不重叠；内核运行的 `0x80200000`（32 MiB 处）远在其下，也不冲突。原厂的 `0x8f000000` / `0x88000xxx` 只是原厂引导自身 FIT 的位置，与我们的 kernel 读取地址无关——后者正是 Stage2 NOP 补丁掐断的恢复路径。
+     `0x8c000000` 是刻意选的空闲区：`FIT_MAX_SIZE = 31 MiB`，`0x8c000000 + 0x1f00000 = 0x8df00000` 正好接上 force-web magic，其上依次是 BootWeb uImage 暂存 `0x8e000000`、BootWeb 运行区 `0x8f000000`、上传缓冲 `0x90000000`、合成 UBI `0x96000000`，互不重叠；内核运行的 `0x80200000`（32 MiB 处）远在其下，也不冲突。原厂的 `0x8f000000` / `0x88000xxx` 只是原厂引导自身 FIT 的位置，与我们的 kernel 读取地址无关。
 2. **委托 bootcmd 引导（独立 kernel 分区机型）**：
    - 刷写时自动改写 U-Boot `bootcmd`：在启动 BootWeb **之前**插入按内核分区固定长度的 `nand read`（换内核/重刷后每次开机重新读取，无需再改 env），BootWeb 校验通过后直接交回 `bootm` 已预读到内存的内核；委托位持久化在 `zxbw` 状态区。
    - 启动安全兜底：每次开机只读校验 env 中委托链是否已生效，未生效（刚写入待下次 / 写失败 / 被外部改回）时本次仍由 BootWeb 自己读内核引导；「启动已安装系统」路径同样兜底，两条启动路径均闭环，不会落回异常的原厂 bootcmd。
@@ -34,6 +34,10 @@
 5. **BootWeb 自升级浏览器端预检**：
    - 选择升级镜像时即在浏览器本地解析 uImage 魔数 / 头 CRC / 数据 CRC / 体积范围，任何一项不通过直接提示原因且禁止上传；设备端原有 8 项校验与试写预检保持不变。
 6. **安装后默认不重启**：图形工具复选框默认不勾选、PowerShell 询问默认 N，安装完成先停在原系统便于检查验证；需要重启进 BootWeb 时勾选/回答 Y 即可（CLI 对应去掉 `--no-reboot`）。不重启时工具会给出手动进入 BootWeb 的指引。
+7. **卸载与初装链收敛**：
+   - 网页移除「引导进入原厂系统（保留 BootWeb）」按钮及 `/api/boot_oem` 路由，侧栏「启动已安装系统」改走 `/api/reboot`；
+   - 卸载「卸载 BootWeb 并恢复原厂引导」新增勾选框选择是否同时恢复原厂 `saveenv`（默认勾选，失败不阻塞卸载），只还原原厂 env（删除 `sv`）、**不擦除 mtd6**；
+   - 初装链改为保留 `bootm 0x8e000000`、去掉 `bootm 0x8c000000`（原厂系统由末尾 `run bootcmd_orig` 使用 Stage 2 `bootzpon` 预读的 `0x88000240` FIT 引导）；原厂 Stage 2 启动链与方案边界详见 [`docs/BOOT-FLOW-AND-SCOPE.md`](docs/BOOT-FLOW-AND-SCOPE.md)。
 
 ---
 
@@ -188,9 +192,9 @@ python3 bootweb/install_from_telnet.py --host 192.168.1.1
 2. **还原原厂后端分区（可展开/叠合批量上传）**：
    - 若此前已刷入 OpenWrt（原厂后端分区已被整理为 UBI），请在 **「分区还原与原厂系统」** 区域点击展开 **`▶ 展开原厂分区还原列表`**。
    - 按行逐个选齐被覆盖分区的原厂备份文件（F7610 / F7610M0 为 `mtd8~mtd11`；F7610U / F4610U 为 `mtd8~mtd12`；G7615 网页恢复台对应为 `mtd7~mtd10`）后，点击底部唯一的 **「上传并还原」** 按钮（未选齐时按钮保持禁用），BootWeb 将按顺序直接擦写覆盖原有 UBI 头并逐页校验写回原厂格式（无需预先手动还原 UBI 格式）。
-3. **引导进入原厂或彻底卸载 BootWeb**：
-   - **「引导进入原厂系统（保留 BootWeb）」**：写入单次原厂启动标记并立即重启进入原厂 `kernel1`，同时保留 BootWeb 与按键进入能力。
-   - **「卸载 BootWeb 并恢复原厂引导」**：校验原厂 `kernel1` 头完好后，自动恢复原厂 U-Boot 环境变量并清空 BootWeb 所在分区（`middleware` / `middle`），重启后彻底卸载 BootWeb 并回到原厂系统。
+3. **彻底卸载 BootWeb（恢复原厂引导）**：
+   - 若原厂后端分区已被 OpenWrt 覆盖，请先按上一步还原原厂分区备份；未刷入 OpenWrt 或已还原原厂分区时，重启设备 BootWeb 检测到原厂 `kernel1` 有效会自动引导进入原厂系统。
+   - **「卸载 BootWeb 并恢复原厂引导」**：校验原厂 `kernel1` 头完好后，自动恢复原厂 U-Boot 环境变量（不擦除 `mtd6`），重启后彻底卸载 BootWeb 并回到原厂系统（网页不再提供单次「引导进入原厂系统」按钮）。
 
 ---
 
@@ -249,7 +253,7 @@ make dist
 | `u-boot` 代码段 (`mtd1`) | `0x00020000 .. 0x000C0000` | 640 KiB | **严格只读**，保留原厂安全引导主体 |
 | `u-boot` 环境变量 (`mtd1+0xA0000`) | `0x000C0000 .. 0x00100000` | 256 KiB | 配置 BootWeb 引导与 `bootcmd_orig`；支持一键恢复原厂 `bootcmd` |
 | `others` / `parameter-tags`(`parameter_tags`) / `wlan` / `usercfg` | `0x00100000 .. 0x00580000` | 4.5 MiB | **严格只读**，仅支持网页备份下载（含 Wi-Fi 校准与 MAC/SN） |
-| `middleware` / `middle` (`mtd6`) | `0x00580000 .. 0x00680000` | 1 MiB | 前 512 KiB 存 `bootweb.uImage`，后 512 KiB 存 `zxbw_state` 启动状态；卸载回原厂时自动清空 |
+| `middleware` / `middle` (`mtd6`) | `0x00580000 .. 0x00680000` | 1 MiB | 前 512 KiB 存 `bootweb.uImage`，后 512 KiB 存 `zxbw_state` 启动状态；卸载时不擦除（还原原厂 bootcmd 后不再引导） |
 | `kernel1` (`mtd7`) | F7610U / F4610U: `0x00680000 .. 0x03680000`<br>F7610 / F7610M0: `0x00680000 .. 0x02980000` | 48 MiB / 35 MiB | **严格只读**，支持网页备份下载，保留不触碰 |
 | 统一 OpenWrt UBI 区 | `0x03680000 .. 0x10000000` | 201.5 MiB | F7610U / F4610U（13 分区 `mtd0~mtd12`）与 F7610 / F7610M0（12 分区 `mtd0~mtd11`：`kernel2`/`osgi1`/`osgi2`/`plugin_data`）均支持刷机前逐个下载备份；首次刷入 OpenWrt 时自动整理为单一连续 UBI（自动跳过硬件坏块） |
 
@@ -260,9 +264,21 @@ make dist
 | `u-boot` 代码与补丁段 (`mtd1`) | `0x00000000 .. 0x00280000` | 2.5 MiB | **严格只读**，保留原厂安全引导主体与内核补丁模块 |
 | `u-boot` 环境变量 (`mtd1+0x280000`) | `0x00280000 .. 0x00300000` | 512 KiB | 含坏块备块；配置 BootWeb 引导与 `bootcmd_orig`；支持一键恢复原厂 `bootcmd` |
 | `others` / `parameter_tags` / `wlan` / `usercfg` (`mtd2~mtd5`) | `0x00300000 .. 0x01100000` | 14 MiB | **严格只读**，仅支持网页备份下载（含 Wi-Fi 校准与 MAC/SN） |
-| `middle` (`mtd6`) | `0x01100000 .. 0x01700000` | 6 MiB | 存放 `bootweb-g7615.uImage` 与 `zxbw_state` 启动状态；卸载回原厂时自动清空 |
+| `middle` (`mtd6`) | `0x01100000 .. 0x01700000` | 6 MiB | 存放 `bootweb-g7615.uImage` 与 `zxbw_state` 启动状态；卸载时不擦除（还原原厂 bootcmd 后不再引导） |
 | `kernel1` (`mtd7`) | `0x01700000 .. 0x03F00000` | 40 MiB | **严格只读**，保留原厂主系统不触碰，支持网页备份下载 |
 | 统一 OpenWrt UBI 区 (`mtd8~mtd11`) | `0x03F00000 .. 0x10000000` | 193 MiB | 刷机前支持逐个下载 `kernel2`/`osgi1`/`osgi2`/`plugin_data` 备份；首次刷入 OpenWrt 时自动整理为单一连续 UBI（自动跳过硬件坏块） |
+
+### 3. 原厂 Stage 2 启动链与方案边界（`bootzpon` 预读 `kernel1`）
+
+原厂 Stage 2 开机并不是直接执行 `bootcmd`，而是先 `run_command("bootzpon", 0)`（VA `0x88011724`）。`bootzpon` 命令处理函数 `0x88003b18` → `0x88003a28` → `0x880039c8` 内部先通过 `0x88005170` 读 flash、`0x880053f0` 把 `kernel1` 解析/解密/装载到 `0x88000000`（FIT 位于 `0x88000240`），随后才执行 `do_settings()`（`0x880056c8`）并 `getenv("bootcmd")` → `run_command(bootcmd)`。`bootcmd` 里的 `bootm 0x88000240#conf@132SG` 只是启动已经装好的 FIT，不负责读 `kernel1`；预读/解析失败时 `bootzpon` 直接返回，`bootcmd` 根本不会执行。
+
+因此本方案是“保留原厂 Stage 2 + 原厂 `kernel1` 格式”的共存/最小改动路线：
+
+- **需要**：`mtd1` 原厂 Stage 2 保留（仅改 block3 中 `saveenv -> run sv` 8 字节）；`mtd7 kernel1` 保持原厂 ZTE 容器头（`0x99999999/44444444/55555555/AAAAAAAA`、扩展头、`+0x240` FIT）；原厂 mtd 分区布局不变（BootWeb 在 mtd6、OpenWrt UBI 从 mtd8 起）。
+- **不支持**：替换 `mtd1` 的第三方 U-Boot（如 Syzygy 的 `bootmeta`/双槽/自建 `kernel@0xd00000` 布局）；擦除/覆盖 `kernel1` 或把裸 FIT/第三方内核直接写入 `kernel1`；任意重分区；卸载时自动恢复已被覆盖的原厂后端分区。
+- **可以**：原厂后端分区（如 mtd9 ~ mtd11）被 UBI 覆盖时，BootWeb 仍能自己从 mtd8+ UBI kernel 卷读 OpenWrt 内核并启动（原厂系统此时不完整，回原厂需先刷回原厂分区备份）。
+
+详细反汇编流程、格式字段与逐项边界见 [`docs/BOOT-FLOW-AND-SCOPE.md`](docs/BOOT-FLOW-AND-SCOPE.md)。
 
 ---
 

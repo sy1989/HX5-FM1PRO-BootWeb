@@ -4315,38 +4315,9 @@ int mtd_restore_partition(uint32_t mtd_idx, const uint8_t *img, size_t img_len,
 	return 0;
 }
 
-int bootweb_boot_oem_once(char *msg_buf, size_t msg_sz)
+int bootweb_restore_oem_boot(char *msg_buf, size_t msg_sz, int restore_saveenv)
 {
-	struct zxbw_state st;
-
-	if (!verify_oem_k1_on_flash()) {
-		bsnprintf(msg_buf, msg_sz,
-			  "安全拦截：检测到原厂主系统 kernel1 内核头无效，无法引导原厂系统！");
-		return -1;
-	}
-
-	/* env 的 bootcmd 不在这里对账: 刷写/切换引导方式时已写入目标形态,
-	 * 即使刚写入未生效, 开机链的只读校验 + 读内存兜底也能保证启动。 */
-
-	if (zxbw_load_state(&st) != 0) {
-		bw_memset(&st, 0, sizeof(st));
-		st.magic = ZXBW_STATE_MAGIC;
-		st.version = ZXBW_STATE_VERSION;
-	}
-	st.mode = ZXBW_MODE_OEM_ONCE;
-	if (zxbw_save_state(&st) != 0) {
-		bsnprintf(msg_buf, msg_sz, "写入 BootWeb 启动状态失败，请重试");
-		return -1;
-	}
-
-	bsnprintf(msg_buf, msg_sz,
-		  "已设置引导进入原厂系统（保留 BootWeb），设备正在重启...");
-	return 0;
-}
-
-int bootweb_restore_oem_boot(char *msg_buf, size_t msg_sz)
-{
-	uint32_t i;
+	int saveenv_state = 0; /* 0: kept/not requested, 1: restored, 2: restore failed */
 
 	if (!verify_oem_k1_on_flash()) {
 		bsnprintf(msg_buf, msg_sz,
@@ -4354,21 +4325,33 @@ int bootweb_restore_oem_boot(char *msg_buf, size_t msg_sz)
 		return -1;
 	}
 
-	/* Restore U-Boot env FIRST so partial middleware erase cannot leave BootWeb bootcmd orphaned */
+	/* Optional: try to undo the saveenv->run sv literal BEFORE touching env.
+	 * Already-original is a no-op success. A failure MUST NOT abort the uninstall:
+	 * the restore below removes sv and restores the OEM bootcmd, so even if the
+	 * literal still says "run sv", do_settings finds bootcmd == template (and
+	 * "run sv" with no sv variable is harmless anyway). */
+	if (restore_saveenv) {
+		int hook_state = -1;
+		if (bk_saveenv_hook(2, &hook_state) == 0)
+			saveenv_state = 1;
+		else
+			saveenv_state = 2;
+	}
+
+	/* Restore the OEM U-Boot env (removes sv and restores bootcmd). mtd6 is NOT
+	 * erased here: with the OEM bootcmd restored it is never booted again, and
+	 * users normally already restored/cleared it (it is usually empty). */
 	if (uboot_env_restore_oem(msg_buf, msg_sz) != 0)
 		return -1;
 
-	for (i = 0; i < MTD6_MW_NR_BLKS; i++) {
-		uint32_t blk = MTD6_MW_START_BLK + i;
-		if (nand_block_is_bad(blk))
-			continue;
-		if (nand_erase_block(blk) != 0) {
-			bsnprintf(msg_buf, msg_sz, "清空 BootWeb 所在分区物理块 %u 失败", blk);
-			return -1;
-		}
-	}
-
-	bsnprintf(msg_buf, msg_sz,
-		  "已卸载 BootWeb 并恢复原厂 U-Boot 引导（已清空 BootWeb 分区），设备正在重启进入原厂系统...");
+	if (saveenv_state == 1)
+		bsnprintf(msg_buf, msg_sz,
+			  "已卸载 BootWeb 并恢复原厂 U-Boot 引导（已恢复原厂 saveenv、还原原厂 env），设备正在重启进入原厂系统...");
+	else if (saveenv_state == 2)
+		bsnprintf(msg_buf, msg_sz,
+			  "已卸载 BootWeb 并恢复原厂 U-Boot 引导（已还原原厂 env，但恢复原厂 saveenv 失败：run sv 补丁仍保留；env 已无 sv 变量，不影响启动，可稍后用刷机工具撤销补丁），设备正在重启进入原厂系统...");
+	else
+		bsnprintf(msg_buf, msg_sz,
+			  "已卸载 BootWeb 并恢复原厂 U-Boot 引导（保留 saveenv 补丁，已还原原厂 env），设备正在重启进入原厂系统...");
 	return 0;
 }

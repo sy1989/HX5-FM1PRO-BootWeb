@@ -3,6 +3,7 @@
 > 日期：2026-12-16
 > 状态：已实现于 `bootweb/ctl/zx_bootweb_ctl.c`，待真机验证。
 > 替代方案：废弃的 Stage 2 NOP 见 `docs/STAGE2-PATCH-NOTES.md`，砖化复盘见 `docs/BRICK-RECOVERY.md`。
+> 原厂 Stage 2 `bootzpon` 预读 `kernel1` 的启动流程与本方案适用边界见 `docs/BOOT-FLOW-AND-SCOPE.md`。
 
 ## 1. 问题
 
@@ -28,14 +29,14 @@ run_command("saveenv", 0);
 
 这块位于 Stage 2 第二个 128 KiB 区（mtd1 block 3，`0x60000..0x7ffff`），和 M6 安装器改 `bootzpon` 的块同类；**不在**触发 `uE14` 的验签前缀内。
 
-env 里增加一个普通变量 `sv`，**其内容必须与 bootcmd 完全一致**（否则 do_settings 触发时会用旧 sv 覆盖回来）。初装写入的 bootcmd / sv 都不含进 BootWeb 的 `bootm 0x8e000000`——真机证实初装时 middle 分区还没有 BootWeb 镜像，这条 bootm 面对无效镜像会让整条链卡住、原厂系统起不来。去掉它后，前面 `nand read` 读到无效镜像不致命，`bootm 0x8c000000` 与末尾 `run bootcmd_orig` 仍能让原厂正常启动：
+env 里增加一个普通变量 `sv`，**其内容必须与 bootcmd 完全一致**（否则 do_settings 触发时会用旧 sv 覆盖回来）。初装写入的 bootcmd / sv 不含 `bootm 0x8c000000`：初装时原厂系统仍在，BootWeb 没有加载任何待引导镜像到 `0x8c000000`（或已清零），`bootm 0x8c000000` 对空镜像执行会出问题、走不到末尾的 `run bootcmd_orig`；原厂系统由 `run bootcmd_orig` 使用 Stage 2 预先读入 `0x88000240` 的原厂 FIT 引导。链保留 `bootm 0x8e000000` 启动 BootWeb（恢复台/刷机入口），BootWeb 返回后直接 `run bootcmd_orig` 回原厂：
 
 ```text
-bootcmd=mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; setenv bootargs; bootm 0x8c000000; run bootcmd_orig
-sv=setenv bootcmd 'mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; setenv bootargs; bootm 0x8c000000; run bootcmd_orig'
+bootcmd=mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; bootm 0x8e000000; setenv bootargs; run bootcmd_orig
+sv=setenv bootcmd 'mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; bootm 0x8e000000; setenv bootargs; run bootcmd_orig'
 ```
 
-（G7615/F7610 分支用 `0x580000` 版本，由 `cfg->bootcmd_val` 自动生成。设备侧刷好系统后切到标准链/委托链时会重新生成 bootcmd 并同步 sv，那时 middle 已有 BootWeb 镜像，`bootm 0x8e000000` 才有效。）
+（G7615/F7610 分支用 `0x580000` 版本，由 `cfg->bootcmd_val` 自动生成。通过网页刷好系统后，设备侧切到标准链/委托链时会重新生成含 `bootm 0x8c000000` 的 bootcmd（供 BootWeb 读入的 OpenWrt / 内核 FIT 引导）并同步 sv；委托链在 `bootm 0x8e000000` 前已整区读出内核，`bootm 0x8c000000` 同样有效。）
 
 ## 3. 效果
 
@@ -52,7 +53,7 @@ sv=setenv bootcmd 'mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; se
 - **读改写**：整块 128 KiB 读出 → 改 8 字节 → 校验上下文 → 擦除 → 写入 → 回读 → 校验除 8 字节外逐字节一致；失败自动回滚原块。
 - **CRC 保护**：安装的 code 区 CRC 用 `code_crc_ex()` 把补丁 8 字节归一化后再算，因此打补丁不会被误判为篡改；其余字节任何变化仍会中止安装。
 - **sv 始终与 bootcmd 一致**：saveenv 被劫持成 `run sv` 后，真正决定每次启动 bootcmd 的是 sv 而非 bootcmd 字段本身。因此所有仍在用 BootWeb 的写 bootcmd 路径都同步 sv：ctl 安装（`update_env_block`）、ctl 手动 `env set bootcmd`、网页 bootcmd 编辑器（`zxbw_env_set`）、设备侧标准链/委托链切换（`env_ensure_order_kv`）。网页「整区文本导入」是例外——它不做自动同步，UI 已提示用户手填 sv。
-- **恢复原厂**：设备侧 `ubi_flash.c` 卸载恢复 OEM env 时**整个删除 `sv`**（不是设成空串）。卸载后 bootcmd 已是原厂模板，`do_settings()` 比对一致不会触发；即便触发，`run sv` 遇到不存在的变量也无害（bootcmd 保持 do_settings 刚设的原厂模板）。若保留 BootWeb 链的旧 sv 反而会在 hook 存在时把 BootWeb 链写回来。
+- **卸载时可选恢复 saveenv**：网页恢复台「卸载 BootWeb 并恢复原厂引导」旁有勾选框「卸载时同时恢复原厂 saveenv」（默认勾选）。勾选时先执行 `bk_saveenv_hook(2)` 还原原厂 `saveenv`（已是原厂则跳过；**失败不阻塞卸载**——仅提示补丁仍保留，随后继续还原 env，因 env 中已无 `sv` 且 `bootcmd` 为原厂模板，不影响启动），再还原原厂 env；取消勾选则保留 `run sv` 补丁，仅还原 env。卸载**不擦除 mtd6**（原厂 bootcmd 恢复后不会再从 mtd6 启动；一般用户已自行还原/清空 mtd6，且它通常是空的）。API：`POST /api/restore_oem_boot?restore_saveenv=1|0`（不带查询默认 1）。恢复 saveenv 后 BootWeb 即无法使用，因此网页不提供独立的补丁/恢复按钮（刷机工具仍保留检测/打补丁/撤销）。卸载后 bootcmd 已是原厂模板，`do_settings()` 比对一致不会触发；即便触发，`run sv` 遇到不存在的变量也无害（bootcmd 保持 do_settings 刚设的原厂模板）。若保留 BootWeb 链的旧 sv 反而会在 hook 存在时把 BootWeb 链写回来。
 - `.flags` 已彻底移除，不再生成、不再作为护栏。
 
 ## 5. 命令
@@ -99,7 +100,7 @@ Windows / Linux 刷机工具提供三个独立入口，**只改这 8 字节字�
 
 不打补丁时 `do_settings()` 会在下次启动把 bootcmd 恢复成原厂模板并真正 `saveenv`，BootWeb 引导会失效——仅用于排障或交还设备前不想要钩子的场景。
 
-注意：撤销/不打补丁只恢复原厂保存动作，flash 里的 `bootcmd` / `sv` 未清；要彻底卸载 BootWeb（恢复原厂 bootcmd + 清分区）请用网页恢复台里的「卸载 BootWeb 并恢复原厂引导」。
+注意：撤销/不打补丁只恢复原厂保存动作，flash 里的 `bootcmd` / `sv` 未清；网页恢复台「卸载 BootWeb 并恢复原厂引导」会自动执行恢复原厂 saveenv + 还原原厂 env（不擦除 mtd6）。
 
 ## 8. 待验证 / 风险
 

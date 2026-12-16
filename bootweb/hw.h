@@ -315,6 +315,10 @@ int nand_erase_block(uint32_t block);
 int nand_write_page(uint32_t block, uint32_t page, const uint8_t *buf);
 int nand_read_mtd_range(uint32_t mtd_idx, uint32_t offset, uint8_t *out, uint32_t len);
 void nand_set_restore_unlock(int allow);
+/* Stage 2 saveenv->run sv literal hook (single mtd1 block 0x60000, exact-match
+ * permit only). action: 0=check (no write), 1=apply, 2=revert. On check,
+ * *state_out=0 original / 1 hooked. Returns 0 ok, -1 error/not-found. */
+int bk_saveenv_hook(int action, int *state_out);
 const struct mtd_info_entry *get_mtd_table(uint32_t *count);
 int hw_is_f7610m0(void);
 int hw_is_hx5_fm1pro(void);
@@ -431,8 +435,7 @@ int bootweb_self_update(const uint8_t *img, size_t img_len, char *msg_buf, size_
 int mtd_restore_partition(uint32_t mtd_idx, const uint8_t *img, size_t img_len,
 			  int mode, char *msg_buf, size_t msg_sz);
 int oem_k1_is_valid(void);
-int bootweb_boot_oem_once(char *msg_buf, size_t msg_sz);
-int bootweb_restore_oem_boot(char *msg_buf, size_t msg_sz);
+int bootweb_restore_oem_boot(char *msg_buf, size_t msg_sz, int restore_saveenv);
 
 /* Ethernet & HTTP recovery server (eth_httpd.c) */
 void bootweb_server_run(const uint8_t mac[6], const char *sn);
