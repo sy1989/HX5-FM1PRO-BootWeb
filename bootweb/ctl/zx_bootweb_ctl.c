@@ -261,7 +261,7 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 		cfg->ih_name = "G7615 BootWeb";
 		cfg->bootcmd_val =
 			"mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; "
-			"bootm 0x8e000000; setenv bootargs; bootm 0x8c000000; run bootcmd_orig";
+			"setenv bootargs; bootm 0x8c000000; run bootcmd_orig";
 		cfg->oem_bootcmd_fallback = is_hx5 ?
 			"setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
 			"rootfstype=jffs2 pcie_pme=nomsi  vid=155 mem=$(memsize) patch=9ef80000;"
@@ -297,7 +297,7 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 		cfg->ih_name = "F7610U BootWeb";
 		cfg->bootcmd_val =
 			"mw.l 0x8c000000 0; nand read 0x8e000000 0x580000 0x40000; "
-			"bootm 0x8e000000; setenv bootargs; bootm 0x8c000000; run bootcmd_orig";
+			"setenv bootargs; bootm 0x8c000000; run bootcmd_orig";
 		if (cfg->board_flag == ZXBW_BOARD_F7610M0) {
 			cfg->oem_bootcmd_fallback =
 				"setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
@@ -831,6 +831,26 @@ static int cmd_env(int argc, char **argv, int mtd1_idx, const struct board_cfg *
 			snprintf(kvs[n].val, sizeof(kvs[n].val), "%s", argv[4]);
 			n++;
 		} else { fprintf(stderr, "Error: env full\n"); return 1; }
+
+		/* Manual bootcmd edits must keep sv in lockstep: do_settings() hooks
+		 * saveenv to "run sv", so sv (not the bootcmd field) is what restores
+		 * bootcmd on the next boot. Without this, a manual bootcmd change is
+		 * silently reverted by the old sv. */
+		if (strcmp(argv[3], "bootcmd") == 0) {
+			char sv_val[1024];
+			int sv_found = -1;
+			snprintf(sv_val, sizeof(sv_val), "setenv bootcmd '%s'", argv[4]);
+			for (i = 0; i < n; i++)
+				if (strcmp(kvs[i].key, "sv") == 0) { sv_found = i; break; }
+			if (sv_found >= 0)
+				snprintf(kvs[sv_found].val, sizeof(kvs[sv_found].val), "%s", sv_val);
+			else if (n < 96) {
+				snprintf(kvs[n].key, sizeof(kvs[n].key), "sv");
+				snprintf(kvs[n].val, sizeof(kvs[n].val), "%s", sv_val);
+				n++;
+			} else { fprintf(stderr, "Error: env full (cannot add sv)\n"); return 1; }
+			printf("[OK] sv synced to new bootcmd.\n");
+		}
 		if (ctl_env_build(blk, kvs, n, cfg) != 0) {
 			fprintf(stderr, "Error: env overflow\n"); return 1;
 		}

@@ -28,13 +28,14 @@ run_command("saveenv", 0);
 
 这块位于 Stage 2 第二个 128 KiB 区（mtd1 block 3，`0x60000..0x7ffff`），和 M6 安装器改 `bootzpon` 的块同类；**不在**触发 `uE14` 的验签前缀内。
 
-env 里增加一个普通变量 `sv`：
+env 里增加一个普通变量 `sv`，**其内容必须与 bootcmd 完全一致**（否则 do_settings 触发时会用旧 sv 覆盖回来）。初装写入的 bootcmd / sv 都不含进 BootWeb 的 `bootm 0x8e000000`——真机证实初装时 middle 分区还没有 BootWeb 镜像，这条 bootm 面对无效镜像会让整条链卡住、原厂系统起不来。去掉它后，前面 `nand read` 读到无效镜像不致命，`bootm 0x8c000000` 与末尾 `run bootcmd_orig` 仍能让原厂正常启动：
 
 ```text
-sv=setenv bootcmd 'mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; bootm 0x8e000000; setenv bootargs; bootm 0x8c000000; run bootcmd_orig'
+bootcmd=mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; setenv bootargs; bootm 0x8c000000; run bootcmd_orig
+sv=setenv bootcmd 'mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; setenv bootargs; bootm 0x8c000000; run bootcmd_orig'
 ```
 
-（G7615/F7610 分支用 `0x580000` 版本，由 `cfg->bootcmd_val` 自动生成。）
+（G7615/F7610 分支用 `0x580000` 版本，由 `cfg->bootcmd_val` 自动生成。设备侧刷好系统后切到标准链/委托链时会重新生成 bootcmd 并同步 sv，那时 middle 已有 BootWeb 镜像，`bootm 0x8e000000` 才有效。）
 
 ## 3. 效果
 
@@ -50,7 +51,8 @@ sv=setenv bootcmd 'mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; bo
 - **地址门禁**：补丁点必须 ≥ `0x60000`，整块落在 `[0x60000, env_off)`，Stage 1 与验签前缀绝不擦写。
 - **读改写**：整块 128 KiB 读出 → 改 8 字节 → 校验上下文 → 擦除 → 写入 → 回读 → 校验除 8 字节外逐字节一致；失败自动回滚原块。
 - **CRC 保护**：安装的 code 区 CRC 用 `code_crc_ex()` 把补丁 8 字节归一化后再算，因此打补丁不会被误判为篡改；其余字节任何变化仍会中止安装。
-- **恢复原厂**：设备侧 `ubi_flash.c` 恢复 OEM env 时过滤掉 `sv`，避免残留 sv 在 hook 存在时重新写回 BootWeb 链。
+- **sv 始终与 bootcmd 一致**：saveenv 被劫持成 `run sv` 后，真正决定每次启动 bootcmd 的是 sv 而非 bootcmd 字段本身。因此所有仍在用 BootWeb 的写 bootcmd 路径都同步 sv：ctl 安装（`update_env_block`）、ctl 手动 `env set bootcmd`、网页 bootcmd 编辑器（`zxbw_env_set`）、设备侧标准链/委托链切换（`env_ensure_order_kv`）。网页「整区文本导入」是例外——它不做自动同步，UI 已提示用户手填 sv。
+- **恢复原厂**：设备侧 `ubi_flash.c` 卸载恢复 OEM env 时**整个删除 `sv`**（不是设成空串）。卸载后 bootcmd 已是原厂模板，`do_settings()` 比对一致不会触发；即便触发，`run sv` 遇到不存在的变量也无害（bootcmd 保持 do_settings 刚设的原厂模板）。若保留 BootWeb 链的旧 sv 反而会在 hook 存在时把 BootWeb 链写回来。
 - `.flags` 已彻底移除，不再生成、不再作为护栏。
 
 ## 5. 命令

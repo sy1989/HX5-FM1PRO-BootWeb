@@ -409,7 +409,7 @@ function envLoad(){
 function doEnvTextWrite(){
   var t=$('envText');if(!t)return;
   if(!t.value.trim()){notice('env 文本为空，拒绝写入');return;}
-  if(!confirm('确认整块替换 env 变量？\n\n不在文本里的变量会消失（MAC 自动保留）。\n写入前校验 CRC，写错可能无法启动。'))return;
+  if(!confirm('确认整块替换 env 变量？\n\n不在文本里的变量会消失（MAC 自动保留）。\n写入前校验 CRC，写错可能无法启动。\n\n注意：整区导入不会自动同步 sv。若依赖 saveenv→run sv 保持 bootcmd，请在文本里写上 sv=setenv bootcmd \'<与 bootcmd 相同的值>\'，否则下次启动会被旧 sv 覆盖。只改 bootcmd 请用上面的 bootcmd 编辑器（会自动同步 sv）。'))return;
   var n=$('envTextNote');if(n)n.textContent='写入中…';
   postText('/api/env/text',t.value).then(function(j){
     if(n)n.textContent=j.msg||(j.ok?'已写入':'失败');

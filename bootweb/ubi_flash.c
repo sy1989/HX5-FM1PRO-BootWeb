@@ -3013,6 +3013,24 @@ static int mem_contains(const char *hay, uint32_t hay_len, const char *needle)
 	return 0;
 }
 
+/* Build the sv env script that restores a given bootcmd in RAM after
+ * do_settings() hooks saveenv to "run sv". sv must stay byte-identical to the
+ * bootcmd it protects, else a later do_settings() would restore a stale chain. */
+static int sv_value_from_bootcmd(const char *bcmd_val, uint32_t bcmd_len,
+				 char *out, size_t out_sz)
+{
+	static const char head[] = "setenv bootcmd '";
+	const uint32_t head_len = (uint32_t)(sizeof(head) - 1U);
+
+	if (head_len + bcmd_len + 2U > out_sz)
+		return -1;
+	bw_memcpy(out, head, head_len);
+	bw_memcpy(out + head_len, bcmd_val, bcmd_len);
+	out[head_len + bcmd_len] = '\'';
+	out[head_len + bcmd_len + 1U] = '\0';
+	return 0;
+}
+
 static int env_append_pair(uint8_t *buf, uint32_t *dst_off,
 			   const char *prefix, uint32_t plen,
 			   const char *val, uint32_t vlen)
@@ -3250,9 +3268,13 @@ int zxbw_env_list(char *out, size_t out_sz)
 int zxbw_env_set(const char *key, const char *value, char *msg, size_t msg_sz)
 {
 	uint32_t ent_off[ENV_MAX_ENTRIES], ent_len[ENV_MAX_ENTRIES];
-	char *items[ENV_MAX_ENTRIES + 1];
+	char *items[ENV_MAX_ENTRIES + 2];
 	static char kv_new[8U + ZXBW_ENV_VALUE_MAX];
-	int n, i, ni = 0, found = 0, klen = (int)bw_strlen(key);
+	static char kv_sv[3U + ZXBW_ENV_VALUE_MAX];
+	static char sv_val[ZXBW_ENV_VALUE_MAX];
+	int n, i, ni = 0, found = 0, sv_found = 0;
+	int klen = (int)bw_strlen(key);
+	int is_bootcmd = (klen == 7 && bw_memcmp(key, "bootcmd", 7) == 0);
 
 	if (!env_key_valid(key, (uint32_t)klen) ||
 	    !env_value_valid(value, (uint32_t)bw_strlen(value))) {
@@ -3263,6 +3285,15 @@ int zxbw_env_set(const char *key, const char *value, char *msg, size_t msg_sz)
 		if (msg) bsnprintf(msg, msg_sz, "env 块读取或 CRC 校验失败，拒绝写入");
 		return -1;
 	}
+	/* When bootcmd is written manually, keep sv in lockstep: with the
+	 * saveenv->run sv hook, sv is what actually restores bootcmd on boot. */
+	if (is_bootcmd &&
+	    sv_value_from_bootcmd(value, (uint32_t)bw_strlen(value),
+				  sv_val, sizeof(sv_val)) == 0) {
+		bsnprintf(kv_sv, sizeof(kv_sv), "sv=%s", sv_val);
+	} else {
+		is_bootcmd = 0;
+	}
 	bsnprintf(kv_new, sizeof(kv_new), "%s=%s", key, value);
 	for (i = 0; i < n; i++) {
 		const char *e = (const char *)&s_env_buf[ent_off[i]];
@@ -3270,12 +3301,17 @@ int zxbw_env_set(const char *key, const char *value, char *msg, size_t msg_sz)
 		if (kl == klen && bw_memcmp(e, key, (uint32_t)klen) == 0) {
 			items[ni++] = kv_new;
 			found = 1;
+		} else if (is_bootcmd && kl == 2 && bw_memcmp(e, "sv", 2) == 0) {
+			items[ni++] = kv_sv;
+			sv_found = 1;
 		} else {
 			items[ni++] = (char *)e; /* NUL-terminated inside s_env_buf */
 		}
 	}
 	if (!found)
 		items[ni++] = kv_new;
+	if (is_bootcmd && !sv_found)
+		items[ni++] = kv_sv;
 	return env_write_items(items, ni, msg, msg_sz);
 }
 
@@ -3529,8 +3565,9 @@ static int env_ensure_order_kv(const char *bcmd_kv, uint32_t bcmd_kv_len)
 	uint32_t p, off, dst_off;
 	uint32_t stored_crc, calc_crc;
 	uint32_t ent_off[128], ent_len[128];
-	int n = 0, bootcmd_idx = -1, orig_idx = -1, i;
-	int need_bootcmd, need_orig, npages;
+	static char sv_val[ZXBW_ENV_VALUE_MAX];
+	int n = 0, bootcmd_idx = -1, orig_idx = -1, sv_idx = -1, i;
+	int need_bootcmd, need_orig, need_sv, npages;
 	const char *orig_val = get_oem_bootcmd_fallback();
 	uint32_t orig_val_len = (uint32_t)bw_strlen(orig_val);
 #ifdef SOC_ZX279132
@@ -3584,8 +3621,18 @@ static int env_ensure_order_kv(const char *bcmd_kv, uint32_t bcmd_kv_len)
 			bootcmd_idx = n;
 		else if (ent_len[n] >= 13U && bw_strncmp(kv, "bootcmd_orig=", 13) == 0)
 			orig_idx = n;
+		else if (ent_len[n] >= 3U && bw_strncmp(kv, "sv=", 3) == 0)
+			sv_idx = n;
 		n++;
 		off = end + 1U;
+	}
+
+	/* sv must mirror the exact bootcmd we are about to write. */
+	if (bcmd_kv_len <= 8U ||
+	    sv_value_from_bootcmd(bcmd_kv + 8U, bcmd_kv_len - 8U,
+				  sv_val, sizeof(sv_val)) != 0) {
+		bprintf("[BootWeb] warn: failed building sv from bootcmd\n");
+		return -1;
 	}
 
 	if (orig_idx >= 0 && ent_len[orig_idx] > 13U) {
@@ -3615,14 +3662,20 @@ static int env_ensure_order_kv(const char *bcmd_kv, uint32_t bcmd_kv_len)
 	if (orig_norm)
 		need_orig = 1;
 #endif
+	{
+		uint32_t sv_val_len = (uint32_t)bw_strlen(sv_val);
+		need_sv = (sv_idx < 0) ||
+			  (ent_len[sv_idx] != sv_val_len) ||
+			  (bw_memcmp(&s_env_buf[ent_off[sv_idx]], sv_val, sv_val_len) != 0);
+	}
 
-	if (!need_bootcmd && !need_orig)
+	if (!need_bootcmd && !need_orig && !need_sv)
 		return 0;
 
 	bw_memset(s_env_new, 0xff, NAND_BLOCK_SIZE);
 	dst_off = 4;
 	for (i = 0; i < n; i++) {
-		if (i == bootcmd_idx || i == orig_idx)
+		if (i == bootcmd_idx || i == orig_idx || i == sv_idx)
 			continue;
 		if (env_append_pair(s_env_new, &dst_off, NULL, 0,
 				    (const char *)&s_env_buf[ent_off[i]], ent_len[i]) != 0) {
@@ -3634,8 +3687,10 @@ static int env_ensure_order_kv(const char *bcmd_kv, uint32_t bcmd_kv_len)
 	if (env_append_pair(s_env_new, &dst_off, NULL, 0,
 			    bcmd_kv, bcmd_kv_len) != 0 ||
 	    env_append_pair(s_env_new, &dst_off, "bootcmd_orig=", 13U,
-			    orig_val, orig_val_len) != 0) {
-		bprintf("[BootWeb] warn: U-Boot env overflow adding bootcmd/orig\n");
+			    orig_val, orig_val_len) != 0 ||
+	    env_append_pair(s_env_new, &dst_off, "sv=", 3U,
+			    sv_val, (uint32_t)bw_strlen(sv_val)) != 0) {
+		bprintf("[BootWeb] warn: U-Boot env overflow adding bootcmd/orig/sv\n");
 		return -1;
 	}
 
@@ -3645,7 +3700,7 @@ static int env_ensure_order_kv(const char *bcmd_kv, uint32_t bcmd_kv_len)
 		return -1;
 	}
 
-	bprintf("[BootWeb] Updated U-Boot env bootcmd/orig (blk=%u, %d pages)\n",
+	bprintf("[BootWeb] Updated U-Boot env bootcmd/orig/sv (blk=%u, %d pages)\n",
 		env_blk, npages);
 	return 1;
 }
@@ -4026,8 +4081,11 @@ static int uboot_env_restore_oem(char *msg_buf, size_t msg_sz)
 		const char *kv = (const char *)&s_env_buf[ent_off[i]];
 		uint32_t len = ent_len[i];
 
-		/* Drop sv when restoring OEM env: with the saveenv->run sv hook in
-		 * place a leftover sv would re-apply the BootWeb bootcmd. */
+		/* Drop sv entirely when restoring OEM env. After uninstall bootcmd is
+		 * already the OEM template, so do_settings() finds it unchanged and
+		 * never runs sv; even if it did, `run sv` on a missing variable is
+		 * harmless (bootcmd keeps the OEM value do_settings just set). A
+		 * leftover BootWeb sv would instead re-apply the BootWeb chain. */
 		if ((len >= 3U && bw_strncmp(kv, "sv=", 3) == 0) ||
 		    (len >= 10U && bw_strncmp(kv, "ethrotate=", 10) == 0) ||
 		    (len >= 8U && bw_strncmp(kv, "oemboot=", 8) == 0) ||
