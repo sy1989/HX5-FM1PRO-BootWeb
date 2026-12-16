@@ -325,7 +325,8 @@ const char *hw_get_model_name(void);
  * env block lives at mtd1 blk MTD1_ENV_START_BLK (0x280000), 128 KiB/block,
  * CRC32 LE at byte[0] over bytes[4..127], NUL-separated "key=value" pairs.
  * Every write refuses a CRC-invalid live block and reads back before reporting
- * success. bootcmd persistence relies on the Stage 2 NOP patch, not .flags. */
+ * success. The .flags guard is deliberately not used (U-Boot saveenv reorders
+ * env by key, so it cannot be kept after bootcmd). */
 #define ZXBW_ENV_VALUE_MAX	1024U
 /* Read one variable. Returns 0=found, 1=absent, -1=read/CRC error. */
 int zxbw_env_get(const char *key, char *out, size_t out_sz);

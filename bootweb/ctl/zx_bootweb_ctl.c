@@ -1022,8 +1022,8 @@ static int update_env_block(uint8_t *env_blk, const struct board_cfg *cfg)
 	}
 
 	/* Remove obsolete dual-system oemboot variable and the old, unreliable
-	 * .flags=bootcmd:sr guard (persistence now relies on the Stage 2 NOP
-	 * patch) so upgrades from older installs do not carry a stale guard. */
+	 * .flags=bootcmd:sr guard so upgrades from older installs do not carry a
+	 * stale guard. */
 	for (int i = 0; i < nkv; ) {
 		if (strcmp(kvs[i].key, "oemboot") == 0 ||
 		    strcmp(kvs[i].key, ".flags") == 0) {

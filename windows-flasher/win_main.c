@@ -26,6 +26,7 @@
 #define IDC_PROGRESS     108
 #define IDC_STATIC_STAGE 109
 #define IDC_EDIT_LOG     110
+#define IDC_CHK_REBOOT   112
 
 #define WM_APP_LOG       (WM_APP + 1)
 #define WM_APP_PROGRESS  (WM_APP + 2)
@@ -51,6 +52,7 @@ struct prog_payload {
 static HWND g_hwnd;
 static HWND g_hIp, g_hPort, g_hUser, g_hPass;
 static HWND g_hCheck, g_hInstall, g_hBootweb;
+static HWND g_hChkReboot;
 static HWND g_hProg, g_hStage, g_hLog;
 static HFONT g_hFont;
 static volatile int g_busy = 0;
@@ -123,6 +125,7 @@ static DWORD WINAPI worker_thread(LPVOID lp)
 		rc = flasher_install_bootweb(&arg->cfg, &cb);
 	} else if (arg->action == ACT_BOOTWEB) {
 		rc = flasher_enter_bootweb(&arg->cfg, &cb);
+
 	}
 
 	PostMessageW(arg->hwnd, WM_APP_DONE, (WPARAM)arg->action, (LPARAM)(rc == 0 ? 1 : 0));
@@ -136,6 +139,7 @@ static void set_busy(int busy)
 	EnableWindow(g_hCheck, !busy);
 	EnableWindow(g_hInstall, !busy);
 	EnableWindow(g_hBootweb, !busy);
+	EnableWindow(g_hChkReboot, !busy);
 }
 
 static void read_config_from_ui(struct flasher_config *cfg)
@@ -156,6 +160,8 @@ static void read_config_from_ui(struct flasher_config *cfg)
 
 	GetWindowTextW(g_hPass, wbuf, 64);
 	wide_to_utf8(wbuf, cfg->pass, sizeof(cfg->pass));
+
+	cfg->no_reboot = (SendMessageW(g_hChkReboot, BM_GETCHECK, 0, 0) != BST_CHECKED);
 }
 
 static void start_action(enum worker_action act)
@@ -174,14 +180,18 @@ static void start_action(enum worker_action act)
 	read_config_from_ui(&arg->cfg);
 
 	if (act == ACT_INSTALL) {
-		if (MessageBoxW(
-			g_hwnd,
-			L"确认将网页版 U-Boot (ZTE-BootWeb) 刷入当前设备吗？\n\n"
-			L"• 仅写入空闲分区 mtd6 并配置 U-Boot 引导项，原厂分区与 U-Boot 代码主体保持不动。\n"
-			L"• 本工具不直接刷写系统固件；刷入完成后约 20~25 秒自动进入 BootWeb 网页台。\n"
-			L"• 届时可在浏览器中自行选择 OpenWrt 固件上传刷入，刷写期间切勿断电。",
-			L"确认刷入网页版 U-Boot (BootWeb)",
-			MB_YESNO | MB_ICONQUESTION) != IDYES) {
+		const wchar_t *reboot_line = arg->cfg.no_reboot
+			? L"• 按当前选项，刷入完成后不会自动重启，需稍后手动重启进入 BootWeb。\n"
+			: L"• 刷入完成后约 20~25 秒自动重启进入 BootWeb 网页台。\n";
+		wchar_t msg[768];
+		_snwprintf(msg, 768,
+			   L"确认将网页版 U-Boot (ZTE-BootWeb) 刷入当前设备吗？\n\n"
+			   L"• 仅写入空闲分区 mtd6 并配置 U-Boot 引导项，原厂分区与 U-Boot 代码主体保持不动。\n"
+			   L"%s"
+			   L"• 届时可在浏览器中自行选择 OpenWrt 固件上传刷入，刷写期间切勿断电。",
+			   reboot_line);
+		if (MessageBoxW(g_hwnd, msg, L"确认刷入网页版 U-Boot (BootWeb)",
+				MB_YESNO | MB_ICONQUESTION) != IDYES) {
 			free(arg);
 			return;
 		}
@@ -233,15 +243,19 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		g_hInstall = mk_ctrl(L"BUTTON", L"一键刷入 BootWeb 引导", BS_DEFPUSHBUTTON, 206, 56, 280, 34, IDC_BTN_INSTALL);
 		g_hBootweb = mk_ctrl(L"BUTTON", L"原厂重启进 BootWeb", BS_PUSHBUTTON, 504, 56, 196, 34, IDC_BTN_BOOTWEB);
 
-		g_hStage = mk_ctrl(L"STATIC", L"就绪：请先用网线直连已开启 Telnet 的设备。", 0, 18, 102, 682, 20, IDC_STATIC_STAGE);
+		g_hChkReboot = mk_ctrl(L"BUTTON", L"刷入后自动重启进入 BootWeb 网页台",
+				       BS_AUTOCHECKBOX, 18, 132, 360, 22, IDC_CHK_REBOOT);
+		SendMessageW(g_hChkReboot, BM_SETCHECK, BST_CHECKED, 0);
+
+		g_hStage = mk_ctrl(L"STATIC", L"就绪：请先用网线直连已开启 Telnet 的设备。", 0, 18, 158, 682, 20, IDC_STATIC_STAGE);
 		g_hProg = CreateWindowExW(0, PROGRESS_CLASSW, NULL, WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-					  18, 126, 682, 20, hwnd, (HMENU)IDC_PROGRESS,
+					  18, 182, 682, 20, hwnd, (HMENU)IDC_PROGRESS,
 					  GetModuleHandleW(NULL), NULL);
 		SendMessageW(g_hProg, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
 		g_hLog = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
 					 WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-					 18, 158, 682, 264, hwnd, (HMENU)IDC_EDIT_LOG,
+					 18, 214, 682, 264, hwnd, (HMENU)IDC_EDIT_LOG,
 					 GetModuleHandleW(NULL), NULL);
 		SendMessageW(g_hLog, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 
@@ -292,7 +306,16 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		enum worker_action act = (enum worker_action)wp;
 		int ok = (int)lp;
 		set_busy(0);
-		if (ok && (act == ACT_INSTALL || act == ACT_BOOTWEB)) {
+		if (ok && act == ACT_INSTALL &&
+		    SendMessageW(g_hChkReboot, BM_GETCHECK, 0, 0) != BST_CHECKED) {
+			MessageBoxW(hwnd,
+				    L"BootWeb 已安装完成，按当前选项未重启设备。\n\n"
+				    L"请手动重启进入 BootWeb 网页台（任选其一）：\n"
+				    L"• 在设备上执行 zte-boot bootweb && reboot；\n"
+				    L"• 按住 WiFi / LED 键插电；\n"
+				    L"• 回到本工具点击「原厂重启进 BootWeb」。",
+				    L"操作完成（未重启）", MB_OK | MB_ICONINFORMATION);
+		} else if (ok && (act == ACT_INSTALL || act == ACT_BOOTWEB)) {
 			wchar_t wHost[64], url[128], msgTxt[256];
 			GetWindowTextW(g_hIp, wHost, 64);
 			_snwprintf(msgTxt, 256,
@@ -322,7 +345,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow)
 	WNDCLASSEXW wc;
 	INITCOMMONCONTROLSEX icc;
 	MSG msg;
-	RECT rc = {0, 0, 718, 440};
+	RECT rc = {0, 0, 718, 496};
 
 	(void)hPrev;
 	(void)lpCmd;

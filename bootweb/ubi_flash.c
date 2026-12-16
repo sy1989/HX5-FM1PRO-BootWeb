@@ -3055,8 +3055,8 @@ static int write_verified_env_block(uint32_t env_blk, uint8_t *env_buf, uint32_t
  * All helpers share s_env_buf/s_env_new (single-threaded bare metal). Every
  * mutation refuses an env block whose CRC does not verify and calls
  * write_verified_env_block() which erases/writes page-by-page and reads
- * every page back before returning success. bootcmd persistence is now
- * guaranteed by the Stage 2 NOP patch, not by an env .flags guard. */
+ * every page back before returning success. The .flags guard is deliberately
+ * not used (U-Boot saveenv reorders env by key). */
 #define ENV_MAX_ENTRIES	128U
 
 /* Number of the first good env block, or -1 if none is usable. */

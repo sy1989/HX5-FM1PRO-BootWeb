@@ -264,7 +264,7 @@ $Pass = Read-Host "Telnet 密码 (直接回车默认 Zte521)"
 if ([string]::IsNullOrWhiteSpace($Pass)) { $Pass = "Zte521" }
 
 Write-Host "`n请选择操作:"
-Write-Host "  [1] 一键刷入网页版 U-Boot (BootWeb) 并进入网页控制台"
+Write-Host "  [1] 一键刷入网页版 U-Boot (BootWeb)（可选是否自动重启进控制台）"
 Write-Host "  [2] 检测当前设备状态"
 Write-Host "  [3] 从原厂系统重启进入 BootWeb 网页控制台"
 $Choice = Read-Host "输入数字 (默认 1)"
@@ -335,6 +335,10 @@ if (Test-BootWebUp $HostIp) {
     exit 0
 }
 
+$NoReboot = $false
+$RebootAns = Read-Host "刷入完成后是否自动重启进入 BootWeb？(Y/n，默认 Y)"
+if ($RebootAns -match '^[nN]') { $NoReboot = $true }
+
 $RecvB64 = ([System.IO.File]::ReadAllText((Join-Path $SupportDir "zx_recv.b64"))).Trim()
 $RecvBytes = [System.Convert]::FromBase64String($RecvB64)
 
@@ -377,6 +381,15 @@ $st = $tn.Exec("/tmp/zx_bootweb_ctl status", 8000)
 Write-Host $st.Output
 $null = $tn.Exec("rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv", 5000)
 if ($st.Output -notmatch "boot_mode: bootweb" -or $st.Output -notmatch "bootweb: installed") { $tn.Close(); throw "zx_bootweb_ctl status 校验异常" }
+
+if ($NoReboot) {
+    Write-Host "[3/3] 按选项未重启设备。如需进入 BootWeb 网页台（任选其一）：" -ForegroundColor Green
+    Write-Host "  • 在设备上执行 zte-boot bootweb && reboot"
+    Write-Host "  • 按住 WiFi / LED 键插电"
+    Write-Host "  • 重新运行本脚本并选择 [3] 从原厂系统重启进入 BootWeb"
+    $tn.Close()
+    exit 0
+}
 
 Write-Host "[3/3] 正在重启设备，约 20~25 秒后将自动进入 BootWeb 网页刷机台..."
 $tn.WriteLine("sync; reboot")

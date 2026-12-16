@@ -24,17 +24,32 @@ int main(int argc, char **argv)
 	struct flasher_config cfg;
 	struct flasher_callbacks cb;
 	int rc = 1, state = 0;
+	int no_reboot = 0, positional = 0, i;
 
 	if (argc < 2) {
-		fprintf(stderr, "Usage: %s <status|verify-upload|install|bootweb> [host] [port]\n", argv[0]);
+		fprintf(stderr, "Usage: %s <status|verify-upload|install|bootweb> [host] [port] [--no-reboot]\n", argv[0]);
+		fprintf(stderr, "  --no-reboot  install only: write BootWeb but leave the device running.\n");
 		return 2;
 	}
 
 	memset(&cfg, 0, sizeof(cfg));
-	snprintf(cfg.host, sizeof(cfg.host), "%s", (argc >= 3) ? argv[2] : "192.168.1.1");
-	cfg.port = (argc >= 4) ? atoi(argv[3]) : 23;
+	snprintf(cfg.host, sizeof(cfg.host), "%s", "192.168.1.1");
+	cfg.port = 23;
+	/* Parse [host] [port] plus the optional --no-reboot flag in any order. */
+	for (i = 2; i < argc; i++) {
+		if (strcmp(argv[i], "--no-reboot") == 0) {
+			no_reboot = 1;
+		} else if (positional == 0) {
+			snprintf(cfg.host, sizeof(cfg.host), "%s", argv[i]);
+			positional = 1;
+		} else if (positional == 1) {
+			cfg.port = atoi(argv[i]);
+			positional = 2;
+		}
+	}
 	if (cfg.port <= 0)
 		cfg.port = 23;
+	cfg.no_reboot = no_reboot;
 	snprintf(cfg.user, sizeof(cfg.user), "root");
 	snprintf(cfg.pass, sizeof(cfg.pass), "Zte521");
 
@@ -55,6 +70,7 @@ int main(int argc, char **argv)
 		rc = flasher_install_bootweb(&cfg, &cb);
 	} else if (strcmp(argv[1], "bootweb") == 0) {
 		rc = flasher_enter_bootweb(&cfg, &cb);
+
 	} else {
 		fprintf(stderr, "Invalid arguments.\n");
 		rc = 2;

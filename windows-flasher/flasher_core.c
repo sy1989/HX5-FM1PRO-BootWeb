@@ -840,6 +840,16 @@ int flasher_install_bootweb(const struct flasher_config *cfg,
 	tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
 		5000, out, sizeof(out), &rc, NULL, NULL);
 
+	/* Optional: leave the device running the current system after install. */
+	if (cfg->no_reboot) {
+		emit_prog(cb, 100, "BootWeb 已安装完成（按选项未重启）。");
+		emit_log(cb, "[3/3] BootWeb 已写入 mtd6 并校验通过；按选项未重启设备。");
+		emit_log(cb, "如需进入 BootWeb 网页台：在设备上执行 zte-boot bootweb && reboot；"
+			     "或按住 WiFi/LED 键插电；或稍后用本工具选择「原厂重启进 BootWeb」。");
+		tn_close(&tn);
+		return 0;
+	}
+
 	emit_prog(cb, 75, "正在重启设备进入 BootWeb 网页恢复控制台...");
 	emit_log(cb, "[3/3] 正在重启设备，约 20~25 秒后将自动进入 BootWeb 网页刷机台...");
 	send_all(tn.s, (const uint8_t *)"sync; reboot\n", 13);

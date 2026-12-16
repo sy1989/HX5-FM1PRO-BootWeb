@@ -21,6 +21,9 @@ struct flasher_config {
 	char user[64];
 	char pass[64];
 	int verify_only;
+	/* When nonzero, flasher_install_bootweb() writes BootWeb but does NOT
+	 * reboot the device.  Caller must reboot / enter BootWeb manually. */
+	int no_reboot;
 };
 
 struct flasher_callbacks {
@@ -41,7 +44,9 @@ int flasher_check_status(const struct flasher_config *cfg,
 			 const struct flasher_callbacks *cb,
 			 int *out_state);
 
-/* Install BootWeb (mtd6 + mtd1+0xA0000 env) from OEM Telnet and reboot into BootWeb.
+/* Install BootWeb (mtd6 + mtd1+0xA0000 env) from OEM Telnet, then by default
+ * reboots into BootWeb.  If cfg->no_reboot != 0 the install completes but the
+ * device is left running the current system (caller reboots manually).
  * If cfg->verify_only != 0, pushes and CRC32-verifies BootWeb assets then cleans /tmp/
  * without modifying Flash or rebooting.
  * Returns 0 on success, -1 on failure.
@@ -52,6 +57,7 @@ int flasher_install_bootweb(const struct flasher_config *cfg,
 /* Reboot from OEM firmware (with BootWeb already installed) directly into BootWeb HTTP console. */
 int flasher_enter_bootweb(const struct flasher_config *cfg,
 			  const struct flasher_callbacks *cb);
+
 
 #ifdef __cplusplus
 }

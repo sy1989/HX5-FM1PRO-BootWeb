@@ -22,6 +22,7 @@
    - `bootweb-g7615.uImage` 以 `0xFF`（NAND 擦除态）补齐至 128 KiB 整数倍，头部记录真实 payload 大小与 CRC，实际本版镜像恰为 128 KiB 整。
 5. **BootWeb 自升级浏览器端预检**：
    - 选择升级镜像时即在浏览器本地解析 uImage 魔数 / 头 CRC / 数据 CRC / 体积范围，任何一项不通过直接提示原因且禁止上传；设备端原有 8 项校验与试写预检保持不变。
+6. **安装后重启可选**：图形工具复选框（默认勾选）、PowerShell 询问（默认 Y）、`flasher-linux-cli install --no-reboot` 均可让安装完成但不重启设备，便于后续在同一会话继续操作；不重启时会给出手动进入 BootWeb 的指引。
 
 ---
 
@@ -108,10 +109,10 @@ ZTE-BootWeb/
 #### 方式 A：Windows 一键刷机工具（推荐）
 
 从源码编出的发布压缩包 `dist/ZTE-BootWeb-Windows刷机工具.zip` 解压后：
-- **图形界面**：双击 `ZTE-BootWeb刷机工具.exe`，确认 IP/账号后点击 **「一键刷入 BootWeb 引导」**。
-- **脚本备选**（若安全软件拦截未签名 `.exe`）：双击 **`一键刷机.bat`** 按提示回车执行。
+- **图形界面**：双击 `ZTE-BootWeb刷机工具.exe`，确认 IP/账号后按需勾选/取消 **「刷入后自动重启进入 BootWeb 网页台」**（默认勾选），再点击 **「一键刷入 BootWeb 引导」**。
+- **脚本备选**（若安全软件拦截未签名 `.exe`）：双击 **`一键刷机.bat`** 按提示回车执行（会询问刷入后是否自动重启，默认 Y）。
 
-安装完成后设备会自动重启，约 **20~25 秒**后进入 BootWeb 恢复台（`http://192.168.1.1/`）。
+安装完成后（默认）设备会自动重启，约 **20~25 秒**后进入 BootWeb 恢复台（`http://192.168.1.1/`）。若取消自动重启，设备会停留在当前系统，需按「第三步」方式手动进入 BootWeb（例如执行 `zte-boot bootweb && reboot`，或回到工具点击「原厂重启进 BootWeb」）。
 
 #### 方式 B：Linux 安装脚本
 
@@ -122,6 +123,8 @@ python3 bootweb/install_from_telnet.py --host 192.168.1.1
 ```
 
 常用可选参数：`--port 23`、`--user root`、`--password Zte521`、`--skip-backup`、`--ubi <factory-ubi.bin>`、`--no-reboot`。
+
+（Linux C 安装器的对应命令为 `flasher-linux-cli install [host] [port] [--no-reboot]`，加 `--no-reboot` 即只写入不重启。）
 
 ---
 
@@ -208,6 +211,20 @@ make dist
 > ```bash
 > make -C bootweb clean all LINUX_CC=/path/to/aarch64-openwrt-linux-musl-gcc
 > ```
+
+### GitHub Actions 自动构建 / 发布
+
+仓库内置 `.github/workflows/build-release.yml`，在 GitHub 仓库 **Actions** 页手动触发（Run workflow）即可在云端编译，无需本地工具链。触发时可按需勾选 / 填写：
+
+| 输入项 | 作用 |
+|---|---|
+| `upload_artifacts`（默认开） | 把 `dist/` 全部产物上传到本次运行的 Artifacts，可在运行详情页下载 |
+| `publish_release`（默认关） | 发布 GitHub Release，并把 `dist/` 全部文件作为附件 |
+| `version` | 版本号（如 `v2.0.1`）；发布时留空则自动生成 `v0.0.<运行号>` |
+| `release_body` | Release 说明文本；留空时优先读 `docs/RELEASE_NOTES.md`，再退回最近一次 tag 以来的 `git log` |
+| `prerelease`（默认关） | 标记为预发布版本 |
+
+流水线会自动安装 aarch64 / mingw-w64 交叉编译器与 Node.js（页面 esbuild 压缩），执行 `make dist`，并校验两个 uImage 的魔数 / 头 CRC / 数据 CRC / 128 KiB 对齐后才继续上传或发布。仅「上传 Artifacts」与「发布 Release」两项由开关控制，编译始终执行。
 
 ---
 

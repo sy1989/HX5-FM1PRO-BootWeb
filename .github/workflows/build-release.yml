@@ -1,0 +1,156 @@
+name: 构建镜像与安装器（可选Artifacts/Release）
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload_artifacts:
+        description: '把构建产物上传到本次运行的 Artifacts'
+        type: boolean
+        default: true
+      publish_release:
+        description: '发布 GitHub Release（会把 dist 下全部文件作为附件）'
+        type: boolean
+        default: false
+      version:
+        description: '版本号，如 v2.0.1（发布时留空则自动生成）'
+        type: string
+        required: false
+        default: ''
+      release_body:
+        description: 'Release 说明文本（留空则优先读 docs/RELEASE_NOTES.md，再退回 git log）'
+        type: string
+        required: false
+        default: ''
+      prerelease:
+        description: '标记为预发布版本'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: 编译镜像与安装器
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 安装交叉编译与打包依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential python3 \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 \
+            zip unzip
+
+      - name: 安装 Node.js（页面压缩用 esbuild）
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 显示工具链版本
+        run: |
+          echo "python3: $(python3 --version)"
+          echo "node:    $(node --version)"
+          echo "aarch64: $(aarch64-linux-gnu-gcc --version | head -1)"
+          echo "mingw:   $(x86_64-w64-mingw32-gcc --version | head -1)"
+
+      - name: 编译（镜像 + ctl + 安装器 GUI/CLI）
+        run: make dist
+
+      - name: 补充 Linux CLI 与校验产物
+        run: |
+          set -e
+          # flasher-linux-cli 由 make dist 间接编译，但未进入 dist/，这里补上
+          cp windows-flasher/flasher-linux-cli dist/flasher-linux-cli
+          chmod 755 dist/flasher-linux-cli
+          python3 - <<'PY'
+          import pathlib, struct, zlib, sys
+          dist = pathlib.Path("dist")
+          need = ["bootweb.uImage", "bootweb-g7615.uImage",
+                  "zx_bootweb_ctl", "zx_bootweb_ctl_ponwrt",
+                  "ZTE-BootWeb-Windows刷机工具.zip", "flasher-linux-cli"]
+          missing = [n for n in need if not (dist / n).is_file()]
+          if missing:
+              sys.exit("缺少产物: " + ", ".join(missing))
+          for name in ("bootweb.uImage", "bootweb-g7615.uImage"):
+              d = (dist / name).read_bytes()
+              magic, hcrc, _, size, load, ep, dcrc = struct.unpack(">7I", d[:28])
+              ok_hdr = (magic == 0x27051956 and
+                        zlib.crc32(d[4:64]) & 0xffffffff == hcrc and
+                        zlib.crc32(d[64:64 + size]) & 0xffffffff == dcrc)
+              if not ok_hdr or len(d) % (128 * 1024):
+                  sys.exit(f"{name} 校验失败: hdr_ok={ok_hdr} total={len(d)}")
+              print(f"{name}: payload={size} B, total={len(d)} B, dcrc=0x{dcrc:08x} OK")
+          for p in sorted(dist.iterdir()):
+              if p.is_file():
+                  print(f"{p.name}: {p.stat().st_size} B")
+          PY
+
+      - name: 生成 Release 版本号与说明
+        if: ${{ inputs.publish_release }}
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BODY: ${{ inputs.release_body }}
+        run: |
+          set -e
+          VER="$INPUT_VERSION"
+          if [ -z "$VER" ]; then
+            VER="v0.0.${{ github.run_number }}"
+          fi
+          case "$VER" in v*) TAG="$VER" ;; *) TAG="v$VER" ;; esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "name=$VER" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$INPUT_BODY" ]; then
+            printf '%s\n' "$INPUT_BODY" > release_body.md
+          elif [ -f docs/RELEASE_NOTES.md ]; then
+            cp docs/RELEASE_NOTES.md release_body.md
+          else
+            {
+              echo "## 变更记录"
+              echo
+              PREV=$(git describe --tags --abbrev=0 2>/dev/null || true)
+              if [ -n "$PREV" ]; then
+                git log "${PREV}..HEAD" --pretty=format:'- %s'
+              else
+                git log -20 --pretty=format:'- %s'
+              fi
+              echo
+              echo
+              echo "提交：\`${GITHUB_SHA}\`"
+            } > release_body.md
+          fi
+          echo "--- release body ---"
+          cat release_body.md
+
+      - name: 上传 Artifacts
+        if: ${{ inputs.upload_artifacts }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootweb-dist-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 发布 Release
+        if: ${{ inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.name }}
+          body_path: release_body.md
+          prerelease: ${{ inputs.prerelease }}
+          draft: false
+          files: dist/*
+          fail_on_unmatched_files: true
