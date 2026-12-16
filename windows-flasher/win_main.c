@@ -293,7 +293,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 		g_hChkReboot = mk_ctrl(L"BUTTON", L"刷入后自动重启进入 BootWeb 网页台",
 				       BS_AUTOCHECKBOX, 18, 132, 300, 22, IDC_CHK_REBOOT);
-		SendMessageW(g_hChkReboot, BM_SETCHECK, BST_CHECKED, 0);
+		/* Default OFF: let the user inspect/verify before rebooting. */
+		SendMessageW(g_hChkReboot, BM_SETCHECK, BST_UNCHECKED, 0);
 
 		g_hChkHook = mk_ctrl(L"BUTTON", L"刷入时打入 saveenv 补丁（保持引导跨重启有效）",
 				    BS_AUTOCHECKBOX, 330, 132, 370, 22, IDC_CHK_HOOK);

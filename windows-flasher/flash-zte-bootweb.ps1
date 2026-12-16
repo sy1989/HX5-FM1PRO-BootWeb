@@ -413,9 +413,9 @@ if (Test-BootWebUp $HostIp) {
     exit 0
 }
 
-$NoReboot = $false
-$RebootAns = Read-Host "刷入完成后是否自动重启进入 BootWeb？(Y/n，默认 Y)"
-if ($RebootAns -match '^[nN]') { $NoReboot = $true }
+$NoReboot = $true
+$RebootAns = Read-Host "刷入完成后是否自动重启进入 BootWeb？(y/N，默认 N)"
+if ($RebootAns -match '^[yY]') { $NoReboot = $false }
 $NoHook = $false
 $HookAns = Read-Host "是否打入 saveenv 补丁以保持引导跨重启？(Y/n，默认 Y)"
 if ($HookAns -match '^[nN]') { $NoHook = $true }
