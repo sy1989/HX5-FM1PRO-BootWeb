@@ -915,23 +915,38 @@ int patch_fit_fdt_large_ubi(uint8_t *fit, uint32_t fit_len)
 	return any_patched;
 }
 
-/* ---------- One-shot RAM boot (HX5 U-Boot 2016.01-rc3) --------------------
- * Static audit of the ONLY HX5 dump (hx5-fm1pro原厂备份/mtd1_skip.bin,
- * SHA256 85ccb5079d730f4a7cd623920bfd7a3bde80e59df161a239964f695debbf53a3):
- *   file offset + 0x87fdf800 = link address
- *   bootm cmd_tbl  link 0x8806f500 (48-byte legacy struct)
- *     +0x00 name   0x8804e578 -> "bootm"
- *     +0x08 maxargs=16, repeatable=1
- *     +0x10 cmd    0x88011ec0 -> do_bootm
- *     +0x18 usage  0x8804e580 -> "boot application image from memory"
- * No address is trusted bare: the relocation offset is recovered from a
- * window around gd by requiring all three pointer fields to match, and the
- * strings are re-read at runtime. A different U-Boot build fails the gate
- * and no jump happens (fail closed). */
-#define UB_BOOTM_REC_LINK	0x8806f500UL
-#define UB_BOOTM_NAME_LINK	0x8804e578UL
-#define UB_BOOTM_USAGE_LINK	0x8804e580UL
-#define UB_BOOTM_HANDLER_LINK	0x88011ec0UL
+/* ---------- One-shot RAM boot (ZTE U-Boot 2016.01-rc3) -------------------
+ * Static audit of the original mtd1 dumps. All builds share link base
+ * 0x87fdf800 (file offset + base = link address) and the legacy 48-byte
+ * cmd_tbl layout (+0 name, +8 maxargs/repeat, +0x10 cmd/do_bootm, +0x18 usage),
+ * but the bootm table/handler addresses DIFFER per carrier build:
+ *   file                              cmd_tbl     name        usage       do_bootm
+ *   hx5-fm1pro原厂备份/mtd1_skip.bin    0x8806f500  0x8804e578  0x8804e580  0x88011ec0
+ *   G7615_V2.0.6P2T3/mtd1.bin (移动)   0x8806ec00  0x8804e4a8  0x8804e4b0  0x88011e08
+ *   G7615dianxin/mtd1.bin (电信)       0x8806a8e8  0x8804e5e0  0x8804e5e8  0x88011f48
+ *   TELECOM2/mtd1_u-boot.bin          0x8806c008  0x8804e698  0x8804e6a0  0x88011ff0
+ * (TELECOM/mtd1.bin is byte-identical to the 电信 entry.)
+ * HX5-FM1Pro is a rebadged G7615 (also SOC_ZX279132), so HX5 / 移动 / 电信 /
+ * TELECOM2 all compile with SOC_ZX279132 and share bootweb-g7615.uImage --
+ * the carrier cannot be told apart at build time. The runtime probe below
+ * therefore tries every candidate: relocation offset is recovered from a
+ * window around gd by requiring all three pointer fields plus both strings
+ * to match one table entry. No address is trusted bare; an unknown U-Boot
+ * build fails the gate and no jump happens (fail closed). */
+struct ub_bootm_fp {
+	uint32_t rec;		/* bootm cmd_tbl link address */
+	uint32_t name;		/* "bootm" string link address */
+	uint32_t usage;		/* usage string link address */
+	uint32_t handler;	/* do_bootm link address */
+	const char *label;
+};
+static const struct ub_bootm_fp ub_bootm_fp[] = {
+	{ 0x8806f500UL, 0x8804e578UL, 0x8804e580UL, 0x88011ec0UL, "HX5-FM1Pro" },
+	{ 0x8806ec00UL, 0x8804e4a8UL, 0x8804e4b0UL, 0x88011e08UL, "移动G7615" },
+	{ 0x8806a8e8UL, 0x8804e5e0UL, 0x8804e5e8UL, 0x88011f48UL, "电信G7615" },
+	{ 0x8806c008UL, 0x8804e698UL, 0x8804e6a0UL, 0x88011ff0UL, "TELECOM2" },
+};
+#define UB_FP_COUNT	(sizeof(ub_bootm_fp) / sizeof(ub_bootm_fp[0]))
 #define UB_LINK_BASE		0x87fdf800UL
 #define UB_NAME_TEXT		"bootm"
 #define UB_USAGE_TEXT		"boot application image from memory"
@@ -1144,11 +1159,14 @@ static int bw_same_cstr(uintptr_t p, const char *text)
 }
 
 /* Recover gd->reloc_off without assuming its struct offset: test every
- * aligned qword in a window around gd against the statically known bootm
- * record. All three pointer fields plus both strings must match. */
-static int bw_find_uboot_reloc(uintptr_t gd, uint64_t *reloc_out)
+ * aligned qword in a window around gd against each known bootm record.
+ * All three pointer fields plus both strings must match ONE table entry;
+ * the matching entry is returned so the caller uses its handler address. */
+static int bw_find_uboot_reloc(uintptr_t gd, uint64_t *reloc_out,
+			       const struct ub_bootm_fp **fp_out)
 {
 	uintptr_t p, start, end;
+	uint32_t i;
 
 	/* U-Boot may run at its link base (reloc_off=0) or relocated high in
 	 * DRAM; accept both, the record fingerprint below is the real gate. */
@@ -1165,21 +1183,25 @@ static int bw_find_uboot_reloc(uintptr_t gd, uint64_t *reloc_out)
 		 * so allow up to 1 GiB; the pointer/string checks are the real gate. */
 		if ((v & 3UL) != 0UL || v > 0x3fffffffUL)
 			continue;
-		rec = (uintptr_t)(UB_BOOTM_REC_LINK + v);
-		if (rec < 0x87000000UL || rec >= 0xa0000000UL)
-			continue;
-		if (*(volatile uint64_t *)(rec + 0x00U) != (uint64_t)(uintptr_t)(UB_BOOTM_NAME_LINK + v))
-			continue;
-		if (*(volatile uint64_t *)(rec + 0x18U) != (uint64_t)(uintptr_t)(UB_BOOTM_USAGE_LINK + v))
-			continue;
-		if (*(volatile uint64_t *)(rec + 0x10U) != (uint64_t)(uintptr_t)(UB_BOOTM_HANDLER_LINK + v))
-			continue;
-		if (!bw_same_cstr((uintptr_t)(UB_BOOTM_NAME_LINK + v), UB_NAME_TEXT))
-			continue;
-		if (!bw_same_cstr((uintptr_t)(UB_BOOTM_USAGE_LINK + v), UB_USAGE_TEXT))
-			continue;
-		*reloc_out = v;
-		return 0;
+		for (i = 0U; i < UB_FP_COUNT; i++) {
+			const struct ub_bootm_fp *fp = &ub_bootm_fp[i];
+			rec = (uintptr_t)(fp->rec + v);
+			if (rec < 0x87000000UL || rec >= 0xa0000000UL)
+				continue;
+			if (*(volatile uint64_t *)(rec + 0x00U) != (uint64_t)(uintptr_t)(fp->name + v))
+				continue;
+			if (*(volatile uint64_t *)(rec + 0x18U) != (uint64_t)(uintptr_t)(fp->usage + v))
+				continue;
+			if (*(volatile uint64_t *)(rec + 0x10U) != (uint64_t)(uintptr_t)(fp->handler + v))
+				continue;
+			if (!bw_same_cstr((uintptr_t)(fp->name + v), UB_NAME_TEXT))
+				continue;
+			if (!bw_same_cstr((uintptr_t)(fp->usage + v), UB_USAGE_TEXT))
+				continue;
+			*reloc_out = v;
+			*fp_out = fp;
+			return 0;
+		}
 	}
 	return -1;
 }
@@ -1188,6 +1210,7 @@ int bootweb_boot_ram_fit(const uint8_t *fit, size_t fit_len, char *msg, size_t m
 {
 	uintptr_t gd, rec, handler;
 	uint64_t reloc;
+	const struct ub_bootm_fp *fp = NULL;
 	char addr_buf[24];
 	char *argv[3];
 	char err[160];
@@ -1198,11 +1221,11 @@ int bootweb_boot_ram_fit(const uint8_t *fit, size_t fit_len, char *msg, size_t m
 		return -1;
 	}
 	gd = bw_read_gd();
-	if (bw_find_uboot_reloc(gd, &reloc) != 0) {
-		bsnprintf(msg, msg_sz, "U-Boot 指纹校验失败（非本机 2016.01-rc3 构建），已拒绝内存引导");
+	if (bw_find_uboot_reloc(gd, &reloc, &fp) != 0) {
+		bsnprintf(msg, msg_sz, "U-Boot 指纹校验失败（非已知 2016.01-rc3 构建），已拒绝内存引导");
 		return -1;
 	}
-	rec = (uintptr_t)(UB_BOOTM_REC_LINK + reloc);
+	rec = (uintptr_t)(fp->rec + reloc);
 	handler = (uintptr_t)*(volatile uint64_t *)(rec + 0x10U);
 	code_lo = (uint32_t)(UB_LINK_BASE + reloc);
 	code_hi = code_lo + 0x400000U;
@@ -1216,8 +1239,8 @@ int bootweb_boot_ram_fit(const uint8_t *fit, size_t fit_len, char *msg, size_t m
 	argv[1] = addr_buf;
 	argv[2] = (char *)0;
 
-	bprintf("[BootWeb] RAM boot: bootm %s (gd=0x%x reloc=0x%x handler=0x%x)\n",
-		addr_buf, (unsigned)gd, (unsigned)reloc, (unsigned)handler);
+	bprintf("[BootWeb] RAM boot: %s bootm %s (gd=0x%x reloc=0x%x handler=0x%x)\n",
+		fp->label, addr_buf, (unsigned)gd, (unsigned)reloc, (unsigned)handler);
 	dcache_clean_range(fit, (fit_len + 4095U) & ~4095U);
 	__asm__ volatile("dsb sy; isb" ::: "memory");
 

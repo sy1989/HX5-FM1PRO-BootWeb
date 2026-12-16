@@ -94,7 +94,7 @@ env 不在分区刷写里：改 bootcmd、整块备份/刷写 env 在「bootweb 
 <div class="row"><button id="envRead" type="button">读出全部变量</button><button id="envExport" type="button">导出 env 块</button><span id="envNote" class="hint"></span></div>
 <label for="envText">env 文本（<code>key=value</code> 每行一个，改完点「写入文本」）</label>
 <textarea id="envText" rows="12" spellcheck="false" placeholder="bootcmd=nand read 0x8c000000 0x1700000 0x280000; bootm 0x8c000000; run bootcmd_orig&#10;ethaddr=00:29:47:00:00:32"></textarea>
-<div class="row"><button id="envTextWrite" type="button" disabled>写入文本</button><button id="envTextReload" type="button">还原为设备内容</button><span id="envTextNote" class="hint"></span></div>
+<div class="row"><button id="envTextWrite" type="button" disabled>写入文本</button><span id="envTextNote" class="hint"></span></div>
 <small>文本写入是<b>整块变量替换</b>：不在文本框里的变量会消失，但 MAC（ethaddr）会自动从当前块保留。文本必须至少含 bootcmd。写入前整块 CRC 校验（CRC 坏了拒绝写）、重算 CRC、擦写首个好块、整块回读校验；只改启动命令请用上面的 bootcmd 编辑器。</small>
 <details id="envImgBox"><summary>整块 env 镜像备份与刷写（512 KiB，4 个块）</summary>
 <p class="hint">导出整个 env 区 <b>mtd1 + 0x280000–0x300000</b>（块 20–23，共 512 KiB）：按 <code>nand_read_skip_bad</code> 的顺序把好块紧凑排列（镜像块 0 = 第一个好块，也就是生效的 env），坏块不占位、尾部补 <code>0xFF</code>；刷回时把镜像块依次写到设备的前几个好块上，与 U-Boot 读取顺序一致，逐页读回校验。</p>

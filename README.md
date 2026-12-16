@@ -11,6 +11,17 @@
 1. **两步刷写流程（先检测、后写入）**：
    - 固件「上传」与「写入」拆分为两步：上传后先在设备端只读探测固件（包类型 / 是否含独立 kernel 分区 / 设备树声明的分区布局），页面以高亮行展示识别结果、当前分区布局与本次写入将覆盖的原厂 `mtd` 分区，确认无误后再点「确认写入」。
    - 引导方式随检测结果联动：固件含独立 kernel 分区时默认「委托 bootcmd」且可改；kernel 位于 UBI 内时锁定「BootWeb 读内存引导」不可选。
+   - **内存引导 bootm 地址按机型自动适配**：HX5-FM1Pro 与移动 / 电信 / TELECOM2 G7615 同为 `SOC_ZX279132`、共用 `bootweb-g7615.uImage`，但各原厂 U-Boot 的 `bootm` 命令表地址不同。BootWeb 从原厂 dump 固化了 4 组地址指纹，运行时逐组比对 gd 附近的重定位偏移，三指针 + 两段字符串全部吻合才跳转（未知构建直接拒绝，fail-closed），无需按运营商分别编译镜像。
+   - **内存地址角色说明（看串口日志不再混淆）**：`bootm <地址>` 的参数是 **FIT 镜像在内存中的暂存位置**，不是内核运行地址——U-Boot 从该地址解析 FIT、取 kernel 节点的 `load`/`entry`，再把内核搬运/解压到 `load` 处执行。实测 `zte_g7615-cmcc` 固件的 FIT 中 `kernel-1` 的 `load = entry = 0x80200000`。四个易混地址：
+
+     | 地址 | 角色 | 来源 |
+     |---|---|---|
+     | `0x8c000000` | nand read 暂存 kernel FIT + `bootm` 参数 | BootWeb `FIT_LOAD_ADDR` |
+     | `0x80200000` | 内核实际 `load`/`entry` | 固件 FIT 写死 |
+     | `0x8f000000` | 原厂 env `bootm 0x8f000000`，也是 BootWeb 链接原点 | 原厂 / `bootweb.ld` |
+     | `0x88000xxx` | 原厂 `bootcmd_orig` 的 `bootm 0x88000xxx#conf@132SG`（do_settings 每次改写） | 原厂 U-Boot |
+
+     `0x8c000000` 是刻意选的空闲区：`FIT_MAX_SIZE = 31 MiB`，`0x8c000000 + 0x1f00000 = 0x8df00000` 正好接上 force-web magic，其上依次是 BootWeb uImage 暂存 `0x8e000000`、BootWeb 运行区 `0x8f000000`、上传缓冲 `0x90000000`、合成 UBI `0x96000000`，互不重叠；内核运行的 `0x80200000`（32 MiB 处）远在其下，也不冲突。原厂的 `0x8f000000` / `0x88000xxx` 只是原厂引导自身 FIT 的位置，与我们的 kernel 读取地址无关——后者正是 Stage2 NOP 补丁掐断的恢复路径。
 2. **委托 bootcmd 引导（独立 kernel 分区机型）**：
    - 刷写时自动改写 U-Boot `bootcmd`：在启动 BootWeb **之前**插入按内核分区固定长度的 `nand read`（换内核/重刷后每次开机重新读取，无需再改 env），BootWeb 校验通过后直接交回 `bootm` 已预读到内存的内核；委托位持久化在 `zxbw` 状态区。
    - 启动安全兜底：每次开机只读校验 env 中委托链是否已生效，未生效（刚写入待下次 / 写失败 / 被外部改回）时本次仍由 BootWeb 自己读内核引导；「启动已安装系统」路径同样兜底，两条启动路径均闭环，不会落回异常的原厂 bootcmd。

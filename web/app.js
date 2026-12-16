@@ -377,7 +377,6 @@ function wireEnvTools(){
   b=$('envRead');if(b)b.onclick=envLoad;
   b=$('envExport');if(b)b.onclick=doEnvExport;
   b=$('envTextWrite');if(b)b.onclick=doEnvTextWrite;
-  b=$('envTextReload');if(b)b.onclick=envLoad;
   b=$('envImgExport');if(b)b.onclick=doEnvImgExport;
   b=$('envImgFile');if(b)b.onchange=chkEnvImgFile;
   b=$('envImgWrite');if(b)b.onclick=doEnvImgWrite;
@@ -451,6 +450,29 @@ function stateLoad(){
   getJSON('/api/state').then(function(j){
     var mode={0:'owrt 正常',1:'oem 一次性',2:'bootweb 一次性'}[j.mode]||('未知('+j.mode+')');
     var lock={0:'auto 探测',1:'oem 锁',2:'compact 锁'}[j.layout_lock]||('未知('+j.layout_lock+')');
+    var kmod={rawfit:'独立裸 FIT 分区',ubi:'统一 UBI 内的 kernel 卷',probe:'未记录(探测)'}[j.kernel_read]||j.kernel_read;
+    var mib=function(b){return (b/1048576).toFixed(2)+' MiB';};
+    var recLine=' 记录的内核区: ';
+    if(j.recipe_valid && j.kern_start && j.kern_len){
+      recLine+='起点 0x'+j.kern_start.toString(16)+'  长度 '+mib(j.kern_len)
+        +'  (0x'+j.kern_len.toString(16)+')  读法 '+kmod;
+    }else{
+      recLine+='(未记录 —— 按 flash 现状探测)';
+    }
+    /* 记录长度换算块数, 与运行时内核/UBI 区对照, 便于核对开机按哪个读。
+     * rawfit: 记录的内核区应等于运行时 kern 区; ubi: 应等于运行时 UBI 区。 */
+    var cmpLine='';
+    if(j.recipe_valid && j.kern_len){
+      var rb=j.kern_len/131072; /* NAND 块 128 KiB */
+      var rs=j.kern_start/131072;
+      if(j.kernel_read==='ubi'){
+        cmpLine='  与运行时对照: 记录 UBI 区 '+rs+'+'+rb+' 块 vs 运行时 '+j.ubi_start_blk+'+'+j.ubi_blocks+' 块 '
+          +((rs===j.ubi_start_blk&&rb===j.ubi_blocks)?'一致':'不一致');
+      }else{
+        cmpLine='  与运行时对照: 记录内核区 '+rs+'+'+rb+' 块 vs 运行时 '+j.kern_start_blk+'+'+j.kern_blocks+' 块 '
+          +((rs===j.kern_start_blk&&rb===j.kern_blocks)?'一致':'不一致');
+      }
+    }
     var lines=[
       '状态有效    : '+(j.state_valid?'是':'否'),
       '启动模式    : '+mode,
@@ -459,13 +481,16 @@ function stateLoad(){
       '委托位      : '+(j.delegate?'开':'关')+'   (reserved0='+j.reserved0+')',
       '布局锁      : '+lock,
       '内核读法    : '+j.kernel_read+'   (recipe '+(j.recipe_valid?'有效':'未记录')+')',
-      '  内核起点  : 0x'+j.kern_start.toString(16)+'  长度 0x'+j.kern_len.toString(16),
+      recLine
+    ];
+    if(cmpLine)lines.push(cmpLine);
+    lines.push(
       '当前引导    : '+j.boot+'   (env CRC '+(j.env_crc_ok?'正常':'异常')+')',
-      '布局(运行时): kern '+j.kern_start_blk+'+'+j.kern_blocks+' 块, ubi '+j.ubi_start_blk+'+'+j.ubi_blocks+' 块',
+      '布局(运行时): kern '+j.kern_start_blk+'+'+j.kern_blocks+' 块 ('+mib(j.kern_blocks*131072)+'), ubi '+j.ubi_start_blk+'+'+j.ubi_blocks+' 块 ('+mib(j.ubi_blocks*131072)+')',
       '',
       'bootcmd      : '+(j.bootcmd||'(空)'),
       'bootcmd_orig : '+(j.bootcmd_orig||'(空)')
-    ];
+    );
     if(o)o.textContent=lines.join('\n');
     var n=$('stateNote');if(n)n.textContent='已更新';
   }).catch(function(e){if(o)o.textContent='查询失败: '+e.message;});
