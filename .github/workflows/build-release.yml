@@ -86,7 +86,7 @@ jobs:
               d = (dist / name).read_bytes()
               magic, hcrc, _, size, load, ep, dcrc = struct.unpack(">7I", d[:28])
               ok_hdr = (magic == 0x27051956 and
-                        zlib.crc32(d[4:64]) & 0xffffffff == hcrc and
+                        zlib.crc32(d[:4] + b"\x00\x00\x00\x00" + d[8:64]) & 0xffffffff == hcrc and
                         zlib.crc32(d[64:64 + size]) & 0xffffffff == dcrc)
               if not ok_hdr or len(d) % (128 * 1024):
                   sys.exit(f"{name} 校验失败: hdr_ok={ok_hdr} total={len(d)}")
