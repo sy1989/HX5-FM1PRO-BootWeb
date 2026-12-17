@@ -206,13 +206,13 @@ static void start_action(enum worker_action act)
 			: L"• 将劫持 bootzpon：保持 BootWeb 引导跨重启有效（仅改 16 字节槽 + 2 个指针）。\n";
 		wchar_t msg[1024];
 		_snwprintf(msg, 1024,
-			   L"确认将网页版 U-Boot (ZTE-BootWeb) 刷入当前设备吗？\n\n"
-			   L"• 仅写入空闲分区 mtd6 并配置 U-Boot 引导项，原厂分区与 U-Boot 代码主体保持不动。\n"
+			   L"确认将网页版 BootWeb（ZTE-BootWeb）刷入当前设备吗？\n\n"
+			   L"• 仅写入 mtd1 尾部 BootWeb 镜像窗口（blk14–19，0x1c0000 起），不改原厂 bootcmd、U-Boot 主体与 kernel1。\n"
 			   L"%s"
 			   L"%s"
 			   L"• 届时可在浏览器中自行选择 OpenWrt 固件上传刷入，刷写期间切勿断电。",
 			   reboot_line, hook_line);
-		if (MessageBoxW(g_hwnd, msg, L"确认刷入网页版 U-Boot (BootWeb)",
+		if (MessageBoxW(g_hwnd, msg, L"确认刷入 BootWeb",
 				MB_YESNO | MB_ICONQUESTION) != IDYES) {
 			free(arg);
 			return;
@@ -286,10 +286,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		g_hInstall = mk_ctrl(L"BUTTON", L"一键刷入 BootWeb 引导", BS_DEFPUSHBUTTON, 206, 56, 280, 34, IDC_BTN_INSTALL);
 		g_hBootweb = mk_ctrl(L"BUTTON", L"原厂重启进 BootWeb", BS_PUSHBUTTON, 504, 56, 196, 34, IDC_BTN_BOOTWEB);
 
-		mk_ctrl(L"STATIC", L"bootzpon 劫持：", 0, 18, 100, 108, 20, 0);
-		g_hCheckHook = mk_ctrl(L"BUTTON", L"检测补丁状态", BS_PUSHBUTTON, 126, 96, 160, 28, IDC_BTN_CHECKHOOK);
-		g_hApplyHook = mk_ctrl(L"BUTTON", L"单独打补丁", BS_PUSHBUTTON, 294, 96, 160, 28, IDC_BTN_APPLYHOOK);
-		g_hRevertHook = mk_ctrl(L"BUTTON", L"撤销补丁", BS_PUSHBUTTON, 462, 96, 160, 28, IDC_BTN_REVERT);
+		mk_ctrl(L"STATIC", L"bootzpon 劫持：", 0, 18, 100, 128, 20, 0);
+		g_hCheckHook = mk_ctrl(L"BUTTON", L"检测补丁状态", BS_PUSHBUTTON, 150, 96, 168, 28, IDC_BTN_CHECKHOOK);
+		g_hApplyHook = mk_ctrl(L"BUTTON", L"单独打补丁", BS_PUSHBUTTON, 326, 96, 168, 28, IDC_BTN_APPLYHOOK);
+		g_hRevertHook = mk_ctrl(L"BUTTON", L"撤销补丁", BS_PUSHBUTTON, 502, 96, 178, 28, IDC_BTN_REVERT);
 
 		g_hChkReboot = mk_ctrl(L"BUTTON", L"刷入后自动重启进入 BootWeb 网页台",
 				       BS_AUTOCHECKBOX, 18, 132, 300, 22, IDC_CHK_REBOOT);
@@ -312,10 +312,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 					 GetModuleHandleW(NULL), NULL);
 		SendMessageW(g_hLog, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 
-		append_log_w(L"欢迎使用 ZTE-BootWeb 一键刷机工具");
-		append_log_w(L"说明：本工具仅免拆刷入网页版 U-Boot (BootWeb)，刷完自动打开恢复页面，请在该页面自行上传 OpenWrt 固件。");
-		append_log_w(L"支持型号如下：");
-		append_log_w(L"ZX279132 : G7615 / HX5-FM1Pro");
+		append_log_w(L"欢迎使用 ZTE-BootWeb 一键刷机工具（仅支持 ZX279132：G7615 / HX5-FM1Pro）");
+		append_log_w(L"说明：本工具仅免拆刷入网页版 BootWeb 恢复台，刷完自动打开恢复页面，请在该页面自行上传 OpenWrt 固件。");
 		return 0;
 
 	case WM_COMMAND:
@@ -436,7 +434,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow)
 	RegisterClassExW(&wc);
 
 	AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
-	CreateWindowExW(0, wc.lpszClassName, L"ZTE-BootWeb 网页版 U-Boot 刷机工具 v2.0",
+	CreateWindowExW(0, wc.lpszClassName, L"ZTE-BootWeb 刷机工具 v2.0（仅支持 ZX279132）",
 			WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
 			CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
 			NULL, NULL, hInst, NULL);

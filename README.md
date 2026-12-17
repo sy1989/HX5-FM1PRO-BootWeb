@@ -14,18 +14,6 @@
 
 本文按顺序回答四个问题：**怎么装 → 怎么进 → 怎么用 → 怎么编译**，最后给出技术细节。
 
-## 界面预览
-
-Windows 一键刷机工具：
-
-![Windows 一键刷机工具](docs/windows-flasher-ui.png)
-
-BootWeb 网页恢复台：
-
-![BootWeb 网页恢复台](docs/bootweb-ui.png)
-
----
-
 ## 一、我们的特性
 
 1. **免拆安装、不动 U-Boot 主体**：BootWeb 写入 `mtd1` 的 `blk14–19` 镜像窗口（固定起点 `0x1c0000`，按好块紧凑写），并在 `mtd1` 的 `blk3/blk4` 上给 `bootzpon` 命令名槽与指针打补丁，使其变成 `run o;bootzpon`。原厂 `bootcmd`、RSA 校验链、`kernel1` 原样保留。
@@ -255,6 +243,16 @@ python3 tools/preview_server.py   # 打开 http://localhost:8080
 - [`docs/SAVEENV-HOOK.md`](docs/SAVEENV-HOOK.md)、[`docs/STAGE2-PATCH-NOTES.md`](docs/STAGE2-PATCH-NOTES.md)：Stage 2 细节备注
 - [`docs/BRICK-RECOVERY.md`](docs/BRICK-RECOVERY.md)：救砖与串口恢复
 - [`docs/PLAN-HX5-FM1PRO.md`](docs/PLAN-HX5-FM1PRO.md)：项目计划与历史记录
+
+## 界面预览
+
+Windows 一键刷机工具（仅支持 `ZX279132`）：
+
+![Windows 一键刷机工具](docs/windows-flasher-ui.png)
+
+BootWeb 网页恢复台：
+
+![BootWeb 网页恢复台](docs/bootweb-ui.png)
 
 ## 开源协议
 

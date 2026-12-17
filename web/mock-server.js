@@ -15,8 +15,8 @@ const MIME = {
   '.svg': 'image/svg+xml',
 };
 
-const BOOTCMD = 'nand read 0x89200000 0x1700000 0x280000; bootm 0x89200000';
-let O_CHAIN = 'nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000';
+const BOOTCMD = 'bootm 0x88000240#conf@132SG';
+let O_CHAIN = 'nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000; bootm 0x88000000';
 /* 分区布局模拟: 'auto' 按 ?model 决定, 'std'/'telecom' 手动覆盖(仅内存)。 */
 let PT_MANUAL = 'auto';
 
@@ -82,9 +82,9 @@ const layout = {
   locked: 'auto',
   kern_start: 184,
   kern_blocks: 320,
-  ubi_start: 824,
-  ubi_blocks: 1224,
-  ubi_mb: 153,
+  ubi_start: 504,
+  ubi_blocks: 1544,
+  ubi_mb: 193,
   boot: 'ram',
   k1_fit: 1,
   kernel_read: 'rawfit',
@@ -104,8 +104,8 @@ const state = {
   fw_ok: false,
   kernel_loaded: false,
   o_has_bootm: true,
-  ubi_start_blk: 824,
-  ubi_blocks: 1224,
+  ubi_start_blk: 504,
+  ubi_blocks: 1544,
   kern_start_blk: 184,
   kern_blocks: 320,
   mac_valid: true,
