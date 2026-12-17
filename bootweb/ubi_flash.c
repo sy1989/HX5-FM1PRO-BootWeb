@@ -1250,20 +1250,16 @@ static int bw_find_uboot_reloc(uintptr_t gd, uint64_t *reloc_out,
 	return -1;
 }
 
-int bootweb_boot_ram_fit(const uint8_t *fit, size_t fit_len, char *msg, size_t msg_sz)
+static int uboot_bootm_fit_common(const uint8_t *fit, size_t fit_len,
+				  char *msg, size_t msg_sz)
 {
 	uintptr_t gd, rec, handler;
 	uint64_t reloc;
 	const struct ub_bootm_fp *fp = NULL;
 	char addr_buf[24];
 	char *argv[3];
-	char err[160];
 	uint32_t code_lo, code_hi;
 
-	if (fit_validate_initramfs(fit, fit_len, err, sizeof(err)) != 0) {
-		bsnprintf(msg, msg_sz, "%s", err);
-		return -1;
-	}
 	gd = bw_read_gd();
 	if (bw_find_uboot_reloc(gd, &reloc, &fp) != 0) {
 		bsnprintf(msg, msg_sz, "U-Boot 指纹校验失败（非已知 2016.01-rc3 构建），已拒绝内存引导");
@@ -1294,6 +1290,35 @@ int bootweb_boot_ram_fit(const uint8_t *fit, size_t fit_len, char *msg, size_t m
 
 	bsnprintf(msg, msg_sz, "bootm 已返回，镜像未被接受；请用串口查看原因");
 	return -1;
+}
+
+int bootweb_boot_ram_fit(const uint8_t *fit, size_t fit_len, char *msg, size_t msg_sz)
+{
+	char err[160];
+
+	if (fit_validate_initramfs(fit, fit_len, err, sizeof(err)) != 0) {
+		bsnprintf(msg, msg_sz, "%s", err);
+		return -1;
+	}
+	return uboot_bootm_fit_common(fit, fit_len, msg, msg_sz);
+}
+
+int bootweb_boot_installed_fit(const uint8_t *fit, size_t fit_len,
+			       char *msg, size_t msg_sz)
+{
+	uint32_t total;
+
+	if (!fit || fit_len < 64U || be32_r(fit) != FDT_MAGIC ||
+	    fit_len > FIT_MAX_SIZE) {
+		bsnprintf(msg, msg_sz, "已安装内核镜像头无效，无法 bootm");
+		return -1;
+	}
+	total = be32_r(fit + 4);
+	if (total < 64U || total > fit_len || total > FIT_MAX_SIZE) {
+		bsnprintf(msg, msg_sz, "已安装内核 FIT 大小无效（%u）", total);
+		return -1;
+	}
+	return uboot_bootm_fit_common(fit, total, msg, msg_sz);
 }
 
 int mtd8_load_fit_to_ram(uintptr_t dst_addr, uint32_t *out_size)
@@ -3233,6 +3258,57 @@ int zxbw_env_get(const char *key, char *out, size_t out_sz)
 	return 1;
 }
 
+static int env_write_items(char *const items[], int n_items, char *msg, size_t msg_sz);
+
+/* Count "bootm" command tokens in env `o`. The bootweb chain starts with one
+ * bootm (bootweb itself); a second bootm means U-Boot's next step will boot
+ * the kernel that BootWeb loaded into FIT_LOAD_ADDR. */
+int zxbw_env_o_boots_kernel(void)
+{
+	char o[ZXBW_ENV_VALUE_MAX];
+	const char *p;
+	int n = 0;
+
+	if (zxbw_env_get("o", o, sizeof(o)) != 0)
+		return 0;
+	for (p = o; *p; p++) {
+		if (p[0] == 'b' && bw_strncmp(p, "bootm", 5) == 0) {
+			n++;
+			if (n >= 2)
+				return 1;
+			p += 4;
+		}
+	}
+	return 0;
+}
+
+/* Drop kernel recipe keys; no record means stock OEM system (no third-party
+ * kernel to load). Keeps every other env variable verbatim. */
+int zxbw_env_clear_recipe(void)
+{
+	uint32_t ent_off[ENV_MAX_ENTRIES], ent_len[ENV_MAX_ENTRIES];
+	char *items[ENV_MAX_ENTRIES];
+	int n, i, ni = 0, removed = 0;
+
+	if (env_load_live(ent_off, ent_len, &n) < 0)
+		return -1;
+	for (i = 0; i < n; i++) {
+		const char *kv = (const char *)&s_env_buf[ent_off[i]];
+		int kl = env_item_keylen(kv);
+
+		if ((kl == 6 && bw_memcmp(kv, "kstart", 6) == 0) ||
+		    (kl == 4 && bw_memcmp(kv, "klen", 4) == 0) ||
+		    (kl == 5 && bw_memcmp(kv, "kmode", 5) == 0)) {
+			removed = 1;
+			continue;
+		}
+		items[ni++] = (char *)kv;
+	}
+	if (!removed)
+		return 0;
+	return env_write_items(items, ni, NULL, 0);
+}
+
 /* Rebuild the env image from an array of NUL-terminated "key=value" strings
  * into s_env_new, then write and read it back by write_verified_env_block(). */
 static int env_write_items(char *const items[], int n_items, char *msg, size_t msg_sz)
@@ -4502,8 +4578,9 @@ int mtd_restore_partition(uint32_t mtd_idx, const uint8_t *img, size_t img_len,
  * BootWeb 本体 (mtd1 blk14-19)、bootzpon 劫持、zmode 全部保留。下次
  * 开机经劫持 `run o` 只进 BootWeb; BootWeb 探测到原厂 kernel1 有效即交回
  * 原厂系统 (main.c 的 oem_k1_is_valid 分支), 不会再去 bootm 已不存在的
- * 第三方内核。这里不清理 kstart/klen/kmode: 它们已不被 bootweb-only 链
- * 引用, 留着不影响启动, 将来重刷 OpenWrt 时会被 record_kernel_recipe 覆盖。
+ * 第三方内核。同时删除 kstart/klen/kmode 内核读法记录: 按「参数无记录 =
+ * 未装第三方(原厂)」语义, 下次恢复台「启动已安装系统」直接退出交回原厂。
+ * 将来重刷第三方时由 record_kernel_recipe 重新写入。
  * 不自动重启 —— 分区刷写场景可能还要继续操作, 由前端提示用户手动重启。 */
 int bootweb_restore_boot_oem(char *msg_buf, size_t msg_sz)
 {
@@ -4516,8 +4593,9 @@ int bootweb_restore_boot_oem(char *msg_buf, size_t msg_sz)
 			  "恢复引导失败：env o 写入被拒（%s）", envmsg);
 		return -1;
 	}
+	(void)zxbw_env_clear_recipe();
 	bsnprintf(msg_buf, msg_sz,
-		  "已把引导链恢复为安装 BootWeb 时的原厂引导（env o 只进 BootWeb，不再读/启第三方内核）；BootWeb 与 bootzpon 劫持均保留。请点击左侧「重启」，BootWeb 将检测原厂内核并进入原厂系统。");
+		  "已把引导链恢复为安装 BootWeb 时的原厂引导（env o 只进 BootWeb，不再读/启第三方内核），并已清空内核读法记录（kstart/klen/kmode）；BootWeb 与 bootzpon 劫持均保留。请点击左侧「重启」，BootWeb 将检测原厂内核并进入原厂系统。");
 	return 0;
 }
 

@@ -19,6 +19,9 @@ var OEM_PT=[
 ];
 function mtdNo(i){return i+MTD_OFFSET;}
 function notice(msg){var e=$('notice');if(!e)return;e.hidden=!msg;e.textContent=msg||'';}
+/* 升级按钮旁的独立提示区: 与顶部 notice 分开, 成功/失败就地可见。
+ * kind='good' 绿 / 'bad' 红 / 空为普通灰。 */
+function upgNoteSet(msg,kind){var e=$('upgNote');if(!e)return;e.textContent=msg||'';e.className='hint'+(kind?(' '+kind):'');}
 function switchView(key){
   var target=VIEW_MAP[key];if(!target)return;
   for(var k in VIEW_MAP){setHidden(VIEW_MAP[k],VIEW_MAP[k]!==target);var b=$(k);if(b)b.className=(k===key?'on':'');}
@@ -317,7 +320,7 @@ function u32be(b,o){return ((b[o]<<24)|(b[o+1]<<16)|(b[o+2]<<8)|b[o+3])>>>0;}
 function probeBwImg(){
   var f=this.files[0],note=$('upgNote'),btn=$('upgrade');
   if(!f){if(btn)btn.disabled=true;if(note)note.textContent='';return;}
-  var bad=function(m){if(note)note.textContent='镜像无效: '+m;if(btn)btn.disabled=true;};
+  var bad=function(m){upgNoteSet('镜像无效: '+m,'bad');if(btn)btn.disabled=true;};
   if(f.size<4096||f.size>262144)return bad('大小 '+f.size+' 字节，超出 4 KiB ~ 256 KiB 范围');
   var rd=new FileReader();
   rd.onload=function(){
@@ -329,23 +332,30 @@ function probeBwImg(){
     if(isz<4096||isz>262144||isz+64>f.size)return bad('payload 大小异常 ('+isz+' 字节)');
     if(crc32(b.subarray(64,64+isz))!==u32be(b,24))return bad('数据 CRC 不符（文件损坏？）');
     var name='',i;for(i=32;i<64&&b[i];i++)name+=String.fromCharCode(b[i]);
-    if(note)note.textContent='镜像校验通过: "'+name+'"，payload '+isz+' 字节，文件 '+f.size+' 字节'
-      +(isz+64<f.size?'（含 128 KiB 对齐填充）':'');
+    /* 这是浏览器本地校验(仅证明文件合法、可点升级), 不是设备写入结果。
+     * 措辞必须明确"尚未写入", 否则容易被误读成升级已成功。 */
+    upgNoteSet('文件校验通过（本地）："'+name+'"，payload '+isz+' 字节'
+      +(isz+64<f.size?'（含 128 KiB 对齐填充）':'')
+      +' —— 尚未写入设备，请点「升级 bootweb」按钮。');
     if(btn)btn.disabled=false;
   };
   rd.onerror=function(){bad('读取文件失败');};
   rd.readAsArrayBuffer(f);
 }
 function doBwUpdate(){
-  var f=$('upgfile');if(!f||!f.files[0]){notice('请先选择 bootweb-g7615.uImage');return;}
-  busy(true);notice('正在更新 BootWeb...');
+  var f=$('upgfile');if(!f||!f.files[0]){upgNoteSet('请先选择 bootweb-g7615.uImage','bad');return;}
+  busy(true);upgNoteSet('正在写入 BootWeb 到 mtd1，请勿断电...');
   postFile('/api/update_bootweb',f.files[0],null).then(function(j){
-    busy(false);notice(j.ok?(j.msg||'更新完成，请重启'):('失败: '+j.msg));
-  }).catch(function(j){busy(false);notice('更新失败: '+(j.msg||'传输中断'));});
+    busy(false);upgNoteSet(j.ok?(j.msg||'更新完成，请重启'):('失败: '+j.msg),j.ok?'good':'bad');
+  }).catch(function(j){busy(false);upgNoteSet('更新失败: '+(j.msg||'传输中断'),'bad');});
 }
 function doBootInstalled(){
-  if(!confirm('确认重启并启动已安装系统？\n设备重启后 BootWeb 默认 3 秒内无按键将引导已安装的 OpenWrt 系统。'))return;
-  busy(true);postJSON('/api/reboot').then(function(j){busy(false);notice(j.ok?(j.msg||'设备正在重启'):('失败: '+j.msg));})
+  if(!confirm('确认启动系统？（通常不重启设备）\n\n'
+    +'• 未装第三方系统（原厂）：直接退出 BootWeb，交回原厂引导启动原厂系统。\n'
+    +'• 已装第三方系统：加载当前内核后 bootm 启动；开机时的 o 脚本已有后续 bootm 时交回 U-Boot 执行；没有则 BootWeb 直接 bootm。\n'
+    +'• 若点过「恢复原厂引导」但本次开机仍是旧的第三方 o 脚本，将自动重启设备以重新读取已恢复的 env 引导。\n\n'
+    +'页面随后会断开。'))return;
+  busy(true);postJSON('/api/boot_installed').then(function(j){busy(false);notice(j.ok?(j.msg||'正在引导系统'):('失败: '+j.msg));})
     .catch(function(e){busy(false);notice('请求失败');});
 }
 function doRestoreOem(){
@@ -365,7 +375,7 @@ function doRestoreOem(){
 }
 function doRestoreBootOem(){
   if(!confirm('确认恢复原厂引导？\n\n'
-    +'将把 env 的 o 引导链复位为「安装 BootWeb 时」的初始状态：只启动 BootWeb，不再读取/引导第三方内核（OpenWrt）。\n'
+    +'将把 env 的 o 引导链复位为「安装 BootWeb 时」的初始状态：只启动 BootWeb，不再读取/引导第三方内核（OpenWrt），并清空内核读法记录 kstart/klen/kmode（视为原厂系统）。\n'
     +'用途：在「分区刷写」把原厂分区（kernel1 / mtd8 等）刷回后，恢复引导以便下次重启进原厂系统。\n\n'
     +'保留项：BootWeb 本体、bootzpon 劫持均不改动；不会自动重启，请稍后手动点左侧「重启」。'
     +'重启后 BootWeb 会检测到原厂内核有效并自动进入原厂系统。'))return;
@@ -486,20 +496,18 @@ function stateLoad(){
     var mode={0:'owrt 正常',1:'oem 一次性',2:'bootweb 一次性'}[j.mode]||('未知('+j.mode+')');
     var lock={0:'auto 探测',1:'oem 锁',2:'compact 锁'}[j.layout_lock]||('未知('+j.layout_lock+')');
     var kmod={rawfit:'独立裸 FIT 分区',ubi:'统一 UBI 内的 kernel 卷',probe:'未记录(探测)'}[j.kernel_read]||j.kernel_read;
+    var inst={ubi:'已装第三方（UBI kernel 卷）',rawfit:'已装第三方（kernel1 裸 FIT）',oem:'未装第三方（原厂系统）',none:'无可用系统'}[j.installed]||j.installed;
     var mib=function(b){return (b/1048576).toFixed(2)+' MiB';};
     var recLine=' 记录的内核区: ';
-    if(j.recipe_valid && j.kern_start && j.kern_len){
+    if(j.kernel_read!=='probe' && j.kern_start && j.kern_len){
       recLine+='起点 0x'+j.kern_start.toString(16)+'  长度 '+mib(j.kern_len)
         +'  (0x'+j.kern_len.toString(16)+')  读法 '+kmod;
     }else{
       recLine+='(未记录 —— 按 flash 现状探测)';
     }
-    /* 记录长度换算块数, 与运行时内核/UBI 区对照, 便于核对开机按哪个读。
-     * rawfit: 记录的内核区应等于运行时 kern 区; ubi: 应等于运行时 UBI 区。 */
     var cmpLine='';
-    if(j.recipe_valid && j.kern_len){
-      var rb=j.kern_len/131072; /* NAND 块 128 KiB */
-      var rs=j.kern_start/131072;
+    if(j.kernel_read!=='probe' && j.kern_len){
+      var rb=j.kern_len/131072, rs=j.kern_start/131072;
       if(j.kernel_read==='ubi'){
         cmpLine='  与运行时对照: 记录 UBI 区 '+rs+'+'+rb+' 块 vs 运行时 '+j.ubi_start_blk+'+'+j.ubi_blocks+' 块 '
           +((rs===j.ubi_start_blk&&rb===j.ubi_blocks)?'一致':'不一致');
@@ -509,22 +517,23 @@ function stateLoad(){
       }
     }
     var lines=[
-      '状态有效    : '+(j.state_valid?'是':'否'),
+      '系统        : '+inst,
       '启动模式    : '+mode,
-      'MAC         : '+(j.mac_valid?j.mac:'(无效)'),
-      'SN          : '+(j.sn||'(空)'),
-      '委托位      : '+(j.delegate?'开':'关')+'   (reserved0='+j.reserved0+')',
-      '布局锁      : '+lock,
-      '内核读法    : '+j.kernel_read+'   (recipe '+(j.recipe_valid?'有效':'未记录')+')',
+      'MAC / SN    : '+(j.mac_valid?j.mac:'(MAC 无效)')+' / '+(j.sn||'(空)'),
+      '引导方式    : '+(j.delegate?'委托 bootcmd':'bootweb 内存引导')
+        +'   RAM 内核: '+(j.kernel_loaded?'已加载':'未加载'),
+      'env o 链    : '+(j.o||'(空)'),
+      '下一步      : '+(j.o_has_bootm?'退出后由 env o 的下一条 bootm 引导':'无后续 bootm（BootWeb 加载后直接 bootm）'),
+      '内核读法    : '+j.kernel_read+'   (原厂 kernel1 '+(j.oem_k1_ok?'有效':'无效')+', UBI 固件 '+(j.fw_ok?'有效':'无效')+')',
       recLine
     ];
     if(cmpLine)lines.push(cmpLine);
     lines.push(
-      '当前引导    : '+j.boot+'   (env CRC '+(j.env_crc_ok?'正常':'异常')+')',
-      '布局(运行时): kern '+j.kern_start_blk+'+'+j.kern_blocks+' 块 ('+mib(j.kern_blocks*131072)+'), ubi '+j.ubi_start_blk+'+'+j.ubi_blocks+' 块 ('+mib(j.ubi_blocks*131072)+')',
+      '运行时布局  : kern '+j.kern_start_blk+'+'+j.kern_blocks+' 块 ('+mib(j.kern_blocks*131072)+'), ubi '+j.ubi_start_blk+'+'+j.ubi_blocks+' 块 ('+mib(j.ubi_blocks*131072)+')',
+      '状态标志    : 布局 '+lock+'   委托 '+(j.delegate?'开':'关')+'   UBI 重建 '+(j.ubi_rebuilt?'是':'否'),
+      'env         : CRC '+(j.env_crc_ok?'正常':'异常'),
       '',
-      'bootcmd      : '+(j.bootcmd||'(空)'),
-      'bootcmd_orig : '+(j.bootcmd_orig||'(空)')
+      'bootcmd     : '+(j.bootcmd||'(空)')
     );
     if(o)o.textContent=lines.join('\n');
     var n=$('stateNote');if(n)n.textContent='已更新';

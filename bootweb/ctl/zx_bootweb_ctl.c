@@ -1691,9 +1691,12 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 		return 1;
 	}
 	/* Live env is the first good block (U-Boot nand_read_skip_bad semantics).
-	 * The code-area CRC boundary below still uses cfg->mtd1_env_off: that is
-	 * the fixed line where the U-Boot code region ends and the env region
-	 * begins, independent of which env spare block is currently good. */
+	 * env_off is where the env block is actually (re)written. The code-area
+	 * CRC below deliberately stops at the BootWeb image window (BWBLK_START):
+	 * blk14..19 are 0xFF spare blocks that THIS install rewrites, so counting
+	 * them as code makes pre/post CRC differ on every install. Real U-Boot
+	 * code (Stage 1 + RSA prefix, incl. the bootzpon hook sites in blk3/blk4)
+	 * lies below BWBLK_START and stays fully covered by the CRC. */
 	int env_off = find_env_good_block(fd1, cfg);
 	if (env_off < 0) {
 		fprintf(stderr, "Error: %s has no good U-Boot env block!\n", dev1);
@@ -1707,7 +1710,11 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 	 * Stage 1 and the RSA-verified prefix remain fully covered by the CRC. */
 	struct bzp_site bzp = {0};
 	int bzp_found = (bzp_scan(mtd1_buf, cfg->mtd1_env_off, &bzp) == 0);
-	uint32_t pre_code_crc = code_crc_bzp(mtd1_buf, cfg->mtd1_env_off,
+	/* CRC over code only: [0, BWBLK_START). The image window blk14..19 is
+	 * intentionally excluded (see comment above); hook edit windows are
+	 * normalized inside code_crc_bzp so applying the hook is not tampering. */
+	uint32_t code_crc_len = BWBLK_START * MTD_BLOCK_SIZE;
+	uint32_t pre_code_crc = code_crc_bzp(mtd1_buf, code_crc_len,
 					     bzp_found ? &bzp : NULL);
 
 	/* 2. Write bootweb uImage to mtd1 blk14..19 (first good block) */
@@ -1748,7 +1755,7 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 	}
 	close(fd1);
 
-	uint32_t post_code_crc = code_crc_bzp(mtd1_post, cfg->mtd1_env_off,
+	uint32_t post_code_crc = code_crc_bzp(mtd1_post, code_crc_len,
 					      bzp_found ? &bzp : NULL);
 	free(mtd1_buf);
 	free(mtd1_post);

@@ -338,6 +338,12 @@ int zxbw_env_export_full(uint8_t *dst, size_t dst_sz);
 int zxbw_env_import_full(const uint8_t *src, size_t len, char *msg, size_t msg_sz);
 /* CRC validity of the live env block: 1=valid, 0=invalid/unreadable. */
 int zxbw_env_crc_ok(void);
+/* env `o` 链在 bootweb 的 bootm 之后是否还有下一段 bootm（即退出恢复台后
+ * U-Boot 会继续 bootm 已加载的内核）。1=有下一步 bootm，0=没有（需自行 bootm）。 */
+int zxbw_env_o_boots_kernel(void);
+/* 删除内核读法记录 (kstart/klen/kmode): 恢复原厂引导后状态回到"未记录"，
+ * 表示未装第三方系统，仅退出交回原厂引导。0=成功(或本就没有)。 */
+int zxbw_env_clear_recipe(void);
 
 int uboot_env_ensure_order(void);
 /* 只读检查 env 的 bootcmd 是否已是委托链(bootm 前含内核分区整区 nand read)。
@@ -384,6 +390,10 @@ int kernel1_fit_header_ok(void);
  * Nothing is written to flash and bootcmd/env are left untouched. */
 int fit_validate_initramfs(const uint8_t *fit, size_t fit_len, char *msg_buf, size_t msg_sz);
 int bootweb_boot_ram_fit(const uint8_t *fit, size_t fit_len, char *msg_buf, size_t msg_sz);
+/* 直接启动已加载到 RAM 的已安装系统内核 FIT（不做 initramfs/ramdisk 限制，
+ * 仅校验 FIT 头与长度后调用 U-Boot do_bootm；成功不返回）。 */
+int bootweb_boot_installed_fit(const uint8_t *fit, size_t fit_len,
+			       char *msg_buf, size_t msg_sz);
 int mtd8_flash_image(const uint8_t *img, size_t img_len, int reuse,
 		     char *msg_buf, size_t msg_sz);
 /* 利用之前 UBI 卷（SG350H 语义）：卷表健康且新卷装得下预留时只擦已映射
@@ -433,6 +443,34 @@ int mtd_restore_partition(uint32_t mtd_idx, const uint8_t *img, size_t img_len,
 int oem_k1_is_valid(void);
 int bootweb_restore_boot_oem(char *msg_buf, size_t msg_sz);
 int bootweb_restore_oem_boot(char *msg_buf, size_t msg_sz, int restore_saveenv);
+
+/* ---- Boot-time network recovery window (eth_httpd.c) -------------------
+ * 参考 SG350H: 开机窗口期内先把网络建起来, 浏览器 GET /recover 即可激活
+ * 恢复服务; 未激活超时则尽力清零网络状态后交回原引导。
+ * 网络模式计时: GEPHY 自协商的 2~3s 不计入访问窗口 —— LAN 链路 up 后才开始
+ *   BOOTWEB_WINDOW_LINK_MS, 另受 BOOTWEB_WINDOW_HARD_MS 总上限约束(没插网线时
+ *   不会无限等)。
+ * BOOTWEB_WINDOW_NET=0 退回纯按键窗口(网络静默), 此时用 BOOTWEB_WINDOW_MS。
+ * BOOTWEB_WINDOW_QUIESCE_FULL=0 只关 SMAC/BMU, 不把 GEPHY 重新置 PDOWN。 */
+#define BOOTWEB_WINDOW_MS	10000U	/* 纯按键模式(网络静默)窗口 */
+#define BOOTWEB_WINDOW_LINK_MS	20000U	/* 网络模式: LAN link up 后的可访问窗口 */
+#define BOOTWEB_WINDOW_HARD_MS	30000U	/* 网络模式: 总硬上限(含 PHY 自协商) */
+#ifndef BOOTWEB_WINDOW_NET
+#define BOOTWEB_WINDOW_NET	1
+#endif
+#ifndef BOOTWEB_WINDOW_QUIESCE_FULL
+#define BOOTWEB_WINDOW_QUIESCE_FULL	1
+#endif
+
+/* 门禁: 窗口期锁住, 只有 /recover 能激活; 直接进服务则常开 */
+void bootweb_gate_lock(void);
+void bootweb_gate_unlock(void);
+int  bootweb_gate_is_open(void);
+/* 建网 (幂等, 窗口期与正式服务共用一次); 单次轮询; 超时清理 */
+void bootweb_net_init(const uint8_t mac[6]);
+void bootweb_net_poll_once(void);
+void bootweb_net_quiesce(void);
+int  bootweb_net_link_up(void);	/* 任一端口链路已 up (g_phy_state 有效) */
 
 /* Ethernet & HTTP recovery server (eth_httpd.c) */
 void bootweb_server_run(const uint8_t mac[6], const char *sn);

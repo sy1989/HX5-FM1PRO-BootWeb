@@ -4,6 +4,20 @@
 
 static uint8_t g_mac[6];
 
+/* 窗口期是否已建网。窗口 /recover/按键进入正式服务时链路与 TCP 连接仍然有效,
+ * 绝不能二次全量初始化 —— zx_eth_hw_init 会清 ring/重置 g_tx_inflight/
+ * 把 g_phy_state 打回 -1 重新协商链路, 再配合清空 g_conns, 会导致切换瞬间
+ * ping 超时、页面 API 状态查询全部超时。只用这一标志保证"只建一次网"。 */
+static int g_net_started = 0;
+
+/* 窗口期 Web 门禁: 1=服务已激活(放行所有请求), 0=窗口未激活(只放行 /recover)。
+ * 直接进服务(magic/one-shot/无内核)时置 1; 开机窗口开始时锁 0。 */
+static volatile int g_web_gate_open = 1;
+
+void bootweb_gate_lock(void)   { g_web_gate_open = 0; }
+void bootweb_gate_unlock(void) { g_web_gate_open = 1; }
+int  bootweb_gate_is_open(void){ return g_web_gate_open; }
+
 #define IP_ADDR_1_1	0xc0a80101U /* 192.168.1.1 */
 #define IP_DHCP_CLIENT	0xc0a80164U /* 192.168.1.100 */
 
@@ -269,12 +283,17 @@ struct tcp_conn {
 	int resp_active;
 	int pending_reboot;
 	int pending_ramboot;
+	int pending_bootcont;
 };
 
 static struct tcp_conn g_conns[TCP_SLOTS];
 static uint32_t g_iss_seed = 0x13572468U;
 static volatile int g_reboot_requested;
 static uint64_t g_reboot_at_ms;
+/* 「启动已安装系统」: 等 HTTP 响应发完/连接关闭后退出恢复服务, 由 main.c
+ * 继续引导交接 (原厂直接退出等原厂引导 / 第三方加载内核后 bootm)。 */
+static volatile int g_bootcont_requested;
+static uint64_t g_bootcont_at_ms;
 /* RAM boot is deferred until the HTTP 200 response has been ACKed and FINed:
  * do_bootm never returns on success, so it must not run inside a live socket.
  * The FIT stays in UPLOAD_BUF_ADDR (untouched by the response path). */
@@ -572,6 +591,14 @@ static int env_kv_keylen(const char *kv)
 	return (kv[i] == '=') ? i : -1;
 }
 
+/* 窗口期未激活时的门禁页: 只有 GET /recover 能把服务激活为常驻。
+ * 其余请求(含 "/" 和端口扫描)只回提示, 不会被误当成激活, 也不延长窗口。 */
+static const char WEB_GATE_MSG[] =
+	"<!doctype html><meta charset=utf-8><title>BootWeb</title>"
+	"<h3>BootWeb 恢复服务未激活</h3>"
+	"<p>请在开机后的 Web 窗口内访问 <a href=\"/recover\">/recover</a> 激活，"
+	"或按住 WiFi / LED / Reset 按键。超时未激活则设备照常启动。</p>";
+
 static void dispatch_http_request(struct tcp_conn *c)
 {
 	static char json_buf[1536];
@@ -590,6 +617,32 @@ static void dispatch_http_request(struct tcp_conn *c)
 		path[j++] = req[i++];
 	path[j] = '\0';
 
+	/* ---- /recover 归一: 无论门禁是否已激活, GET /recover 都跳到主页。
+	 * 兼容 /recover/ 与 /recover?xxx (刷新、书签、带参数访问)。否则门禁
+	 * 打开后 (再次访问/按键进入/一次进去服务) 会落到末尾兜底路由, 返回
+	 * 404 JSON {"ok":false,"msg":"404 Not Found"}, 表现为"有时是 JSON"。 */
+	if (bw_strcmp(method, "GET") == 0 &&
+	    (bw_strcmp(path, "/recover") == 0 ||
+	     bw_strncmp(path, "/recover?", 9) == 0 ||
+	     bw_strncmp(path, "/recover/", 9) == 0)) {
+		if (!g_web_gate_open) {
+			g_web_gate_open = 1;
+			bprintf("[BootWeb] /recover -> Web recovery service armed\n");
+		}
+		start_http_resp(c, 302, "text/plain; charset=utf-8",
+				"Location: /\r\n",
+				(const uint8_t *)"", 0U, -1);
+		return;
+	}
+
+	/* ---- 开机窗口门禁 ---- */
+	if (!g_web_gate_open) {
+		start_http_resp(c, 403, "text/html; charset=utf-8",
+				NULL, (const uint8_t *)WEB_GATE_MSG,
+				(uint32_t)(sizeof(WEB_GATE_MSG) - 1U), -1);
+		return;
+	}
+
 	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/") == 0) {
 		/* BOOTWEB_HTML is stored gzip-compressed (see mk_webinc.py). */
 		start_http_resp(c, 200, "text/html; charset=utf-8",
@@ -599,56 +652,70 @@ static void dispatch_http_request(struct tcp_conn *c)
 		return;
 	}
 
-	/* ---- Saved state query (zxbw_state + kernel-read recipe + env summary) ---- */
+	/* ---- Saved state query (env zxbw_state + kernel recipe + boot summary) ---- */
 	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/api/state") == 0) {
 		static char sbuf[4096];
 		struct zxbw_state st;
 		int st_ok = (zxbw_load_state(&st) == 0);
 		const char *km = "probe";
-		char bc[ZXBW_ENV_VALUE_MAX + 1], bo[ZXBW_ENV_VALUE_MAX + 1];
+		const char *installed = "none";
+		char bc[ZXBW_ENV_VALUE_MAX + 1], oc[ZXBW_ENV_VALUE_MAX + 1];
+		int ubi_ready = 0, fw_ok = 0, oem_ok;
+		int o_has_bootm, kernel_loaded;
 		int pos;
 
 		if (st_ok && st.recipe_magic == ZXBW_RECIPE_MAGIC)
 			km = (st.kern_read_mode == ZXBW_KREAD_RAW_FIT) ? "rawfit" :
 			     ((st.kern_read_mode == ZXBW_KREAD_UBI_VOL) ? "ubi" : "probe");
-		bc[0] = bo[0] = '\0';
+		bc[0] = oc[0] = '\0';
 		if (zxbw_env_get("bootcmd", bc, sizeof(bc)) != 0) bc[0] = '\0';
-		if (zxbw_env_get("bootcmd_orig", bo, sizeof(bo)) != 0) bo[0] = '\0';
+		if (zxbw_env_get("o", oc, sizeof(oc)) != 0) oc[0] = '\0';
+
+		ubi_get_status(&ubi_ready, &fw_ok, NULL, NULL, NULL);
+		oem_ok = oem_k1_is_valid();
+		/* 参数(env kstart/klen/kmode)有记录 = 已刷第三方; 无记录 = 原厂 */
+		if (st_ok && st.recipe_magic == ZXBW_RECIPE_MAGIC)
+			installed = (st.kern_read_mode == ZXBW_KREAD_UBI_VOL) ? "ubi" : "rawfit";
+		else
+			installed = "oem";
+		o_has_bootm = zxbw_env_o_boots_kernel();
+		kernel_loaded = (mmio_r32(FIT_LOAD_ADDR) == 0xd00dfeedU) ? 1 : 0;
 
 		pos = bsnprintf(sbuf, sizeof(sbuf),
-			"{\"ok\":true,\"state_valid\":%s,\"mode\":%u,"
+			"{\"ok\":true,\"mode\":%u,"
 			"\"mac_valid\":%u,\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
-			"\"sn\":\"%s\",\"reserved0\":\"0x%02x\","
-			"\"delegate\":%s,\"layout_lock\":%u,"
+			"\"sn\":\"%s\","
+			"\"delegate\":%s,\"layout_lock\":%u,\"ubi_rebuilt\":%s,"
 			"\"kernel_read\":\"%s\",\"kern_start\":%u,\"kern_len\":%u,"
-			"\"recipe_valid\":%s,\"env_crc_ok\":%s,\"boot\":\"%s\","
+			"\"installed\":\"%s\",\"oem_k1_ok\":%s,\"fw_ok\":%s,"
+			"\"kernel_loaded\":%s,\"o_has_bootm\":%s,\"env_crc_ok\":%s,"
 			"\"kern_start_blk\":%u,\"kern_blocks\":%u,"
 			"\"ubi_start_blk\":%u,\"ubi_blocks\":%u,"
 			"\"bootcmd\":",
-			st_ok ? "true" : "false",
 			st_ok ? (unsigned)st.mode : 0U,
 			st_ok ? (unsigned)st.mac_valid : 0U,
 			st_ok ? st.mac[0] : 0, st_ok ? st.mac[1] : 0,
 			st_ok ? st.mac[2] : 0, st_ok ? st.mac[3] : 0,
 			st_ok ? st.mac[4] : 0, st_ok ? st.mac[5] : 0,
 			st_ok ? st.sn : "",
-			st_ok ? (unsigned)st.reserved0 : 0U,
 			(st_ok && (st.reserved0 & ZXBW_DELEGATE_MASK)) ? "true" : "false",
 			st_ok ? (unsigned)((st.reserved0 & ZXBW_LAYOUT_MASK) >> 1U) : 0U,
+			(st_ok && (st.reserved0 & ZXBW_FLAG_UBI_REBUILT)) ? "true" : "false",
 			km, st_ok ? (unsigned)st.kern_start : 0U,
 			st_ok ? (unsigned)st.kern_len : 0U,
-			(st_ok && st.recipe_magic == ZXBW_RECIPE_MAGIC) ? "true" : "false",
+			installed, oem_ok ? "true" : "false", fw_ok ? "true" : "false",
+			kernel_loaded ? "true" : "false",
+			o_has_bootm ? "true" : "false",
 			zxbw_env_crc_ok() ? "true" : "false",
-			bw_bootdelegate_get() ? "bootcmd" : "ram",
 			(unsigned)g_kern_start_blk, (unsigned)g_kern_nr_blks,
 			(unsigned)g_ubi_start_blk, (unsigned)g_ubi_nr_blks);
 		pos = json_esc_append(sbuf, sizeof(sbuf), pos, bc);
-		if (pos > 0 && (size_t)pos < sizeof(sbuf)) {
+		if (pos >= 0 && (size_t)pos < sizeof(sbuf)) {
 			int add = bsnprintf(sbuf + pos, sizeof(sbuf) - (size_t)pos,
-					    ",\"bootcmd_orig\":");
+					    ",\"o\":");
 			if (add > 0) pos += add;
 		}
-		pos = json_esc_append(sbuf, sizeof(sbuf), pos, bo);
+		pos = json_esc_append(sbuf, sizeof(sbuf), pos, oc);
 		if (pos >= 0 && (size_t)(pos + 1) < sizeof(sbuf)) {
 			sbuf[pos++] = '}';
 			sbuf[pos] = '\0';
@@ -1003,6 +1070,18 @@ static void dispatch_http_request(struct tcp_conn *c)
 		bsnprintf(json_buf, sizeof(json_buf),
 			  "{\"ok\":true,\"msg\":\"设备正在重启，请等待约 55~65 秒后访问 http://192.168.1.1/ ...\"}");
 		c->pending_reboot = 1;
+		start_http_resp(c, 200, "application/json", NULL,
+				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		return;
+	}
+
+	/* 启动系统（不重启）：退出恢复台, 交回主流程。原厂系统直接退出等
+	 * 原厂引导; 已刷第三方系统则加载内核后 bootm (env o 有下一步 bootm
+	 * 时交回 U-Boot, 没有则由 BootWeb 直接 bootm)。 */
+	if (bw_strcmp(method, "POST") == 0 && bw_strcmp(path, "/api/boot_installed") == 0) {
+		bsnprintf(json_buf, sizeof(json_buf),
+			  "{\"ok\":true,\"msg\":\"正在退出恢复台并启动系统，页面随后会断开（不重启设备）...\"}");
+		c->pending_bootcont = 1;
 		start_http_resp(c, 200, "application/json", NULL,
 				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
 		return;
@@ -1526,6 +1605,10 @@ static void handle_tcp(int port, const uint8_t *eth_src, uint32_t src_ip,
 					g_ramboot_requested = 1;
 					g_ramboot_at_ms = now + 150ULL;
 				}
+				if (c->pending_bootcont && !g_bootcont_requested) {
+					g_bootcont_requested = 1;
+					g_bootcont_at_ms = now + 150ULL;
+				}
 				c->state = TS_FREE;
 				return;
 			}
@@ -1588,6 +1671,10 @@ static void handle_tcp(int port, const uint8_t *eth_src, uint32_t src_ip,
 			g_ramboot_requested = 1;
 			g_ramboot_at_ms = now + 150ULL;
 		}
+		if (c->pending_bootcont && !g_bootcont_requested) {
+			g_bootcont_requested = 1;
+			g_bootcont_at_ms = now + 150ULL;
+		}
 		tcp_send_seg(c, TCP_ACK_F, c->snd_nxt, NULL, 0);
 		if (c->state == TS_FIN_WAIT) {
 			c->state = TS_FREE;
@@ -1645,15 +1732,108 @@ static void process_eth_frame(int port, const uint8_t *pkt, uint32_t len)
 }
 
 
+/* 窗口期/正式服务共用的网络初始化 —— 真正"只建一次网"。
+ * 从窗口 /recover/按键进入服务时链路已 up、TCP 连接仍在, 若再跑一遍
+ * zx_eth_hw_init 会: 清 buffer pool/ring、g_tx_inflight 归零、g_phy_state
+ * 打回 -1 触发 2~3 秒重新协商, 直接造成切换瞬间 ping 超时、页面 API
+ * 状态查询全部超时。所以已建网就直接返回, 复用窗口期建立的链路与连接。 */
+static void bootweb_net_start(const uint8_t mac[6])
+{
+	if (g_net_started)
+		return;
+	bw_memcpy(g_mac, mac, 6);
+	ubi_get_status(NULL, NULL, NULL, NULL, NULL);
+	zx_eth_hw_init(g_mac);
+	g_net_started = 1;
+}
+
+void bootweb_net_init(const uint8_t mac[6])
+{
+	bootweb_net_start(mac);
+}
+
+/* 任一端口链路已 up? 直接读底层 g_phy_state (phy_poll_once 维护: link up
+ * 且速率有效时为非 -1)。窗口期据此只在链路真正可用后才开始计访问时间。 */
+int bootweb_net_link_up(void)
+{
+	int i;
+
+	for (i = 0; i < BW_NR_PORTS; i++)
+		if (g_phy_state[i] != -1)
+			return 1;
+	return 0;
+}
+
+/* 单次网络轮询: 收帧 + TCP 重传/回收 + PHY 链路。窗口期与正式服务共用,
+ * 时基用静态变量, 保证窗口切到服务时不重复触发。 */
+void bootweb_net_poll_once(void)
+{
+	static uint64_t last_tcp_ms = 0, last_phy_ms = 0;
+	uint64_t now = get_time_ms();
+	int i;
+
+	eth_poll_rx();
+	tx_reclaim();
+	now = get_time_ms();
+
+	if (now - last_tcp_ms >= 50ULL) {
+		last_tcp_ms = now;
+		for (i = 0; i < TCP_SLOTS; i++) {
+			if (g_conns[i].state != TS_FREE) {
+				if (g_conns[i].resp_active)
+					tcp_pump_tx(&g_conns[i]);
+				if (now > g_conns[i].last_act_ms &&
+				    (now - g_conns[i].last_act_ms) > 30000ULL)
+					g_conns[i].state = TS_FREE;
+			}
+		}
+	}
+
+	if (now - last_phy_ms >= 500ULL) {
+		last_phy_ms = now;
+		phy_poll_once();
+	}
+}
+
+/* 窗口超时、交回系统引导前尽力清零网络硬件状态。
+ * 350h 的外置 GPY211C 因 soft_reset 期望掉电态 + 边沿触发 port enable 而
+ "清不干净", 只能靠 reset-only 构建规避; HX5 是 ZX279132 内置 GEPHY,
+ * 这里把 3 处状态还原到接近 U-Boot 交回时的样子:
+ *   1. SMAC 端口 RX/TX disable; 2. BMU disable + route clock 关回;
+ *   3. GEPHY 重新置 BMCR_PDOWN, 让内核驱动从干净态 probe。
+ * BOOTWEB_WINDOW_QUIESCE_FULL=0 时跳过第 3 步, 供内核网口异常时排查。 */
+void bootweb_net_quiesce(void)
+{
+	int i;
+
+	for (i = 0; i < BW_NR_PORTS; i++)
+		mmio_w32(ZX32_SMAC_BASE(i),
+			 mmio_r32(ZX32_SMAC_BASE(i)) & ~0x3U);
+	zx32_xmac1_enable(0);	/* lan1 XMAC1: stop before handback */
+	nppt_w(0x3c000U, 0U);	/* BMU disable */
+	nppt_w(0x4000U, 2U);	/* route clock off, matching pre-init state */
+
+#if BOOTWEB_WINDOW_QUIESCE_FULL
+	for (i = 0; i < BW_NR_PORTS; i++) {
+		mdio_write_reg(g_phy_addr[i], 0x00, 0x0800U); /* BMCR_PDOWN */
+		mdio_write_reg(g_phy_addr[i], 0x1e, 0U);
+	}
+#endif
+	g_net_started = 0;	/* 网络已清, 下次进入服务需重新建网 */
+	bprintf("[BootWeb] Network quiesced before handback\n");
+}
+
 void bootweb_server_run(const uint8_t mac[6], const char *sn)
 {
-	uint64_t last_phy_ms = 0, last_led_ms = 0, last_tcp_ms = 0;
+	uint64_t last_led_ms = 0;
 	int led_on = 1;
 
 	(void)sn;
-	bw_memcpy(g_mac, mac, 6);
-	bw_memset(g_conns, 0, sizeof(g_conns));
+	/* 不能清空 g_conns: 从窗口 /recover 进入时, 那条连接(及浏览器随后
+	 * 的 GET /、/api/state)都在表里, 清掉会让页面状态查询超时。全局
+	 * 静态区初值本就是 0, 直接进服务(magic)也无需清。 */
 	g_reboot_requested = 0;
+	g_bootcont_requested = 0;
 	g_ramboot_requested = 0;
 	g_ramboot_fit = (const uint8_t *)0;
 	g_ramboot_len = 0U;
@@ -1663,36 +1843,16 @@ void bootweb_server_run(const uint8_t mac[6], const char *sn)
 
 	bprintf("[BootWeb] Starting HTTP Recovery Server (http://192.168.1.1/)...\n");
 
-	ubi_get_status(NULL, NULL, NULL, NULL, NULL);
-	zx_eth_hw_init(g_mac);
+	g_web_gate_open = 1;	/* 正式服务常开, 不再走窗口门禁 */
+	bootweb_net_start(mac);
 	led_set(GPIO_LED_FAULT, 1);
 	led_set(GPIO_LED_POWER, 1);
 
 	for (;;) {
 		uint64_t now = get_time_ms();
-		int i;
 
-		eth_poll_rx();
-		tx_reclaim();
+		bootweb_net_poll_once();
 		now = get_time_ms();
-
-		if (now - last_tcp_ms >= 50ULL) {
-			last_tcp_ms = now;
-			for (i = 0; i < TCP_SLOTS; i++) {
-				if (g_conns[i].state != TS_FREE) {
-					if (g_conns[i].resp_active)
-						tcp_pump_tx(&g_conns[i]);
-					if (now > g_conns[i].last_act_ms &&
-					    (now - g_conns[i].last_act_ms) > 30000ULL)
-						g_conns[i].state = TS_FREE;
-				}
-			}
-		}
-
-		if (now - last_phy_ms >= 500ULL) {
-			last_phy_ms = now;
-			phy_poll_once();
-		}
 
 		if (now - last_led_ms >= 350ULL) {
 			last_led_ms = now;
@@ -1710,6 +1870,13 @@ void bootweb_server_run(const uint8_t mac[6], const char *sn)
 			bprintf("[BootWeb] RAM boot rejected: %s\n", rbmsg);
 			g_ramboot_fit = (const uint8_t *)0;
 			g_ramboot_len = 0U;
+		}
+
+		if (g_bootcont_requested && now >= g_bootcont_at_ms) {
+			g_bootcont_requested = 0;
+			bootweb_net_quiesce();
+			bprintf("[BootWeb] /api/boot_installed -> leaving recovery server\n");
+			return;
 		}
 
 		if (g_reboot_requested && now >= g_reboot_at_ms)

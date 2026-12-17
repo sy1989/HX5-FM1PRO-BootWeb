@@ -60,24 +60,26 @@ const layout = {
 const state = {
   mode: 0,
   layout_lock: 0,
+  ubi_rebuilt: false,
   kernel_read: 'rawfit',
-  recipe_valid: true,
   kern_start: 24117248,
   kern_len: 41943040,
+  installed: 'rawfit',
+  oem_k1_ok: false,
+  fw_ok: false,
+  kernel_loaded: false,
+  o_has_bootm: true,
   ubi_start_blk: 824,
   ubi_blocks: 1224,
   kern_start_blk: 184,
   kern_blocks: 320,
-  state_valid: true,
   mac_valid: true,
   mac: '00:29:47:00:00:32',
   sn: 'HX5FM1PRO0123456789',
   delegate: false,
-  reserved0: 0,
-  boot: BOOTCMD,
   env_crc_ok: true,
   bootcmd: BOOTCMD,
-  bootcmd_orig: '',
+  o: O_CHAIN,
 };
 
 const envLines = [
@@ -141,6 +143,8 @@ function handleApi(req, res, u, p) {
       return json(res, { ok: true, msg: '[模拟] Syzygy 引导恢复/全新安装完成（镜像窗口 + env 已重建），设备正在重启' });
     if (p === '/api/reboot')
       return json(res, { ok: true, msg: '[模拟] 设备正在重启' });
+    if (p === '/api/boot_installed')
+      return json(res, { ok: true, msg: '[模拟] 正在退出恢复台并启动系统（不重启）' });
     if (p.indexOf('/api/flash_commit') === 0)
       return json(res, { ok: true, msg: '[模拟] 写入完成，请重启验证' });
     if (p === '/api/clear_overlay')

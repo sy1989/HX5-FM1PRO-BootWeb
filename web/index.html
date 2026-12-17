@@ -78,10 +78,10 @@ env 不在分区刷写里：改自定义运行链（o链）、整块备份/刷�
 <label for="upgfile">bootweb 镜像（.uImage / .img）</label><input id="upgfile" type="file" accept=".img,.bin">
 <div class="row"><button id="upgrade" type="button" disabled>升级 bootweb</button><span id="upgNote" class="hint"></span></div>
 <small>校验 uImage 头/数据 CRC → 从固定起点 blk14 <code>0x1c0000</code> 起，在 blk14–19 窗口内按好块紧凑写入（与 U-Boot <code>nand_read_skip_bad</code> 读取顺序一致，两边对称跳坏块）→ 逐页回读比对。<b>不改 bootcmd、不改引导链 <code>o</code></b>：开机时 bootzpon 执行 <code>run o</code> 从同一固定偏移读回新镜像，无需任何 env 变量。当前镜像上限 256 KiB（2 块），窗口共 6 块（768 KiB）留作坏块/扩容冗余。无暂存副本：写坏/断电只能 TTL+tftp 恢复。</small></details>
-<details id="stateBox" open><summary>已保存状态（zxbw_state + 内核读法 + env 摘要）</summary>
+<details id="stateBox" open><summary>已保存状态（env zxbw_state + 内核读法 + 引导链）</summary>
 <div class="row"><button id="stateRead" type="button">查询状态</button><span id="stateNote" class="hint"></span></div>
 <pre id="stateOut" class="term" data-blank="1">点「查询状态」读取设备端保存的状态与内核读法记录。</pre>
-<small>显示 <code>zxbw_state</code>（启动模式、MAC、SN、委托位、布局锁、kernel 读法 recipe）以及 env 的 bootcmd / bootcmd_orig / CRC 状态。内核读法记录由刷写时固化：<code>rawfit</code>=内核在独立分区、<code>ubi</code>=内核在 UBI 卷、<code>probe</code>=未记录靠探测。</small></details>
+<small>显示当前系统类型（未装第三方/UBI kernel 卷/kernel1 裸 FIT）、启动模式 <code>zmode</code>、MAC/SN、引导方式、env <code>o</code> 引导链及下一步是否含 bootm、内核读法记录（<code>kstart/klen/kmode</code>）、运行时布局、UBI 重建标志与 env CRC 状态。</small></details>
 <details open id="oBox"><summary>自定义运行链（o链）</summary>
 <label for="oChain">运行链命令</label>
 <textarea id="oChain" rows="3" spellcheck="false" placeholder="例如：nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000"></textarea>
