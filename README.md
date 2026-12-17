@@ -8,7 +8,7 @@
 
 ## 核心特性
 
-1. **免拆安装、不动原厂引导主体**：BootWeb（约 50 KiB 裸机 uImage）写入 mtd1 空闲块 blk14–19（首个好块起紧凑写入）；仅补丁 mtd1 blk3/blk4 的 bootzpon 命令名槽与两处指针。原厂 RSA 校验链、`kernel1`、参数/校准/配置分区零改动；内核与闪存驱动内置物理块写保护白名单（引导主体、`others`、`parameter-tags`、`wlan`、`usercfg`、`kernel1` 严格禁止擦写）。
+1. **免拆安装、不动原厂引导主体**：BootWeb（约 50 KiB 裸机 uImage）写入 mtd1 空闲块 blk14–19（首个好块起紧凑写入）；仅补丁 mtd1 blk3/blk4 的 bootzpon 命令名槽与两处指针。原厂 RSA 校验链与 `kernel1` 安装时不做任何改动；驱动层物理块写保护仅覆盖 U-Boot 区（bootrom + U-Boot 代码，含坏块窗口外的 mtd1 全部）——系统刷写与分区刷写均只有 mtd1 不可写，其余分区按需写入。
 2. **bootzpon 劫持 + env `o` 引导链**：原厂 Stage 2 每次开机先调用 `bootzpon`，补丁后自动执行 `run o;bootzpon`。安装时 `o` 只启 BootWeb；刷入第三方系统后 BootWeb 按固件类型补全读 kernel 段并记入 env `kstart/klen/kmode`，开机直启内核；`run o` 整链失败自动回落原厂路径。`bootcmd` 全程保持原厂值、不受 `do_settings()` 影响；状态全在 env（自带 CRC），不占 mtd6。
 3. **镜像窗口免坏块操心**：mtd1 blk14–19（768 KiB），当前镜像上限 256 KiB；固定起点 `0x1c0000` 紧凑写入，`nand_read_skip_bad` 读写两侧对称跳坏块，坏块顺延无需任何记录变量。`bootm` 内存地址按机型指纹自动适配（固化 4 组原厂 dump 指纹，未知构建 fail-closed 拒绝），无需按运营商分别编译镜像。
 4. **开箱即用网页恢复台（`http://192.168.1.1/`）**：裸机直接驱动 ZX279131 / ZX279132（G7615 含 2.5G + 3×1G LAN）交换机 / PP DMA / MDIO，网线插任意 LAN 口即连；内置轻量 DHCP 与流式 HTTP/TCP 栈，浏览器直传大固件。两步刷写（先只读探测、页面确认后写入）、UBI 就地增量更新（已有健康 UBI 仅擦写 kernel/rootfs/data 卷映射块）、FIT-FDT 运行时动态修补、全部分区流式备份下载、网页自升级（浏览器端 uImage 预检 + 设备端校验 + 单块授权写入逐页回读）、恢复引导原厂 / 卸载 BootWeb / 自定义运行链（o链）在线编辑。

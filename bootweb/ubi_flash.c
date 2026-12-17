@@ -2418,20 +2418,20 @@ static int apply_dts_layout(const uint8_t *kern, size_t kern_len,
 		return 1;
 	}
 
-	/* 红线与健全性: 任何写入目标不得进入 mtd6 及之前 */
+	/* 红线与健全性: 任何写入目标不得进入 mtd1 (U-Boot 区) */
 	if ((ko % NAND_BLOCK_SIZE) != 0U || (uo % NAND_BLOCK_SIZE) != 0U ||
 	    (ks % NAND_BLOCK_SIZE) != 0U || (us % NAND_BLOCK_SIZE) != 0U ||
-	    ko < (uint32_t)KERNEL1_START_BLK * NAND_BLOCK_SIZE ||
-	    uo < (uint32_t)KERNEL1_START_BLK * NAND_BLOCK_SIZE ||
+	    ko < FLASH_WRITE_FLOOR_OFF ||
+	    uo < FLASH_WRITE_FLOOR_OFF ||
 	    ks == 0U || us == 0U ||
 	    ko > flash_bytes - NAND_BLOCK_SIZE ||
 	    uo > flash_bytes - NAND_BLOCK_SIZE ||
 	    ks > flash_bytes - ko || us > flash_bytes - uo) {
 		bsnprintf(msg_buf, msg_sz,
-			  "固件 DTB 声明的分区布局越界或进入保护区（kernel@0x%x+%u, ubi@0x%x+%u）；"
-			  "红线：0x%08x 之前（mtd6 及之前）永不写入",
+			  "固件 DTB 声明的分区布局越界或进入 U-Boot 区（kernel@0x%x+%u, ubi@0x%x+%u）；"
+			  "红线：0x%08x 之前（mtd1 U-Boot 区）永不写入",
 			  ko, ks, uo, us,
-			  (unsigned)((uint32_t)KERNEL1_START_BLK * NAND_BLOCK_SIZE));
+			  (unsigned)FLASH_WRITE_FLOOR_OFF);
 		return -1;
 	}
 	if (ks < kern_len || us < ubi_len || ko + ks > uo) {
@@ -2585,7 +2585,7 @@ int fw_probe_image(const uint8_t *img, size_t img_len,
 			rc = probe_dts_layout(pt.kern, pt.kern_len, pr);
 			if (rc < 0) {
 				bsnprintf(msg_buf, msg_sz,
-					  "固件 DTB 声明的分区布局违规（越界或进入 mtd6 及之前的保护区），拒绝刷写");
+					  "固件 DTB 声明的分区布局违规（越界或进入 mtd1 U-Boot 区），拒绝刷写");
 				return -1;
 			}
 			return 0;
@@ -2636,7 +2636,7 @@ int fw_probe_image(const uint8_t *img, size_t img_len,
 		rc = probe_dts_layout(img, kern_len, pr);
 		if (rc < 0) {
 			bsnprintf(msg_buf, msg_sz,
-				  "固件 DTB 声明的分区布局违规（越界或进入 mtd6 及之前的保护区），拒绝刷写");
+				  "固件 DTB 声明的分区布局违规（越界或进入 mtd1 U-Boot 区），拒绝刷写");
 			return -1;
 		}
 		return 0;

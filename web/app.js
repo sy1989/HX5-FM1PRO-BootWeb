@@ -50,8 +50,7 @@ function renderInfo(){
   if(clrNote)clrNote.textContent=ST.ubi_ready?'':'当前 UBI 未就绪（未刷入 OpenWrt），无可清的 overlay';
 }
 function parseSz(s){var m=/^(\d+(?:\.\d+)?)\s*([MK])$/i.exec(s||'');if(!m)return 0;return Math.round(parseFloat(m[1])*(m[2].toUpperCase()==='M'?1048576:1024));}
-/* 本次页面会话内已解锁的分区 idx（mtd2~7 用于恢复原厂，需手动确认解锁） */
-var UNLOCKED={};
+/* 分区刷写策略：仅 mtd1(u-boot) 只读，其余分区直接可写 */
 /* HX5 ZX279132 是 SPI-NAND：页 2 KiB、spare 128 B。
    注意 hw.h 里的 NAND_OOB_SIZE(64) 只用于坏块标记读取宽度，非真实 spare。
    oob 镜像每页 stride = 2048+128 = 2176（兼容 64 B 导出的 2112）。 */
@@ -115,15 +114,11 @@ function renderCards(){
   var parts=(ST.parts&&ST.parts.length)?ST.parts:OEM_PT.map(function(r){return {name:r[1],size:parseSz(r[3])};});
   parts.forEach(function(p,i){
     var n=i+1;
-    var bootOnly=(i===0);                 /* mtd1 u-boot：含 BTL/代码，始终只读 */
-    var needUnlock=(i>=1&&i<=6);          /* mtd2~7：原厂分区，解锁后可写回恢复原厂 */
-    var directWrite=(i>=7);               /* mtd8~11：原厂后端应用分区（内核/UBI），直接可写 */
-    var unlocked=!!UNLOCKED[i];
-    var canWrite=directWrite||(needUnlock&&unlocked);
+    var bootOnly=(i===0);                 /* mtd1 u-boot：含 BTL/代码，唯一只读区 */
+    var canWrite=!bootOnly;               /* 仅 mtd1 不可写，其余分区直接可写 */
     var card=document.createElement('div');card.className='pc';card.id='pc-mtd'+n;
     var html='<div class="ph"><b>mtd'+n+' '+p.name+'</b><span class="sz">'+fmtSz(p.size)+'</span></div><div class="pd">';
     if(bootOnly)html+='含 BTL 与 U-Boot 代码，始终只读，仅可备份。';
-    else if(needUnlock&&!unlocked)html+='原厂分区，默认锁定；点「解锁刷写」后可上传原厂备份还原。';
     else html+='可上传镜像写回 Flash（选好文件后「刷写」按钮启用）。';
     html+='</div><div class="row">';
     if(canWrite)html+='<input type="file" id="rf'+i+'" accept=".bin,.img" aria-label="mtd'+n+' 还原镜像">'
@@ -134,12 +129,10 @@ function renderCards(){
       +'<option value="oob">oob · 带 spare(2048+128)</option>'
       +'</select>'
       +'<button class="hx-restore-btn" id="rb'+i+'" disabled>刷写</button>';
-    else if(needUnlock)html+='<button class="hx-unlock-btn" id="ub'+i+'">🔒 解锁刷写</button>';
     html+='<a class="btn btn-sec btn-right" href="/api/backup?mtd='+i+'">下载备份</a>';
     if(canWrite)html+='<div class="hint" id="mn'+i+'" style="margin-top:7px"></div>';
     html+='</div><div class="prow" id="rr'+i+'" hidden><progress class="pbar" id="rbar'+i+'" max="100" value="0"></progress><span class="hint" id="rst'+i+'"></span></div></div>';
     card.innerHTML=html;box.appendChild(card);
-    if(needUnlock&&!unlocked){var ub=$('ub'+i);if(ub)ub.onclick=function(){unlockPart(i);};}
     if(canWrite){
       var f=$('rf'+i),sel=$('md'+i),b=$('rb'+i);
       f.onchange=function(){MODE_TOUCHED[i]=false;b.disabled=!modeCheck(i);}; /* 换文件后重新自动判别 */
@@ -147,11 +140,6 @@ function renderCards(){
       b.onclick=function(){restorePart(i);};
     }
   });
-}
-function unlockPart(i){
-  var n=i+1;
-  if(!confirm('危险操作：mtd'+n+' 是原厂分区。\n\n解锁后可用备份写回，用于恢复原厂；写错内容可能导致无法开机，只能靠串口救砖。解锁仅本次页面会话有效。\n\n确认解锁 mtd'+n+'？'))return;
-  UNLOCKED[i]=1;renderCards();logLine('已解锁 mtd'+n+'（本次页面会话有效）');
 }
 function restorePart(i){
   var f=$('rf'+i);if(!f||!f.files[0])return;
@@ -221,8 +209,8 @@ function applyProbe(j){
              :'UBI 型固件（内核在 UBI 卷内，无独立分区）';
   var txt='识别: '+kindTxt+'；内核 '+j.kern_mb+'M，UBI '+j.ubi_mb+'M。'
     +(j.kind==='combo'
-      ?'内核 FIT 裸写内核槽，UBI 镜像写 UBI 区；保护区 mtd1–6 不动'
-      :'合成 UBI 卷写入，mtd1–7 不动，内核进 UBI 卷');
+      ?'内核 FIT 裸写内核槽，UBI 镜像写 UBI 区；仅 mtd1（U-Boot 区）不写'
+      :'合成 UBI 卷写入，仅 mtd1（U-Boot 区）不写，内核进 UBI 卷');
   /* 写入布局单独一行、加色标明 */
   var lay=j.kind==='combo'
     ?('写入布局: 内核槽 '+mtdSpanC(j.kern_start,j.kern_blocks)
@@ -550,9 +538,9 @@ function init(){
   e=$('restoreOem');if(e)e.onclick=doRestoreOem;
   e=$('restoreBootOem');if(e)e.onclick=doRestoreBootOem;
   e=$('uninstallBw');if(e)e.onclick=doRestoreOem;
-  var desc=$('sysFullDesc');if(desc)desc.textContent='刷写分两步：先「上传并检测」（识别包类型、内核是否有独立分区、DTB 声明布局并提示写入涉及哪些原厂 mtd 分区），确认后再「确认写入」。写入位置按包内 DTB 声明，无声明自动探测；保护区 mtd1–6 永不写入。内核有独立分区时默认委托 bootcmd 引导（可切换）；内核在 UBI 卷内则固定 bootweb 读内存。检测到可利用的 UBI 卷时默认就地更新（只擦已用块），否则全量建区。';
+  var desc=$('sysFullDesc');if(desc)desc.textContent='刷写分两步：先「上传并检测」（识别包类型、内核是否有独立分区、DTB 声明布局并提示写入涉及哪些原厂 mtd 分区），确认后再「确认写入」。写入位置按包内 DTB 声明，无声明自动探测；仅 mtd1（U-Boot 区）永不写入，其余分区按声明写入。内核有独立分区时默认委托 bootcmd 引导（可切换）；内核在 UBI 卷内则固定 bootweb 读内存。检测到可利用的 UBI 卷时默认就地更新（只擦已用块），否则全量建区。';
   var upgNote=$('upgNote');if(upgNote)upgNote.textContent='上传 bootweb-g7615.uImage（4 KiB ~ 256 KiB），仅替换 mtd1 blk14–19 的 bootweb 镜像，不改 bootcmd/引导链。';
-  var cardHint=$('cardHint');if(cardHint)cardHint.innerHTML='每分区一张卡片：点「下载备份」保存原厂分区。<b>mtd2–mtd7</b>（others…kernel1）默认锁定，点「解锁刷写」后可上传原厂备份写回，用于恢复原厂；<b>mtd8–mtd11</b> 可直接上传还原。<b>mtd1 u-boot</b>（含 BTL 与 U-Boot 代码）始终只读，仅可备份。擦除块 128 KiB，起始/大小逐行对应原厂 <code>/proc/mtd</code>。mtd12 rootfs1 / mtd13 rootfs2 是内核从 UBI 卷虚拟的块设备，无独立 Flash 区域，不备份。U-Boot env 位于 <b>mtd1 u-boot</b> 尾部 <code>0x280000</code>（块 20–23，每块 128 KiB）；读写 env 请用「bootweb 与 env」面板。';
+  var cardHint=$('cardHint');if(cardHint)cardHint.innerHTML='每分区一张卡片：点「下载备份」保存原厂分区；除 <b>mtd1 u-boot</b>（含 BTL 与 U-Boot 代码）始终只读外，其余分区均可直接上传镜像写回（含原厂参数/校准/kernel1，写前请确认用途）。擦除块 128 KiB，起始/大小逐行对应原厂 <code>/proc/mtd</code>。mtd12 rootfs1 / mtd13 rootfs2 是内核从 UBI 卷虚拟的块设备，无独立 Flash 区域，不备份。U-Boot env 位于 <b>mtd1 u-boot</b> 尾部 <code>0x280000</code>（块 20–23，每块 128 KiB）；读写 env 请用「bootweb 与 env」面板。';
   wireEnvTools();
   renderPartNav();renderCards();switchView('vSys');loadInfo();
 }

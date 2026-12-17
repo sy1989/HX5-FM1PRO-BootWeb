@@ -85,6 +85,9 @@
 #define MTD6_MW_START_BLK	136U	/* 0x01100000 */
 #define MTD6_MW_NR_BLKS		48U	/* 0x00600000 = 6 MiB */
 
+/* 系统刷写写入下限: mtd1 (u-boot) 末尾 = mtd2 "others" 起点。
+ * 仅 mtd1 (U-Boot 区) 不可写；其余分区按固件 DTB 声明可写。 */
+#define FLASH_WRITE_FLOOR_OFF	0x00300000U
 #define KERNEL1_START_BLK	184U	/* 0x01700000 */
 #define KERNEL1_NR_BLKS		(MTD8_K2_START_BLK - KERNEL1_START_BLK) /* 320 = 40 MiB mtd7 */
 /* mtd1(u-boot, idx0) 含 BTL/U-Boot 代码，永不还原；mtd2..mtd11 (idx1..) 可还原原厂。 */
@@ -134,6 +137,8 @@
 #define MTD6_MW_START_BLK	44U	/* 0x580000 */
 #define MTD6_MW_NR_BLKS		8U	/* 0x100000 = 1 MiB */
 
+/* 系统刷写写入下限: mtd0 bootrom + mtd1 (u-boot) 末尾 = mtd2 "others" 起点。 */
+#define FLASH_WRITE_FLOOR_OFF	0x00100000U
 #define KERNEL1_START_BLK	52U	/* 0x00680000 */
 #define FIRST_RESTORABLE_MTD_IDX 8U	/* kernel2..end in g_mtd_table_f7610u/f7610m0 */
 
