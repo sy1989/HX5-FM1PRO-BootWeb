@@ -44,7 +44,7 @@ STATE = {
     "ubi_blocks": 1544,
     "bootcmd": "nand read 0x8c000000 0x1700000 0x2800000; bootm 0x8c000000",
     "bootcmd_orig": "nand read 0x8c000000 0x1700000 0x2800000; bootm 0x8c000000",
-    "o": "nand read 0x8e000000 $(boff) 0x40000; bootm 0x8e000000",
+    "o": "nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000",
 }
 
 ENV_TEXT = (

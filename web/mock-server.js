@@ -16,7 +16,7 @@ const MIME = {
 };
 
 const BOOTCMD = 'nand read 0x89200000 0x1700000 0x280000; bootm 0x89200000';
-let O_CHAIN = 'nand read 0x8e000000 $(boff) 0x40000; bootm 0x8e000000';
+let O_CHAIN = 'nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000';
 
 const info = {
   model: 'HX5-FM1Pro',

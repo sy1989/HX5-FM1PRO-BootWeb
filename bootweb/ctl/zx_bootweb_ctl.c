@@ -262,7 +262,7 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 		cfg->o_val =
 			/* Install stage: bootweb only. Kernel read + bootm kernel are
 			 * added later by bootweb itself when OpenWrt is flashed. */
-			"nand read 0x8e000000 $(boff) 0x40000; bootm 0x8e000000";
+			"nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000";
 		cfg->oem_bootcmd_fallback = is_hx5 ?
 			"setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
 			"rootfstype=jffs2 pcie_pme=nomsi  vid=155 mem=$(memsize) patch=9ef80000;"
@@ -299,7 +299,7 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 		cfg->o_val =
 			/* Install stage: bootweb only. Kernel read + bootm kernel are
 			 * added later by bootweb itself when OpenWrt is flashed. */
-			"nand read 0x8e000000 $(boff) 0x40000; bootm 0x8e000000";
+			"nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000";
 		if (cfg->board_flag == ZXBW_BOARD_F7610M0) {
 			cfg->oem_bootcmd_fallback =
 				"setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
@@ -807,7 +807,7 @@ out:
 }
 
 /* Set one key in the live env block, rebuild CRC, write back to the first
- * good env block. Used by update-bootweb to refresh boff without touching o
+ * good env block. Legacy helper; update-bootweb no longer touches env.
  * (which bootweb may already have extended with the kernel chain). */
 static int ctl_env_set_key(int mtd1_idx, const struct board_cfg *cfg,
 			   const char *key, const char *val)
@@ -1378,8 +1378,7 @@ struct kv_pair {
 	char val[512];
 };
 
-static int update_env_block(uint8_t *env_blk, const struct board_cfg *cfg,
-			    uint32_t boff)
+static int update_env_block(uint8_t *env_blk, const struct board_cfg *cfg)
 {
 	uint32_t stored_crc = le32_r(env_blk);
 	uint32_t calc_crc = crc32_ieee(env_blk + 4, MTD1_ENV_SIZE - 4);
@@ -1416,22 +1415,18 @@ static int update_env_block(uint8_t *env_blk, const struct board_cfg *cfg,
 	 * path and do_settings() may rewrite it freely. No bootcmd_orig/sv.
 	 *
 	 * Install stage writes only:
-	 *   o     = bootweb-only chain (no kernel read, no bootm kernel)
-	 *   boff  = mtd1 byte offset of the bootweb block
-	 * kstart/klen/kmode are written later by bootweb itself when OpenWrt is
-	 * flashed (it then knows the actual kernel layout / read method). */
-	char boff_val[16];
-	snprintf(boff_val, sizeof(boff_val), "0x%x", boff);
+	 *   o = bootweb-only chain reading the FIXED offset 0x1c0000 (blk14).
+	 * nand_read_skip_bad skips bad blocks on both sides symmetrically, so a
+	 * fixed start needs no boff indirection. kstart/klen/kmode are written
+	 * later by bootweb itself when OpenWrt is flashed. */
 	struct kv_pair updates[] = {
 		{ "bootdelay", "1" },
 		{ "ethact", "none" },
 		{ "ethrotate", "no" },
 		{ "serverip", "0.0.0.0" },
 		{ "o", "" },
-		{ "boff", "" },
 	};
 	snprintf(updates[4].val, sizeof(updates[4].val), "%s", cfg->o_val);
-	snprintf(updates[5].val, sizeof(updates[5].val), "%s", boff_val);
 
 	for (size_t u = 0; u < sizeof(updates) / sizeof(updates[0]); u++) {
 		int found = 0;
@@ -1586,21 +1581,13 @@ static int write_bootweb_image(int mtd1_idx, const struct board_cfg *cfg,
 static int cmd_update_bootweb(int mtd1_idx, const struct board_cfg *cfg,
 			      const char *img_path)
 {
-	uint32_t boff = 0U;
-	char boff_val[16];
-
-	/* Refresh the bootweb image in mtd1 blk14..19. */
-	if (write_bootweb_image(mtd1_idx, cfg, img_path, &boff) != 0)
+	/* Refresh the bootweb image in mtd1 blk14..19. Nothing else to do:
+	 * the `o` chain reads the fixed 0x1c0000 and nand_read_skip_bad keeps
+	 * read/write symmetric over bad blocks, so env is left untouched (the
+	 * chain may already carry the kernel read added after flashing). */
+	if (write_bootweb_image(mtd1_idx, cfg, img_path, NULL) != 0)
 		return 1;
-
-	/* Only update boff: leave `o` as-is because bootweb may already have
-	 * extended it with the kernel read + bootm chain after flashing OpenWrt. */
-	snprintf(boff_val, sizeof(boff_val), "0x%x", boff);
-	if (ctl_env_set_key(mtd1_idx, cfg, "boff", boff_val) != 0) {
-		fprintf(stderr, "Error: failed to update env boff=%s\n", boff_val);
-		return 1;
-	}
-	printf("[OK] bootweb image updated; env boff=%s (env o unchanged).\n", boff_val);
+	printf("[OK] bootweb image updated (env o unchanged).\n");
 	return 0;
 }
 
@@ -1781,8 +1768,7 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 					     bzp_found ? &bzp : NULL);
 
 	/* 2. Write bootweb uImage to mtd1 blk14..19 (first good block) */
-	uint32_t boff = 0U;
-	if (write_bootweb_image(mtd1_idx, cfg, img_path, &boff) != 0) {
+	if (write_bootweb_image(mtd1_idx, cfg, img_path, NULL) != 0) {
 		close(fd1);
 		free(mtd1_buf);
 		free(mtd1_post);
@@ -1802,7 +1788,7 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 	 * untouched. read the block from its good-block offset in the mtd1 image. */
 	uint8_t new_env[MTD1_ENV_SIZE];
 	memcpy(new_env, mtd1_buf + env_off, MTD1_ENV_SIZE);
-	if (update_env_block(new_env, cfg, boff) != 0) {
+	if (update_env_block(new_env, cfg) != 0) {
 		close(fd1);
 		free(mtd1_buf);
 		free(mtd1_post);

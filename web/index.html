@@ -77,14 +77,14 @@ env 不在分区刷写里：改自定义运行链（o链）、整块备份/刷�
 <details open id="upgBox"><summary>更新 BootWeb（写入 mtd1 blk14–19 首个好块，写完回读校验）</summary>
 <label for="upgfile">bootweb 镜像（.uImage / .img）</label><input id="upgfile" type="file" accept=".img,.bin">
 <div class="row"><button id="upgrade" type="button" disabled>升级 bootweb</button><span id="upgNote" class="hint"></span></div>
-<small>校验 uImage 头/数据 CRC → 从 bootweb 起点（env <code>boff</code>，默认 blk14 <code>0x1c0000</code>）起，在 blk14–19 窗口内按好块紧凑写入（与 U-Boot <code>nand_read_skip_bad</code> 读取顺序一致）→ 逐页回读比对。<b>不回写 boff、不改 bootcmd、不改引导链 <code>o</code></b>：开机时 bootzpon 执行 <code>run o</code> 从同一 boff 读回新镜像。当前镜像上限 256 KiB（2 块），窗口共 6 块（768 KiB）留作坏块/扩容冗余。无暂存副本：写坏/断电只能 TTL+tftp 恢复。</small></details>
+<small>校验 uImage 头/数据 CRC → 从固定起点 blk14 <code>0x1c0000</code> 起，在 blk14–19 窗口内按好块紧凑写入（与 U-Boot <code>nand_read_skip_bad</code> 读取顺序一致，两边对称跳坏块）→ 逐页回读比对。<b>不改 bootcmd、不改引导链 <code>o</code></b>：开机时 bootzpon 执行 <code>run o</code> 从同一固定偏移读回新镜像，无需任何 env 变量。当前镜像上限 256 KiB（2 块），窗口共 6 块（768 KiB）留作坏块/扩容冗余。无暂存副本：写坏/断电只能 TTL+tftp 恢复。</small></details>
 <details id="stateBox" open><summary>已保存状态（zxbw_state + 内核读法 + env 摘要）</summary>
 <div class="row"><button id="stateRead" type="button">查询状态</button><span id="stateNote" class="hint"></span></div>
 <pre id="stateOut" class="term" data-blank="1">点「查询状态」读取设备端保存的状态与内核读法记录。</pre>
 <small>显示 <code>zxbw_state</code>（启动模式、MAC、SN、委托位、布局锁、kernel 读法 recipe）以及 env 的 bootcmd / bootcmd_orig / CRC 状态。内核读法记录由刷写时固化：<code>rawfit</code>=内核在独立分区、<code>ubi</code>=内核在 UBI 卷、<code>probe</code>=未记录靠探测。</small></details>
 <details open id="oBox"><summary>自定义运行链（o链）</summary>
 <label for="oChain">运行链命令</label>
-<textarea id="oChain" rows="3" spellcheck="false" placeholder="例如：nand read 0x8e000000 $(boff) 0x40000; bootm 0x8e000000"></textarea>
+<textarea id="oChain" rows="3" spellcheck="false" placeholder="例如：nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000"></textarea>
 <div class="row"><button id="oChainRead" type="button">重新读取</button><button id="oChainWrite" type="button" disabled>写入运行链</button><span id="oChainNote" class="hint"></span></div>
 <small>只替换 env 的 <code>o</code> 变量，其余变量（<code>bootcmd</code>、MAC、mtdparts、bootargs）逐字节保留。开机时 bootzpon 劫持执行 <code>run o</code>，这条自定义运行链就是真正的引导入口；<b>bootcmd 保持原厂值、不要再写 bootcmd</b>。刷入第三方系统后 bootweb 会按内核类型自动重写运行链及 <code>kstart/klen/kmode</code>，手改会覆盖这些结果，请确认地址/变量引用无误。env 位于 <b>mtd1</b> 尾部 <code>0x280000</code>（块 20–23，每块 128 KiB），写入前校验整块 CRC、擦写首个好块、整块回读校验。写错可能无法启动，需串口救援。</small></details>
 <details id="envBox"><summary>bootenv 块（mtd1 + 0x280000，128 KiB/块）</summary>

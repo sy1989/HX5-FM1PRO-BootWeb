@@ -379,7 +379,7 @@ function doRestoreBootOem(){
   if(!confirm('确认恢复原厂引导？\n\n'
     +'将把 env 的 o 引导链复位为「安装 BootWeb 时」的初始状态：只启动 BootWeb，不再读取/引导第三方内核（OpenWrt）。\n'
     +'用途：在「分区刷写」把原厂分区（kernel1 / mtd8 等）刷回后，恢复引导以便下次重启进原厂系统。\n\n'
-    +'保留项：BootWeb 本体、bootzpon 劫持、boff 均不改动；不会自动重启，请稍后手动点左侧「重启」。'
+    +'保留项：BootWeb 本体、bootzpon 劫持均不改动；不会自动重启，请稍后手动点左侧「重启」。'
     +'重启后 BootWeb 会检测到原厂内核有效并自动进入原厂系统。'))return;
   busy(true);postJSON('/api/restore_boot_oem').then(function(j){busy(false);notice(j.ok?(j.msg||'引导已恢复，请点左侧「重启」'):('失败: '+j.msg));})
     .catch(function(e){busy(false);notice('请求失败');});

@@ -166,9 +166,10 @@
  * blocks blk10..13 (ZTE magic) and is not used. Current image limit stays
  * 0x40000 (256 KiB, 2 blocks) so the `o` chain reads 0x40000; the 6-block
  * window is bad-block/expansion headroom (grow the limit AND the `o` read
- * length together later — no boff change needed). Images are written
- * skipnand-style (compacted over good blocks) starting at boff; U-Boot's
- * nand_read_skip_bad() mirrors that order. */
+ * length together later). The `o` chain reads the FIXED offset 0x1c0000:
+ * images are written skipnand-style (compacted over good blocks) from the
+ * window start and U-Boot's nand_read_skip_bad() skips bad blocks on both
+ * sides symmetrically — no boff env variable needed. */
 #define BOOTWEB_IMG_START_BLK	14U
 #define BOOTWEB_IMG_END_BLK	19U
 #define BOOTWEB_IMG_NR_BLKS	6U

@@ -6,7 +6,7 @@
 > 已替代：`docs/SAVEENV-HOOK.md`（saveenv→run sv，已废弃）。
 >
 > **实施要点（与下文方案一致）：**
-> - 安装时 `o = nand read 0x8e000000 $(boff) 0x40000; bootm 0x8e000000`（只启 bootweb，不读/启 kernel）；bootweb 镜像写 mtd1 blk14-19 首个好块，`boff` 为其字节偏移。
+> - 安装时 `o = nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000`（只启 bootweb，不读/启 kernel）；bootweb 镜像写 mtd1 blk14-19 首个好块，读取起点固定 `0x1c0000`，坏块由 `nand_read_skip_bad` 在读写两侧对称跳过，不再使用 boff 变量（卸载仍会清掉旧安装残留的 `boff`）。
 > - 刷第三方系统成功后，bootweb 按内核类型补全 `o`（rawfit 加 `nand read 0x8c000000 $(kstart) $(klen)`），并写 `kstart`/`klen`/`kmode` 到 env（env 自带 CRC）。
 > - `bootcmd` 全程保持原厂值，不写 `sv`；`struct zxbw_state` 退化为 RAM 瞬态缓存，持久化全走 env（`kstart/klen/kmode/zmode/zflags`），mtd6 不再用于状态。
 > - 卸载时清除 `o`/`boff`/`kstart`/`klen`/`kmode`/`zmode`/`zflags`，`run o` 变空操作、回落 `;bootzpon`。

@@ -92,7 +92,7 @@ Stage 2 主流程
 
 ## 5. 今天 BootWeb 侧的最终行为（与代码一致）
 
-- 初装 env `o` 链：`nand read 0x8e000000 $(boff) 0x40000; bootm 0x8e000000`（**只启 bootweb，不读/启 kernel**）；bootweb 镜像写 mtd1 blk14–19 首个好块。
+- 初装 env `o` 链：`nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000`（**只启 bootweb，不读/启 kernel**）；bootweb 镜像写 mtd1 blk14–19 首个好块，从固定起点 blk14 `0x1c0000` 按好块紧凑写入，`nand_read_skip_bad` 读写两侧对称跳坏块，无需 boff 变量。
 - 网页刷好 OpenWrt 后，bootweb 按内核类型补全 `o`：rawfit 加 `mw.l 0x8c000000 0; nand read 0x8c000000 $(kstart) $(klen)`，末尾 `bootm 0x8c000000`；ubi 则由 bootweb 自己读内核交回。同时写 `kstart`/`klen`/`kmode` 到 env（env 自带 CRC）。
 - `bootcmd` 全程保持原厂值，不写 `sv`；`do_settings()` 即使回写 bootcmd 也不影响 `o` 引导链。
 - 网页已移除「引导进入原厂系统（保留 BootWeb）」按钮及 `/api/boot_oem` 路由；侧栏「启动已安装系统」走 `/api/reboot`。

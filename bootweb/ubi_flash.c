@@ -181,16 +181,16 @@ static void zxbw_record_kernel_recipe(uint8_t mode, uint32_t start, uint32_t len
 	st.recipe_reserved[0] = st.recipe_reserved[1] = st.recipe_reserved[2] = 0U;
 	rc = zxbw_save_state(&st);
 
-	/* 2. 按内核类型重建 o 链 (保留 boff 变量引用, 不碰 bootcmd 原厂值) */
+	/* 2. 按内核类型重建 o 链 (bootweb 读段写死 0x1c0000, 不碰 bootcmd 原厂值) */
 	if (mode == ZXBW_KREAD_RAW_FIT) {
 		bsnprintf(o_val, sizeof(o_val),
 			"mw.l 0x8c000000 0; "
 			"nand read 0x8c000000 $(kstart) $(klen); "
-			"nand read 0x8e000000 $(boff) 0x40000; "
+			"nand read 0x8e000000 0x1c0000 0x40000; "
 			"bootm 0x8e000000; setenv bootargs; bootm 0x8c000000");
 	} else {
 		bsnprintf(o_val, sizeof(o_val),
-			"nand read 0x8e000000 $(boff) 0x40000; "
+			"nand read 0x8e000000 0x1c0000 0x40000; "
 			"bootm 0x8e000000; setenv bootargs; bootm 0x8c000000");
 	}
 	if (zxbw_env_set("o", o_val, NULL, 0U) != 0)
@@ -2957,30 +2957,15 @@ int bootweb_self_update(const uint8_t *img, size_t img_len, char *msg_buf, size_
 	uint32_t ih_size = 0;
 	uint32_t good_blks[BOOTWEB_IMG_NR_BLKS];
 	uint32_t good_cnt = 0, need_blks, b, off = 0;
-	uint32_t start_blk, boff = BOOTWEB_IMG_START_BLK * NAND_BLOCK_SIZE;
-	char boff_val[32];
+	uint32_t start_blk = BOOTWEB_IMG_START_BLK;
 
 	if (validate_bootweb_uimage(img, img_len, &ih_size, msg_buf, msg_sz) != 0)
 		return -1;
 
-	/* Where to (re)write: start at the SAME boff the `o` chain reads from.
-	 * U-Boot's nand read uses nand_read_skip_bad(), so as long as we write
-	 * skipnand-style from this block onward, the chain reads back the exact
-	 * image without any change to boff or the `o` variable. A bad/unset boff
-	 * falls back to the window start (blk14) rather than refusing upgrade. */
-	if (zxbw_env_get("boff", boff_val, sizeof(boff_val)) == 0) {
-		uint32_t v;
-		if (parse_hex_u32(boff_val, &v) == 0 &&
-		    v >= BOOTWEB_IMG_START_BLK * NAND_BLOCK_SIZE &&
-		    v <= BOOTWEB_IMG_END_BLK * NAND_BLOCK_SIZE &&
-		    (v % NAND_BLOCK_SIZE) == 0U)
-			boff = v;
-	}
-	start_blk = boff / NAND_BLOCK_SIZE;
-
-	/* Collect good blocks from boff forward, within the blk14..19 window.
-	 * Image is written compacted over these (skipnand), matching the read
-	 * side's bad-block skipping. */
+	/* Write from the FIXED window start (blk14, 0x1c0000), compacted over
+	 * good blocks (skipnand). The `o` chain reads the same fixed offset and
+	 * nand_read_skip_bad skips bad blocks on both sides symmetrically —
+	 * no boff env variable, no chain edit, ever. */
 	for (b = start_blk; b <= BOOTWEB_IMG_END_BLK; b++) {
 		if (!nand_block_is_bad(b))
 			good_blks[good_cnt++] = b;
@@ -2994,8 +2979,8 @@ int bootweb_self_update(const uint8_t *img, size_t img_len, char *msg_buf, size_
 		return -1;
 	}
 
-	bprintf("[BootWeb] Self-updating %u bytes into %u block(s) from blk%u (boff=0x%x)...\n",
-		(unsigned)img_len, need_blks, (unsigned)start_blk, (unsigned)boff);
+	bprintf("[BootWeb] Self-updating %u bytes into %u block(s) from blk%u...\n",
+		(unsigned)img_len, need_blks, (unsigned)start_blk);
 
 	/* NO destructive erase-probe here: blk14..19 sit inside U-Boot's
 	 * reserved mtd1. Each block is temporarily permitted only for the exact
@@ -3033,9 +3018,9 @@ int bootweb_self_update(const uint8_t *img, size_t img_len, char *msg_buf, size_
 		hw_bootweb_img_disallow();
 	}
 
-	/* boff, the image start block and the `o` chain are intentionally left
-	 * unchanged: the bootweb read length stays 0x40000 (256 KiB), which is
-	 * the current image limit, so no chain edit is needed on upgrade. */
+	/* The `o` chain is intentionally left unchanged: it reads the fixed
+	 * 0x1c0000 with length 0x40000 (256 KiB, the current image limit), so
+	 * no env edit is needed on upgrade. */
 
 	bprintf("[BootWeb] Self-update verified (%u bytes, ih=%u).\n",
 		(unsigned)img_len, (unsigned)ih_size);
@@ -4232,8 +4217,8 @@ int mtd_restore_partition(uint32_t mtd_idx, const uint8_t *img, size_t img_len,
  * (mtd7 kernel1 / mtd8 等) 刷回后, 把之前刷 OpenWrt 时补全的委托 o 链复位。
  *
  * 只把 env `o` 写回安装时初始值 (bootweb-only, 不读/不 bootm 内核):
- *   nand read 0x8e000000 $(boff) 0x40000; bootm 0x8e000000
- * BootWeb 本体 (mtd1 blk14-19)、bootzpon 劫持、boff/zmode 全部保留。下次
+ *   nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000
+ * BootWeb 本体 (mtd1 blk14-19)、bootzpon 劫持、zmode 全部保留。下次
  * 开机经劫持 `run o` 只进 BootWeb; BootWeb 探测到原厂 kernel1 有效即交回
  * 原厂系统 (main.c 的 oem_k1_is_valid 分支), 不会再去 bootm 已不存在的
  * 第三方内核。这里不清理 kstart/klen/kmode: 它们已不被 bootweb-only 链
@@ -4242,7 +4227,7 @@ int mtd_restore_partition(uint32_t mtd_idx, const uint8_t *img, size_t img_len,
 int bootweb_restore_boot_oem(char *msg_buf, size_t msg_sz)
 {
 	static const char o_install[] =
-		"nand read 0x8e000000 $(boff) 0x40000; bootm 0x8e000000";
+		"nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000";
 	char envmsg[128];
 
 	if (zxbw_env_set("o", o_install, envmsg, sizeof(envmsg)) != 0) {
