@@ -1,6 +1,8 @@
 # ZTE-BootWeb — 网页版 U-Boot 恢复台
 
-**ZTE-BootWeb** 是专为 **`ZX279132`（ZTE G7615 / HX5-FM1Pro，注：暂不支持 `ZX279133` G7615V2）** 编写的**免拆机、裸机运行**极简引导器与 Web 恢复控制台（类 Breed / 网页不死 U-Boot 体验），以及配套的 Windows / Linux 自动识别免拆安装工具（256 MiB SPI-NAND）。
+**ZTE-BootWeb** 是专为 **`ZX279132`（ZTE G7615 V1 / HX5-FM1Pro，含移动 vid=141、电信 vid=91 CT 版；注：暂不支持 `ZX279133` G7615V2）** 编写的**免拆机、裸机运行**极简引导器与 Web 恢复控制台（类 Breed / 网页不死 U-Boot 体验），以及配套的 Windows / Linux 自动识别免拆安装工具（256 MiB SPI-NAND）。
+
+> 分区布局按 U-Boot env 的 `vid` 自动识别：`155`=HX5、`141`=移动 G7615（标准 11 分区）、`91`=电信 G7615 V1 CT（kernel1=mtd9 48MiB@0x1700000、kernel2=mtd10 48MiB@0x4700000、framework/dbus 在前、mtd 号序≠地址序）。网页「分区刷写」与安装器/刷机工具均按对应布局工作，无需为运营商分别编译镜像。
 
 > 相关固件源码仓库：https://github.com/czghzh/openwrt
 
@@ -231,7 +233,7 @@ make dist
 | `kernel1` (`mtd7`) | `0x01700000 .. 0x03F00000` | 40 MiB | 原厂主系统分区，支持网页备份下载；无写入限制——是否被系统刷写覆盖取决于固件 DTB 声明，「分区刷写」可直接写回 |
 | 统一 OpenWrt UBI 区 (`mtd8~mtd11`) | `0x03F00000 .. 0x10000000` | 193 MiB | 刷机前支持逐个下载 `kernel2`/`osgi1`/`osgi2`/`plugin_data` 备份；首次刷入 OpenWrt 时自动整理为单一连续 UBI（自动跳过硬件坏块） |
 
-> **写保护策略**：全片仅 `mtd1`（U-Boot 区 + env 块）不可写。系统刷写硬性下限 `0x300000`（`mtd2` 起点），其余覆盖范围由固件包内 DTB 声明的分区布局决定、确认页面如实列出；「分区刷写」中除 `mtd1` 卡片外均可直接上传写回，无解锁门槛。
+> **写保护策略**：全片只保护 U-Boot 代码段（`mtd1` 前 `0x280000`，即 block 0–19），其余分区（含 `mtd1` env 尾块 20–23）全部可写。仅两处单块例外允许改写 U-Boot 段：`blk3/blk4` 的 bootzpon 名槽、自升级用的 `blk14–19` 镜像窗口。系统刷写覆盖范围由固件包内 DTB 声明的分区布局决定、确认页面如实列出；「分区刷写」对除 u-boot 外的任意分区都可直接上传写回，无解锁门槛、无 middle/UBI/kernel 分区区分——标准布局与电信布局统一适用。
 
 ### 2. 原厂 Stage 2 启动链与方案边界（`bootzpon` 预读 `kernel1`）
 

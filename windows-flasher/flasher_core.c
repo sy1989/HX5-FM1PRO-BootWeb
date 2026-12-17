@@ -629,15 +629,21 @@ static int probe_http_bootweb(const char *host)
 static int check_oem_mtd_table(const char *out, const char **detected_model,
 			       const char **bw_asset)
 {
-	int is_g7615 = strstr(out, "mtd1: 00300000") != NULL && strstr(out, "\"u-boot\"") != NULL &&
-		       strstr(out, "mtd6: 00600000") != NULL && strstr(out, "\"middle\"") != NULL &&
-		       strstr(out, "mtd7: 02800000") != NULL && strstr(out, "\"kernel1\"") != NULL &&
-		       strstr(out, "mtd8: 02800000") != NULL && strstr(out, "\"kernel2\"") != NULL;
+	/* 标准布局 (vid=155/141): mtd6 middle 6M, mtd7 kernel1 40M, mtd8 kernel2 40M */
+	int is_std = strstr(out, "mtd1: 00300000") != NULL && strstr(out, "\"u-boot\"") != NULL &&
+		     strstr(out, "mtd6: 00600000") != NULL && strstr(out, "\"middle\"") != NULL &&
+		     strstr(out, "mtd7: 02800000") != NULL && strstr(out, "\"kernel1\"") != NULL &&
+		     strstr(out, "mtd8: 02800000") != NULL && strstr(out, "\"kernel2\"") != NULL;
+	/* 电信布局 (vid=91): mtd9 kernel1 48M, mtd10 kernel2 48M (framework/dbus 在前) */
+	int is_tele = strstr(out, "mtd1: 00300000") != NULL && strstr(out, "\"u-boot\"") != NULL &&
+		      strstr(out, "mtd9: 03000000") != NULL && strstr(out, "\"kernel1\"") != NULL &&
+		      strstr(out, "mtd10: 03000000") != NULL && strstr(out, "\"kernel2\"") != NULL;
 
-	if (is_g7615) {
+	if (is_std || is_tele) {
 		if (detected_model)
-			*detected_model = (strstr(out, "HX5") || strstr(out, "vid=155")) ?
-					  "HX5-FM1Pro" : "G7615";
+			*detected_model = is_tele ? "G7615 电信版" :
+				((strstr(out, "HX5") || strstr(out, "vid=155")) ?
+				 "HX5-FM1Pro" : "G7615");
 		if (bw_asset)
 			*bw_asset = "bootweb-g7615.uImage";
 		return 0;
@@ -708,7 +714,7 @@ int flasher_check_status(const struct flasher_config *cfg,
 	if (tn_exec(&tn, "uname -a; cat /proc/cmdline 2>/dev/null; cat /proc/mtd", 8000, out, sizeof(out), &rc, NULL, NULL) == 0) {
 		const char *model = NULL;
 		if (check_oem_mtd_table(out, &model, NULL) == 0) {
-			emit_log(cb, "原厂分区校验: 识别为 ZTE %s（u-boot / mtd6 / kernel1 / kernel2 正常）", model);
+			emit_log(cb, "原厂分区校验: 识别为 ZTE %s（u-boot / kernel1 / kernel2 布局正常）", model);
 		} else {
 			emit_log(cb, "原厂分区校验: 与已知适配机型分区布局不符!\n%s", out);
 		}
@@ -769,7 +775,7 @@ int flasher_install_bootweb(const struct flasher_config *cfg,
 			tn_close(&tn);
 			return -1;
 		}
-		emit_log(cb, "设备 MTD 安全校验通过（已识别为 %s：mtd1=u-boot, mtd6, kernel1/2 完整）", model);
+		emit_log(cb, "设备 MTD 安全校验通过（已识别为 %s：mtd1=u-boot, kernel1/2 完整）", model);
 	}
 	embed_names[0] = bw_name;
 	embed_names[1] = "zx_bootweb_ctl";

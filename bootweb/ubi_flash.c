@@ -3043,14 +3043,17 @@ static const char BOOTWEB_BOOTCMD_KV[] =
 
 static const char *get_oem_bootcmd_fallback(void)
 {
-	if (hw_is_hx5_fm1pro()) {
-		return "setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
-		       "rootfstype=jffs2 pcie_pme=nomsi  vid=155 mem=$(memsize) patch=9ef80000;"
-		       "bootm 0x88000240#conf@132SG;";
-	}
-	return "setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
-	       "rootfstype=jffs2 pcie_pme=nomsi vid=55 mem=$(memsize) patch=9ef80000;"
-	       "bootm 0x88000240#conf@132SG;";
+	/* 原厂 bootcmd 里 vid 因版本而异, 且 BootWeb 不改 bootcmd —— 回退串
+	 * 必须与本机的 vid 一致, 否则 do_settings 比对时会被改回。 */
+	static char fallback[192];
+	uint32_t vid = hw_partition_vid();
+
+	bsnprintf(fallback, sizeof(fallback),
+		  "setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
+		  "rootfstype=jffs2 pcie_pme=nomsi  vid=%u mem=$(memsize) patch=9ef80000;"
+		  "bootm 0x88000240#conf@132SG;",
+		  (unsigned)(vid ? vid : (hw_is_hx5_fm1pro() ? BW_VID_HX5 : BW_VID_CMCC)));
+	return fallback;
 }
 
 static int mem_contains(const char *hay, uint32_t hay_len, const char *needle)
@@ -3917,7 +3920,7 @@ static int verify_zte_part_on_flash(uint32_t start_blk)
 
 static int verify_oem_k1_on_flash(void)
 {
-	return verify_zte_part_on_flash(KERNEL1_START_BLK);
+	return verify_zte_part_on_flash(hw_oem_kernel1_blk());
 }
 
 int oem_k1_is_valid(void)
@@ -3935,7 +3938,7 @@ static const char *maybe_normalize_g7615_orig(const char *orig_val, uint32_t ori
 
 	*normalized = 0;
 	if (!mem_contains(orig_val, orig_len, pat) ||
-	    verify_zte_part_on_flash(MTD8_K2_START_BLK) ||
+	    verify_zte_part_on_flash(hw_oem_kernel2_blk()) ||
 	    (size_t)orig_len + 1U > scratch_sz)
 		return orig_val;
 

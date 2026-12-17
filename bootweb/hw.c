@@ -608,6 +608,76 @@ void nand_set_restore_unlock(int allow)
 	g_allow_mtd_restore_write = allow ? 1 : 0;
 }
 
+/* ---------- 原厂分区布局按 vid 识别 ----------
+ * 同一颗 ZX279132 的运营商版本分区表不同。以 U-Boot env 的 bootcmd 里
+ * "vid=NNN" 为判据(155=HX5移动, 141=移动G7615 均为标准 11 分区表,
+ * 91=电信 P1N50 为 13 项布局), 因为 bootcmd 保持原厂值、刷系统不改 env。
+ * vid 缓存, 首次使用时探测; 无法识别按标准布局(向后兼容)。 */
+static int s_part_layout = -1;	/* -1=未探测, BW_PT_STD/BW_PT_TELECOM */
+static uint32_t s_part_vid;
+
+uint32_t hw_partition_vid(void)
+{
+	char bc[ZXBW_ENV_VALUE_MAX + 1];
+	const char *p;
+
+	if (s_part_layout >= 0)
+		return s_part_vid;
+	s_part_layout = BW_PT_STD;
+	s_part_vid = 0U;
+	if (zxbw_env_get("bootcmd", bc, sizeof(bc)) != 0)
+		return 0U;
+	p = bc;
+	while (*p) {
+		if (p[0] == 'v' && p[1] == 'i' && p[2] == 'd' && p[3] == '=' &&
+		    p[4] >= '0' && p[4] <= '9') {
+			uint32_t v = 0U;
+			const char *q = p + 4;
+			while (*q >= '0' && *q <= '9' && v < 10000U) {
+				v = v * 10U + (uint32_t)(*q - '0');
+				q++;
+			}
+			s_part_vid = v;
+			if (v == BW_VID_TELECOM)
+				s_part_layout = BW_PT_TELECOM;
+			return v;
+		}
+		p++;
+	}
+	return 0U;
+}
+
+int hw_is_telecom_layout(void)
+{
+	(void)hw_partition_vid();
+	return s_part_layout == BW_PT_TELECOM;
+}
+
+uint32_t hw_oem_kernel1_blk(void)
+{
+	/* 两版 kernel1 都从 blk184 (0x1700000) 起 */
+	return KERNEL1_START_BLK;
+}
+
+uint32_t hw_oem_kernel1_nr_blks(void)
+{
+	/* 标准 mtd7 kernel1 40MiB=320块; 电信 mtd9 kernel1 48MiB=384块 */
+	return hw_is_telecom_layout() ? 384U : (MTD8_K2_START_BLK - KERNEL1_START_BLK);
+}
+
+uint32_t hw_oem_kernel2_blk(void)
+{
+	/* 标准 kernel2=mtd8@blk504; 电信 kernel2=mtd10@0x4700000=blk568 */
+	return hw_is_telecom_layout() ? 568U : MTD8_K2_START_BLK;
+}
+
+/* OEM 默认 UBI 起点: 标准 blk504 / 电信 blk568 (kernel2 起点)。
+ * 刷 OpenWrt 后统一 UBI 从这里开始, 是布局探测的 OEM 基准。 */
+static uint32_t oem_ubi_start_blk(void)
+{
+	return hw_oem_kernel2_blk();
+}
+
 /* Single-block write permits for the two red-line writers. Each is set only
  * for the one exact block about to be rewritten and cleared immediately after.
  * 0xffffffff = no block permitted.
@@ -637,7 +707,7 @@ static void layout_apply(uint32_t kern_start, uint32_t ubi_start)
 	    ubi_start < kern_start + 8U ||
 	    ubi_start > NAND_TOTAL_BLOCKS - 8U) {
 		kern_start = KERNEL1_START_BLK;	/* 兜底: 红线边界 */
-		ubi_start = UBI_PART_START_BLK;
+		ubi_start = oem_ubi_start_blk();
 	}
 	g_kern_start_blk = kern_start;
 	g_ubi_start_blk = ubi_start;
@@ -703,7 +773,7 @@ void bw_layout_init(void)
 	uint32_t lay = BW_LAYOUT_AUTO, probe, kern;
 	uint32_t rstart, rlen, rk, ru;
 
-	layout_apply(KERNEL1_START_BLK, UBI_PART_START_BLK);
+	layout_apply(KERNEL1_START_BLK, oem_ubi_start_blk());
 	if (zxbw_load_state(&st) == 0) {
 		/* 最高优先: 刷写时固化的内核读法(类型 + 字节地址/长度)。
 		 * 内核落点来自当时生效的布局, 其区长度已含 DTB 间隙, 故
@@ -756,7 +826,7 @@ void bw_layout_init(void)
 		probe = layout_probe();
 		if (probe == 280U)
 			lay = BW_LAYOUT_COMPACT;
-		else if (probe != 0U && probe != UBI_PART_START_BLK) {
+		else if (probe != 0U && probe != oem_ubi_start_blk()) {
 			/* 自定义 UBI 起点(DTB 布局刷过) —— 内核起点一并探测 */
 			kern = kern_fit_probe(probe);
 			layout_apply(kern ? kern : KERNEL1_START_BLK, probe);
@@ -769,7 +839,7 @@ void bw_layout_init(void)
 		}
 	}
 	layout_apply(KERNEL1_START_BLK,
-		     lay == BW_LAYOUT_COMPACT ? 280U : UBI_PART_START_BLK);
+		     lay == BW_LAYOUT_COMPACT ? 280U : oem_ubi_start_blk());
 	if (lay == BW_LAYOUT_AUTO) {
 		/* 无锁、预设 UBI 起点: 若内核区起点不在 184，说明按 DTB
 		 * 布局刷写过且 UBI 落点与预设重合 —— 探测找回内核起点 */
@@ -803,7 +873,7 @@ int bw_layout_select(uint32_t which)
 		return 0;
 	}
 	if (which == BW_LAYOUT_OEM) {
-		target = UBI_PART_START_BLK;
+		target = oem_ubi_start_blk();
 		which = ZXBW_LAYOUT_OEM;
 	} else if (which == BW_LAYOUT_COMPACT) {
 		target = 280U;
@@ -856,31 +926,19 @@ int bw_bootdelegate_get(void)
 
 static int is_writable_block(uint32_t block)
 {
-	/* Narrow exceptions: the bootzpon-hook owner and the BootWeb self-updater
-	 * each temporarily permit exactly one block for their read-modify-write.
-	 * These are the ONLY ways a block below MTD1_ENV_START_BLK can become
-	 * writable, and each must match its permit byte-for-byte. */
+	/* 写保护策略(简化): 只保护 U-Boot 代码段, 其余分区全部解锁。
+	 * 唯一禁写区是 block < MTD1_ENV_START_BLK(20) 的 Bootrom + RSA 签名的
+	 * U-Boot 代码段 (0x0..0x280000), 由下面两处单块例外做读改写:
+	 *   - bootzpon hook: blk3/blk4 命令名槽与指针
+	 *   - BootWeb 自升级: blk14..19 镜像窗口
+	 * 从 blk20(mtd1 env) 到 flash 尾一律可写, 不再区分 middle / UBI /
+	 * kernel1 分区, 也不再依赖 nand_set_restore_unlock 的全局开关 ——
+	 * 标准布局与电信布局统一按此处理。 */
 	if (block == g_s2hk_allow_blk)
 		return 1;
 	if (block == g_bwimg_allow_blk)
 		return 1;
-	/* Bootrom + RSA-signed U-Boot code blocks (< MTD1_ENV_START_BLK) are NEVER writable */
-	if (block < MTD1_ENV_START_BLK || block >= NAND_TOTAL_BLOCKS)
-		return 0;
-	if (block >= MTD1_ENV_START_BLK && block < MTD1_ENV_START_BLK + MTD1_ENV_NR_BLKS)
-		return 1;
-	if (block >= MTD6_MW_START_BLK && block < MTD6_MW_START_BLK + MTD6_MW_NR_BLKS)
-		return 1;
-	if (block >= g_ubi_start_blk && block < g_ubi_start_blk + g_ubi_nr_blks)
-		return 1;
-/* HX5/G7615: 还原原厂分区时放开 mtd2..mtd7 (block 24..503:
-   others/tags/wlan/usercfg/middle/kernel1)。上界固定为原厂 kernel2 起点(504)，
-   不随运行时布局变化——即使紧凑布局把 UBI 放到 280，恢复原厂 kernel1
-   (184..503) 也必须整段可写。BTL 与 U-Boot 代码段 (< MTD1_ENV_START_BLK=20)
-   由上面的第一道检查始终拒绝，不受影响。mtd1 env 尾部(20..23) 仍按 env 规则。 */
-	if (g_allow_mtd_restore_write &&
-	    block >= (MTD1_ENV_START_BLK + MTD1_ENV_NR_BLKS) &&
-	    block < MTD8_K2_START_BLK)
+	if (block >= MTD1_ENV_START_BLK && block < NAND_TOTAL_BLOCKS)
 		return 1;
 	return 0;
 }
@@ -1273,6 +1331,7 @@ int bk_bootzpon_hook(int action, int *state_out)
 	return 0;
 }
 
+/* 标准布局 (vid=155 HX5 / vid=141 移动): 11 分区 */
 static const struct mtd_info_entry g_mtd_table_g7615[11] = {
 	{ "u-boot",         0x0000000U, 0x0300000U },
 	{ "others",         0x0300000U, 0x0200000U },
@@ -1285,6 +1344,24 @@ static const struct mtd_info_entry g_mtd_table_g7615[11] = {
 	{ "osgi1",          0x6700000U, 0x3200000U },
 	{ "osgi2",          0x9900000U, 0x3200000U },
 	{ "plugin_data",    0xcb00000U, 0x3500000U },
+};
+
+/* 电信布局 (vid=91 ZXHN G7615 V1 CT): 11 裸分区, 分区号序≠地址序。
+ * 顺序按 mtd 编号排列(网页卡片按 mtd1..mtd11 显示), offset 为实际地址。
+ * mtd12=rootfs1(0x1be0000)/mtd13=rootfs2(0x4700000) 是 kernel 内子分区,
+ * 无独立 flash 区域, 不列入。bbt_reserved=blk2040 1MiB 不列入。 */
+static const struct mtd_info_entry g_mtd_table_telecom[11] = {
+	{ "u-boot",         0x0000000U, 0x0300000U },	/* mtd1 */
+	{ "others",         0x0300000U, 0x0200000U },	/* mtd2 */
+	{ "parameter_tags", 0x0500000U, 0x0400000U },	/* mtd3 */
+	{ "wlan",           0x0900000U, 0x0400000U },	/* mtd4 */
+	{ "usercfg",        0x0d00000U, 0x0800000U },	/* mtd5 */
+	{ "framework",      0x7700000U, 0x1000000U },	/* mtd6 */
+	{ "framework1",     0x8700000U, 0x1000000U },	/* mtd7 */
+	{ "dbus",           0x1500000U, 0x0200000U },	/* mtd8 */
+	{ "kernel1",        0x1700000U, 0x3000000U },	/* mtd9 */
+	{ "kernel2",        0x4700000U, 0x3000000U },	/* mtd10 */
+	{ "plugin_data",    0x9700000U, 0x6800000U },	/* mtd11 */
 };
 
 static int buf_contains_str(const void *hay, size_t hay_len, const char *needle)
@@ -1312,8 +1389,23 @@ int hw_is_hx5_fm1pro(void)
 	if (s_is_hx5 >= 0)
 		return s_is_hx5;
 
-	/* 1. Detect OEM kernel1 product string in ZTE firmware header at 0x01700000+0x180 */
-	for (blk = KERNEL1_START_BLK; blk < KERNEL1_START_BLK + 8U; blk++) {
+	/* 0. vid 优先(最可靠, 不受 kernel1 是否被刷覆盖影响):
+	 *    vid=155=HX5, vid=141=移动G7615, vid=91=电信G7615 -> 均非 HX5。 */
+	{
+		uint32_t vid = hw_partition_vid();
+		if (vid == BW_VID_HX5) {
+			s_is_hx5 = 1;
+			return s_is_hx5;
+		}
+		if (vid == BW_VID_CMCC || vid == BW_VID_TELECOM) {
+			s_is_hx5 = 0;
+			return s_is_hx5;
+		}
+	}
+
+	/* 1. Detect OEM kernel1 product string in ZTE firmware header +0x180
+	 *    起始块按当前布局(标准 184 / 电信 440)。 */
+	for (blk = hw_oem_kernel1_blk(); blk < hw_oem_kernel1_blk() + 8U; blk++) {
 		if (nand_block_is_bad(blk))
 			continue;
 		if (nand_read_page(blk, 0, pg) == 0 &&
@@ -1367,14 +1459,18 @@ int hw_is_hx5_fm1pro(void)
 
 const char *hw_get_model_name(void)
 {
-	return hw_is_hx5_fm1pro() ? "HX5-FM1Pro (256MB)" : "ZXHN G7615 (256MB)";
+	if (hw_is_hx5_fm1pro())
+		return "HX5-FM1Pro (256MB)";
+	if (hw_is_telecom_layout())
+		return "ZXHN G7615 电信版 (256MB)";
+	return "ZXHN G7615 (256MB)";
 }
 
 const struct mtd_info_entry *get_mtd_table(uint32_t *count)
 {
 	if (count)
 		*count = 11U;
-	return g_mtd_table_g7615;
+	return hw_is_telecom_layout() ? g_mtd_table_telecom : g_mtd_table_g7615;
 }
 
 int nand_read_mtd_range(uint32_t mtd_idx, uint32_t offset, uint8_t *out, uint32_t len)

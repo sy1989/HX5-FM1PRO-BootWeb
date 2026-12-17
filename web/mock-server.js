@@ -18,6 +18,35 @@ const MIME = {
 const BOOTCMD = 'nand read 0x89200000 0x1700000 0x280000; bootm 0x89200000';
 let O_CHAIN = 'nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000';
 
+/* ?model=telecom 模拟电信 vid=91 的分区布局, 便于核对网页分区卡片渲染。
+ * (在 /api/info 请求处理处按 query 动态选择, 见下方 server 回调用途。) */
+const PARTS_STD = [
+  { idx: 0,  name: 'u-boot',         size: 3145728 },
+  { idx: 1,  name: 'others',         size: 2097152 },
+  { idx: 2,  name: 'parameter tags', size: 2097152 },
+  { idx: 3,  name: 'wlan',           size: 2097152 },
+  { idx: 4,  name: 'usercfg',        size: 8388608 },
+  { idx: 5,  name: 'middle',         size: 6291456 },
+  { idx: 6,  name: 'kernel1',        size: 41943040 },
+  { idx: 7,  name: 'kernel2',        size: 41943040 },
+  { idx: 8,  name: 'osgi1',          size: 52428800 },
+  { idx: 9,  name: 'osgi2',          size: 52428800 },
+  { idx: 10, name: 'plugin_data',    size: 55662720 },
+];
+/* 电信 vid=91: framework/framework1/dbus 在前, kernel1=mtd9 48M, kernel2=mtd10 48M */
+const PARTS_TELECOM = [
+  { idx: 0,  name: 'u-boot',         size: 3145728 },
+  { idx: 1,  name: 'others',         size: 2097152 },
+  { idx: 2,  name: 'parameter tags', size: 4194304 },
+  { idx: 3,  name: 'wlan',           size: 4194304 },
+  { idx: 4,  name: 'usercfg',        size: 8388608 },
+  { idx: 5,  name: 'framework',      size: 16777216 },
+  { idx: 6,  name: 'framework1',     size: 16777216 },
+  { idx: 7,  name: 'dbus',           size: 2097152 },
+  { idx: 8,  name: 'kernel1',        size: 50331648 },
+  { idx: 9,  name: 'kernel2',        size: 50331648 },
+  { idx: 10, name: 'plugin_data',    size: 109051904 },
+];
 const info = {
   model: 'HX5-FM1Pro',
   version: 'v2.0.6P2T3-bootweb',
@@ -27,19 +56,7 @@ const info = {
   kernel_bytes: 0,
   bad_blocks: 0,
   avg_ec: 3,
-  parts: [
-    { idx: 0,  name: 'u-boot',         size: 3145728 },
-    { idx: 1,  name: 'others',         size: 2097152 },
-    { idx: 2,  name: 'parameter tags', size: 2097152 },
-    { idx: 3,  name: 'wlan',           size: 2097152 },
-    { idx: 4,  name: 'usercfg',        size: 8388608 },
-    { idx: 5,  name: 'middle',         size: 6291456 },
-    { idx: 6,  name: 'kernel1',        size: 41943040 },
-    { idx: 7,  name: 'kernel2',        size: 41943040 },
-    { idx: 8,  name: 'osgi1',          size: 52428800 },
-    { idx: 9,  name: 'osgi2',          size: 52428800 },
-    { idx: 10, name: 'plugin_data',    size: 55662720 },
-  ],
+  parts: PARTS_STD,
 };
 
 const layout = {
@@ -107,7 +124,13 @@ function text(res, s) { send(res, 200, 'text/plain; charset=utf-8', s); }
 
 function handleApi(req, res, u, p) {
   const m = req.method;
-  if (m === 'GET' && p === '/api/info') return json(res, info);
+  if (m === 'GET' && p === '/api/info') {
+    const tele = u.searchParams && u.searchParams.get('model') === 'telecom';
+    return json(res, Object.assign({}, info, {
+      model: tele ? 'G7615 电信版' : info.model,
+      parts: tele ? PARTS_TELECOM : PARTS_STD,
+    }));
+  }
   if (m === 'GET' && p === '/api/layout') return json(res, layout);
   if (m === 'GET' && p === '/api/state') return json(res, state);
   if (m === 'GET' && p === '/api/o') return json(res, { ok: true, env_crc_ok: true, o: O_CHAIN });

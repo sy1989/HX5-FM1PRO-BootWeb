@@ -26,6 +26,9 @@
 #define MTD7_SIZE_G7615		0x2800000U
 #define MTD8_SIZE_G7615		0x2800000U
 #define MTD8_UNIFIED_SIZE_G7615	0x0c100000U
+/* 电信 P1N50 (vid=91): kernel1/kernel2 各 48 MiB */
+#define MTD7_SIZE_TELECOM	0x3000000U
+#define MTD8_SIZE_TELECOM	0x3000000U
 
 #define ZXBW_STATE_MAGIC	0x5742585aU
 #define ZXBW_STATE_VERSION	1U
@@ -201,23 +204,53 @@ static int find_mtd_info(const char *label, int *idx_out, uint32_t *size_out)
 	return 0;
 }
 
+static int detect_vid_from_cmdline(uint32_t *vid_out)
+{
+	FILE *fp = fopen("/proc/cmdline", "r");
+	char line[4096];
+	size_t n;
+
+	if (!fp)
+		return -1;
+	n = fread(line, 1, sizeof(line) - 1, fp);
+	fclose(fp);
+	line[n] = '\0';
+	{
+		const char *p = line;
+		while (*p) {
+			if (p[0] == 'v' && p[1] == 'i' && p[2] == 'd' && p[3] == '=' &&
+			    p[4] >= '0' && p[4] <= '9') {
+				uint32_t v = 0;
+				const char *q = p + 4;
+				while (*q >= '0' && *q <= '9' && v < 10000U) {
+					v = v * 10U + (uint32_t)(*q - '0');
+					q++;
+				}
+				*vid_out = v;
+				return 0;
+			}
+			p++;
+		}
+	}
+	return -1;
+}
+
 static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 			     struct board_cfg *cfg)
 {
 	int m1 = -1, m6 = -1, m7 = -1, m8 = -1;
 	uint32_t s1 = 0, s6 = 0, s7 = 0, s8 = 0;
-	int is_hx5;
+	int is_hx5, is_telecom = 0;
+	uint32_t vid = 0;
 
 	if (find_mtd_info("u-boot", &m1, &s1) != 0 || s1 != MTD1_SIZE_132) {
 		fprintf(stderr, "Error: valid 'u-boot' partition not found (sz=0x%x)\n", s1);
 		return -1;
 	}
 
-	if (find_mtd_info("middle", &m6, &s6) != 0) {
-		fprintf(stderr, "Error: MTD partition 'middle' not found\n");
-		return -1;
-	}
-
+	/* kernel1/kernel2 的名字和大小在标准/电信版不同:
+	 *   标准: kernel1=40MiB(mtd7), kernel2=40MiB(mtd8)
+	 *   电信: kernel1=48MiB(mtd9), kernel2=48MiB(mtd10) */
 	if (find_mtd_info("kernel1", &m7, &s7) != 0) {
 		fprintf(stderr, "Error: 'kernel1' partition not found\n");
 		return -1;
@@ -226,17 +259,35 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 		fprintf(stderr, "Error: 'kernel2' partition not found\n");
 		return -1;
 	}
-	(void)m7;
+	if (detect_vid_from_cmdline(&vid) == 0 && vid == 91U)
+		is_telecom = 1;
 
-	memset(cfg, 0, sizeof(*cfg));
-	if (s6 != MTD6_SIZE_132 || s7 != MTD7_SIZE_G7615 ||
-	    (s8 != MTD8_SIZE_G7615 && s8 != MTD8_UNIFIED_SIZE_G7615)) {
-		fprintf(stderr,
-			"Error: ZX279132 G7615/HX5-FM1Pro partition size mismatch (s6=0x%x s7=0x%x s8=0x%x)\n",
-			s6, s7, s8);
-		return -1;
+	if (is_telecom) {
+		/* 电信版: framework(mtd6) 仅用于 unmount, 找不到不致命 */
+		(void)find_mtd_info("framework", &m6, &s6);
+		if (s7 != MTD7_SIZE_TELECOM || s8 != MTD8_SIZE_TELECOM) {
+			fprintf(stderr,
+				"Error: 电信 ZX279132 分区大小不匹配 (kernel1=0x%x kernel2=0x%x, "
+				"期望 0x%x/0x%x)\n", s7, s8,
+				MTD7_SIZE_TELECOM, MTD8_SIZE_TELECOM);
+			return -1;
+		}
+	} else {
+		if (find_mtd_info("middle", &m6, &s6) != 0) {
+			fprintf(stderr, "Error: MTD partition 'middle' not found\n");
+			return -1;
+		}
+		if (s6 != MTD6_SIZE_132 || s7 != MTD7_SIZE_G7615 ||
+		    (s8 != MTD8_SIZE_G7615 && s8 != MTD8_UNIFIED_SIZE_G7615)) {
+			fprintf(stderr,
+				"Error: ZX279132 G7615/HX5-FM1Pro partition size mismatch "
+				"(s6=0x%x s7=0x%x s8=0x%x)\n", s6, s7, s8);
+			return -1;
+		}
 	}
+
 	is_hx5 = detect_is_hx5_fm1pro(m7);
+	memset(cfg, 0, sizeof(*cfg));
 	cfg->board_flag = is_hx5 ? ZXBW_BOARD_HX5_FM1PRO : ZXBW_BOARD_G7615;
 	cfg->mtd1_size = MTD1_SIZE_132;
 	cfg->mtd1_env_off = MTD1_ENV_OFF_132;
@@ -246,13 +297,15 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 		/* Install stage: bootweb only. Kernel read + bootm kernel are
 		 * added later by bootweb itself when OpenWrt is flashed. */
 		"nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000";
-	cfg->oem_bootcmd_fallback = is_hx5 ?
-		"setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
-		"rootfstype=jffs2 pcie_pme=nomsi  vid=155 mem=$(memsize) patch=9ef80000;"
-		"bootm 0x88000240#conf@132SG;" :
-		"setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
-		"rootfstype=jffs2 pcie_pme=nomsi vid=55 mem=$(memsize) patch=9ef80000;"
-		"bootm 0x88000240#conf@132SG;";
+	{
+		static char fallback[192];
+		uint32_t bvid = vid ? vid : (is_hx5 ? 155U : 141U);
+		snprintf(fallback, sizeof(fallback),
+			 "setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
+			 "rootfstype=jffs2 pcie_pme=nomsi  vid=%u mem=$(memsize) patch=9ef80000;"
+			 "bootm 0x88000240#conf@132SG;", (unsigned)bvid);
+		cfg->oem_bootcmd_fallback = fallback;
+	}
 
 	*mtd1_idx = m1;
 	*mtd6_idx = m6;

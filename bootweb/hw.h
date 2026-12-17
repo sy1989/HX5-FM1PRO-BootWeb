@@ -99,6 +99,25 @@
 #define BW_LAYOUT_COMPACT	2U
 #define BW_LAYOUT_CUSTOM	3U	/* 探测到非预设 UBI 起点(只读展示) */
 
+/* ---- 原厂分区布局变体 (按 U-Boot env 的 vid 识别, 见 hw_partition_vid()) ----
+ * 同一颗 ZX279132 (ZXHN G7615 V1) 的不同运营商版本, mtd 分区表不同:
+ *   STD  (vid=155 HX5 / vid=141 移动): kernel1=mtd7@0x1700000 40MiB,
+ *         kernel2=mtd8@0x3f00000, UBI 从 blk504 起; 11 分区。
+ *   TELE (vid=91 电信 CT): 分区号不按地址排序 ——
+ *         mtd8=dbus@0x1500000, kernel1=mtd9@0x1700000 48MiB,
+ *         kernel2=mtd10@0x4700000 48MiB (UBI 从 blk568 起),
+ *         framework=mtd6@0x7700000 / framework1=mtd7@0x8700000 (各16MiB),
+ *         plugin_data=mtd11@0x9700000 104MiB, bbt_reserved=blk2040 1MiB;
+ *         rootfs1/rootfs2 是 kernel1/kernel2 内子分区(mtd12/13), 不单列。
+ * 两版 kernel1 都从 blk184 (0x1700000) 起, 只是电信 48MiB / 标准 40MiB。
+ * vid 存于 mtd1 env 的 bootcmd "vid=NNN", BootWeb 只改 `o` 链不改 bootcmd,
+ * 刷第三方系统也不动 env, 因此比 kernel1 头(可能被覆盖)更可靠。 */
+#define BW_VID_HX5		155U
+#define BW_VID_CMCC		141U
+#define BW_VID_TELECOM		91U
+#define BW_PT_STD		0U	/* 标准布局: 11 分区 */
+#define BW_PT_TELECOM		1U	/* 电信布局: 11 裸分区(号序≠地址序) */
+
 #define ZXBW_LAYOUT_MASK	0x06U	/* reserved0 bits1-2: 0=auto 1=oem 2=compact */
 #define ZXBW_LAYOUT_AUTO	0x00U
 #define ZXBW_LAYOUT_OEM		0x02U
@@ -371,6 +390,19 @@ void bw_layout_set(uint32_t kern_start, uint32_t ubi_start);
 /* kernel1 裸 FIT 委托引导状态读取(reserved0 bit3)。置位/清位与 env bootcmd
  * 形态的同步统一走 ubi_flash.c 的 uboot_env_apply_boot_mode()。 */
 int bw_bootdelegate_get(void);
+/* 原厂分区布局: 从 U-Boot env 的 bootcmd 提取 vid, 映射到标准/电信布局。
+ * 返回 vid 数值(155/141/91), 无法识别返回 0。结果缓存, 首次调用时探测。 */
+uint32_t hw_partition_vid(void);
+/* 当前原厂分区表(按 vid 选择标准 11 项 / 电信 13 项), 供网页分区刷写使用。 */
+const struct mtd_info_entry *get_mtd_table(uint32_t *count);
+/* 当前布局的 kernel1 起始块(标准/电信均 184), 供 OEM 内核校验使用。 */
+uint32_t hw_oem_kernel1_blk(void);
+/* 当前布局的 kernel1 块数(标准 320 / 电信 384)。 */
+uint32_t hw_oem_kernel1_nr_blks(void);
+/* 当前布局的 kernel2/UBI 起始块(标准 504 / 电信 568)。 */
+uint32_t hw_oem_kernel2_blk(void);
+/* 当前布局是否为电信分区表。 */
+int hw_is_telecom_layout(void);
 void zxbw_get_identity(uint8_t mac[6], char sn[32]);
 void ubi_invalidate_cache(void);
 void ubi_get_status(int *ubi_ready, int *fw_ok, uint32_t *bad_cnt,
