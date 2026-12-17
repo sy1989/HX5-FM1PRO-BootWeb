@@ -78,7 +78,7 @@ HX5 的硬件层不需要再从 SG350H 移植：当前仓库已有裸机 SPI-NAN
 
 ### P5 可选：从 SG350H donor 移植特性
 
-donor 路径：`D:/work/sg350h/sg350h-bootweb`。**只移植通用机制，不移植 ZX279133 硬件细节。**
+donor 路径：`D:/work/sg350h/sg350h-bootweb`。**只移植通用机制，不移植 donor 的硬件细节（XPCS/PHY/GPIO/分区布局）。**
 
 值得移植：
 
@@ -92,7 +92,7 @@ donor 路径：`D:/work/sg350h/sg350h-bootweb`。**只移植通用机制，不�
 
 - SG350H 的 BTL/U-Boot 运行时 attach、函数偏移和指纹；
 - `0x93000000` 加载地址、`others 0x4300000` 槽位、GPY211C PHY revive、Reset GPIO 映射；
-- ZX279133 的分区表和 layout。
+- SG350H donor 的分区表和 layout。
 
 每移植一项，都重跑 P2–P4。
 

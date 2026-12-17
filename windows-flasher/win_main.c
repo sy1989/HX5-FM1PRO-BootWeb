@@ -314,9 +314,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 		append_log_w(L"欢迎使用 ZTE-BootWeb 一键刷机工具");
 		append_log_w(L"说明：本工具仅免拆刷入网页版 U-Boot (BootWeb)，刷完自动打开恢复页面，请在该页面自行上传 OpenWrt 固件。");
-		append_log_w(L"支持型号如下：（更多机型添加中）");
+		append_log_w(L"支持型号如下：");
 		append_log_w(L"ZX279132 : G7615 / HX5-FM1Pro");
-		append_log_w(L"ZX279133 :");
 		return 0;
 
 	case WM_COMMAND:
