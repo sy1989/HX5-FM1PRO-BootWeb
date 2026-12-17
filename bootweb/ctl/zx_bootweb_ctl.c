@@ -10,7 +10,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#ifndef PONWRT_FIRMWARE
+#ifndef OPENWRT_FIRMWARE
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/mount.h>
@@ -496,7 +496,7 @@ static int save_state(int mtd1_idx, const struct board_cfg *cfg, const struct zx
 	return rc;
 }
 
-#ifndef PONWRT_FIRMWARE
+#ifndef OPENWRT_FIRMWARE
 static int parse_mac_str(const char *s, uint8_t mac[6])
 {
 	unsigned int b[6];
@@ -684,15 +684,20 @@ static int ctl_env_build(uint8_t *blk, const struct ctl_kv *kvs, int n,
 /* Read the live env block (first good of the 4 spares) into blk. */
 static int ctl_env_read(int mtd1_idx, const struct board_cfg *cfg, uint8_t *blk)
 {
-	int fd = open("/dev/mtd1", O_RDONLY);
-	int rc;
-	if (fd < 0) {
-		/* fall back to /dev/mtd<mtd1_idx> naming */
-		char path[32];
-		snprintf(path, sizeof(path), "/dev/mtd%d", mtd1_idx);
-		fd = open(path, O_RDONLY);
+	int fd, rc;
+	char path[32];
+
+	/* 按 /proc/mtd 实际命中的 u-boot 索引打开: 原厂内核下是 /dev/mtd1,
+	 * OpenWrt 下 u-boot 通常挂在 /dev/mtd0。不要先试固定 /dev/mtd1,
+	 * 否则 OpenWrt 会静默读到别的分区。 */
+	snprintf(path, sizeof(path), "/dev/mtd%d", mtd1_idx);
+	fd = open(path, O_RDONLY);
+	if (fd < 0 && mtd1_idx != 1) {
+		fd = open("/dev/mtd1", O_RDONLY);
+		if (fd >= 0)
+			strcpy(path, "/dev/mtd1");
 	}
-	if (fd < 0) { perror("open mtd1"); return -1; }
+	if (fd < 0) { perror(path); return -1; }
 	{
 		int env_off = find_env_good_block(fd, cfg);
 		if (env_off < 0) {
@@ -1146,7 +1151,7 @@ static int bzp_write_block(int fd, uint32_t blk, struct bzp_patch *pa, int n,
 
 /* Compute the code-area CRC with all three hook edit windows normalized to
  * their original values, so pre/post comparison ignores the patch. */
-#ifndef PONWRT_FIRMWARE
+#ifndef OPENWRT_FIRMWARE
 static uint32_t code_crc_bzp(uint8_t *buf, uint32_t len, const struct bzp_site *s)
 {
 	uint8_t save_slot[BZP_SLOT_LEN], save_p[2][8];
@@ -1171,7 +1176,7 @@ static uint32_t code_crc_bzp(uint8_t *buf, uint32_t len, const struct bzp_site *
 			memcpy(buf + s->ptr_off[i], save_p[i], 8);
 	return crc;
 }
-#endif /* !PONWRT_FIRMWARE */
+#endif /* !OPENWRT_FIRMWARE */
 
 /* Returns 0=ok, -1=error, -2=not applicable (slot not found on this build). */
 static int cmd_bootzpon_hook(int mtd1_idx, const struct board_cfg *cfg, const char *action)
@@ -1356,7 +1361,7 @@ static int cmd_mode(int mtd1_idx, const char *target, const struct board_cfg *cf
 	}
 
 	load_state(mtd1_idx, cfg, &st);
-#ifndef PONWRT_FIRMWARE
+#ifndef OPENWRT_FIRMWARE
 	if (!st.mac_valid || !st.sn[0]) {
 		uint8_t mac[6];
 		uint8_t mac_ok = 0;
@@ -1379,7 +1384,7 @@ static int cmd_mode(int mtd1_idx, const char *target, const struct board_cfg *cf
 	return 0;
 }
 
-#ifndef PONWRT_FIRMWARE
+#ifndef OPENWRT_FIRMWARE
 struct kv_pair {
 	char key[64];
 	char val[512];
@@ -1598,7 +1603,7 @@ static int cmd_update_bootweb(int mtd1_idx, const struct board_cfg *cfg,
 	return 0;
 }
 
-#ifndef PONWRT_FIRMWARE
+#ifndef OPENWRT_FIRMWARE
 static int verify_oem_kernel1_intact(void)
 {
 	FILE *fp = fopen("/proc/csp/versionstates", "r");
@@ -1951,7 +1956,7 @@ static int cmd_tcp_send(int port, const char *path)
 
 int main(int argc, char **argv)
 {
-#ifndef PONWRT_FIRMWARE
+#ifndef OPENWRT_FIRMWARE
 	if (argc >= 4 && strcmp(argv[1], "tcp-send") == 0)
 		return cmd_tcp_send(atoi(argv[2]), argv[3]);
 #endif
@@ -1992,7 +1997,7 @@ int main(int argc, char **argv)
 		return cmd_bootzpon_hook(mtd1_idx, &cfg, argv[2]) < 0 ? 1 : 0;
 	}
 
-#ifndef PONWRT_FIRMWARE
+#ifndef OPENWRT_FIRMWARE
 	if (strcmp(argv[1], "install") == 0) {
 		int apply_hook = 1;
 		if (argc < 3) {
@@ -2014,7 +2019,7 @@ int main(int argc, char **argv)
 		return cmd_update_bootweb(mtd1_idx, &cfg, argv[2]);
 	}
 
-#ifdef PONWRT_FIRMWARE
+#ifdef OPENWRT_FIRMWARE
 	fprintf(stderr,
 		"Usage: %s {status|state|mode <owrt|bootweb|oem>|owrt|bootweb|oem|env <get [key]|set <key> <value>|list|export-image <file>|import-image <file>>|update-bootweb <bootweb-g7615.uImage>}\n",
 		argv[0]);

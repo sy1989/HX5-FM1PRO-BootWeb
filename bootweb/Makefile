@@ -21,7 +21,7 @@ OBJS := start.o $(SRCS_C:.c=.o)
 # 两个构建产物共享同一组 .o，仅链接基址不同:
 #   bootweb-g7615.uImage   0x8f000000 标准版（自家 o 链 plain bootm 认头加载）
 #   bootweb-migrate.uImage 0x81000000 迁移版（兼容 Syzygy o 链 `go 81000000 wps`）
-all: bootweb-g7615.uImage bootweb-migrate.uImage ctl/zx_bootweb_ctl ctl/zx_bootweb_ctl_ponwrt
+all: bootweb-g7615.uImage bootweb-migrate.uImage ctl/zx_bootweb_ctl ctl/zx_bootweb_ctl_openwrt
 
 web.inc: ../tools/page.py ../tools/mk_webinc.py ../web/index.html ../web/app.css ../web/core.js ../web/app.js
 	python3 ../tools/mk_webinc.py web.inc
@@ -53,11 +53,11 @@ bootweb-migrate.uImage: bootweb-migrate.bin mkimage_standalone.py
 ctl/zx_bootweb_ctl: ctl/zx_bootweb_ctl.c
 	$(LINUX_CC) -Os -s -static -Wall -Wextra -Werror $< -o $@
 
-ctl/zx_bootweb_ctl_ponwrt: ctl/zx_bootweb_ctl.c
-	$(LINUX_CC) -DPONWRT_FIRMWARE -Os -s -static -Wall -Wextra -Werror $< -o $@
+ctl/zx_bootweb_ctl_openwrt: ctl/zx_bootweb_ctl.c
+	$(LINUX_CC) -DOPENWRT_FIRMWARE -Os -s -static -Wall -Wextra -Werror $< -o $@
 
 clean:
 	rm -f *.o *.elf *.bin web.inc bootweb-g7615.uImage bootweb-migrate.uImage \
-	      ctl/zx_bootweb_ctl ctl/zx_bootweb_ctl_ponwrt
+	      ctl/zx_bootweb_ctl ctl/zx_bootweb_ctl_openwrt
 
 .PHONY: all clean

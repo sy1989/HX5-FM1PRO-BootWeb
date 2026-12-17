@@ -77,7 +77,7 @@ jobs:
           import pathlib, struct, zlib, sys
           dist = pathlib.Path("dist")
           need = ["bootweb-g7615.uImage", "bootweb-migrate.uImage",
-                  "zx_bootweb_ctl", "zx_bootweb_ctl_ponwrt",
+                  "zx_bootweb_ctl", "zx_bootweb_ctl_openwrt",
                   "ZTE-BootWeb-Windows刷机工具.zip", "flasher-linux-cli"]
           missing = [n for n in need if not (dist / n).is_file()]
           if missing:

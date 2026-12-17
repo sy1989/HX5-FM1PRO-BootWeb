@@ -197,9 +197,9 @@ make dist
 - `dist/bootweb-migrate.uImage` —— 迁移版镜像，基址 0x81000000 的 Syzygy o 链兼容版（见上文迁移小节；日常安装用标准版）
 - `dist/ZTE-BootWeb-Windows刷机工具.zip` —— Windows 一键刷机工具完整发布包（已内嵌镜像并自动识别机型）
 - `dist/zx_bootweb_ctl` —— 设备端管理工具（静态链接，同时兼容原厂内核与 OpenWrt）
-- `dist/zx_bootweb_ctl_ponwrt` —— OpenWrt 系统精简版管理工具
+- `dist/zx_bootweb_ctl_openwrt` —— OpenWrt 系统精简版管理工具
 
-> 如需与 OpenWrt 工具链动态链接以进一步减小 `zx_bootweb_ctl_ponwrt` 体积，可在编译时指定 `LINUX_CC`：
+> 如需与 OpenWrt 工具链动态链接以进一步减小 `zx_bootweb_ctl_openwrt` 体积，可在编译时指定 `LINUX_CC`：
 > ```bash
 > make -C bootweb clean all LINUX_CC=/path/to/aarch64-openwrt-linux-musl-gcc
 > ```
