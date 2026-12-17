@@ -42,7 +42,7 @@ bootcmd=mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; bootm 0x8e000
 sv=setenv bootcmd 'mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; bootm 0x8e000000; setenv bootargs; run bootcmd_orig'
 ```
 
-（G7615/F7610 分支用 `0x580000` 版本，由 `cfg->bootcmd_val` 自动生成。通过网页刷好系统后，设备侧切到标准链/委托链时会重新生成含 `bootm 0x8c000000` 的 bootcmd（供 BootWeb 读入的 OpenWrt / 内核 FIT 引导）并同步 sv；委托链在 `bootm 0x8e000000` 前已整区读出内核，`bootm 0x8c000000` 同样有效。）
+（旧 F7610 分支曾用 `0x580000` 版本，已随 ZX279131 支持移除；G7615 由 `cfg->bootcmd_val` 自动生成。通过网页刷好系统后，设备侧切到标准链/委托链时会重新生成含 `bootm 0x8c000000` 的 bootcmd（供 BootWeb 读入的 OpenWrt / 内核 FIT 引导）并同步 sv；委托链在 `bootm 0x8e000000` 前已整区读出内核，`bootm 0x8c000000` 同样有效。）
 
 ## 3. 效果
 

@@ -76,13 +76,13 @@ jobs:
           python3 - <<'PY'
           import pathlib, struct, zlib, sys
           dist = pathlib.Path("dist")
-          need = ["bootweb.uImage", "bootweb-g7615.uImage",
+          need = ["bootweb-g7615.uImage",
                   "zx_bootweb_ctl", "zx_bootweb_ctl_ponwrt",
                   "ZTE-BootWeb-Windows刷机工具.zip", "flasher-linux-cli"]
           missing = [n for n in need if not (dist / n).is_file()]
           if missing:
               sys.exit("缺少产物: " + ", ".join(missing))
-          for name in ("bootweb.uImage", "bootweb-g7615.uImage"):
+          for name in ("bootweb-g7615.uImage",):
               d = (dist / name).read_bytes()
               magic, hcrc, _, size, load, ep, dcrc = struct.unpack(">7I", d[:28])
               ok_hdr = (magic == 0x27051956 and

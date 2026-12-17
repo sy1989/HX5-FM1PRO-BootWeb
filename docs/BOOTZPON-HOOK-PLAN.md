@@ -106,7 +106,7 @@ o=mw.l 0x8c000000 0; nand read 0x8c000000 <kern_start> <kern_len>; nand read 0x8
 - blk14-19(`0x1c0000..0x27ffff`) 全 FF
 - blk20   (`0x280000`) = 原厂 env；blk21-23 = env 坏块备用
 
-bootweb uImage 正好 128 KiB = 1 块。**从 blk14 (`0x1c0000`) 起，apply 时在 blk14→15→16→17→18→19 中选第一个好块写入**（用户 2026-12-17 确认）：起点靠前，后面留 5 块作坏块退化位，比占最末一块稳。选定块的绝对地址写进 `o` 链 `nand read 0x8e000000 <sel> 0x40000`，`<sel>=0x1c0000 + n*0x20000`。仍消掉机型差异（G7615 `0x1100000` / F7610U `0x580000` 不再用），middle 分区(mtd6) 完全释放。
+bootweb uImage 正好 128 KiB = 1 块。**从 blk14 (`0x1c0000`) 起，apply 时在 blk14→15→16→17→18→19 中选第一个好块写入**（用户 2026-12-17 确认）：起点靠前，后面留 5 块作坏块退化位，比占最末一块稳。选定块的绝对地址写进 `o` 链 `nand read 0x8e000000 <sel> 0x40000`，`<sel>=0x1c0000 + n*0x20000`。彻底消掉机型差异，middle 分区(mtd6) 完全释放。
 
 **写入门禁**：`hw.c:is_writable_block()` 现禁止 blk<MTD1_ENV_START_BLK(20)。要写 blk14-19 需和 bootzpon hook 一样开受控例外（只放行当前选中的那一个块，仅安装/自升级路径），写后即关。
 
@@ -135,7 +135,7 @@ o=...               # 引导链，其中的 nand read <start> <len> 与 kstart/k
 | `kern_start/kern_len/kern_read_mode` | **进 env**（`kstart`/`klen`/`kmode`），bootweb `bw_layout_init()` 改用 `zxbw_env_get()` 读，作为内核布局最高优先级来源（原 hw.c:714-752 逻辑照搬，只是换数据源） |
 | `recipe_magic/recipe_crc32` | 删除：env 自带整块 CRC，无需独立标记与校验 |
 | `mac[6]/mac_valid`、`sn[32]` | 不管、不迁移：现有 `zxbw_get_identity()` 已从原厂 `paramtag` + env `ethaddr` 读 |
-| `board` (bits4-6) | 删：`hw_is_hx5_fm1pro()/hw_is_f7610m0()` 有 flash 串 + env `vid=` fallback，非硬依赖 |
+| `board` (bits4-6) | 删：`hw_is_hx5_fm1pro()` 有 flash 串 + env `vid=` fallback，非硬依赖 |
 | `mode`、`reserved0` layout/delegate | 删：单槽固定布局，委托固化进 o 链 |
 | `magic/version/crc32` | 随 state 一起删除：env 自带 CRC |
 

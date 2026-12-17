@@ -21,7 +21,7 @@ def main():
         print(f"Usage: {sys.argv[0]} <in.bin> <out.uImage> <load_addr_hex> [image_name]")
         return 1
     in_path, out_path, addr_s = sys.argv[1], sys.argv[2], sys.argv[3]
-    img_name = sys.argv[4] if len(sys.argv) == 5 else "F7610U BootWeb"
+    img_name = sys.argv[4] if len(sys.argv) == 5 else "G7615 BootWeb"
     addr = int(addr_s, 16)
     data = open(in_path, "rb").read()
     dcrc = zlib.crc32(data) & 0xFFFFFFFF

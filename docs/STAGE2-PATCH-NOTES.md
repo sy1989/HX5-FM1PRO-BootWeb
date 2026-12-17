@@ -103,7 +103,7 @@
 
 - `run_command("bootzpon", 0)` 是 Stage 2 代码里一条普通调用，`run o;bootzpon` 不是额外函数；不需要在 Stage 2 里找空间塞新代码。
 - BootWeb 引导链（`bootweb/ctl/zx_bootweb_ctl.c` 约 262/298 行）示例：`mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; bootm 0x8e000000; setenv bootargs; bootm 0x8c000000; run bootcmd_orig`；BootWeb uImage 为 standalone，load/entry=`0x8f000000`、`ih_size=0x1a230`、128 KiB pad 到 `0x20000`。
-- middle/middleware 分区偏移依布局不同（`hw.c` 表：`middle` `0x1100000/0x600000`、`middleware` `0x580000/0x100000`、`middle` `0x580000/0x100000`）；改 BootWeb 位置（如 +1 MiB）需同步改 ctl 写入与 BootWeb 自身查找逻辑，当前未采用。
+- `middle` 分区偏移 `0x1100000/0x600000`（旧 F7610 布局的 `middleware 0x580000/0x100000` 已随 ZX279131 支持移除）；改 BootWeb 位置（如 +1 MiB）需同步改 ctl 写入与 BootWeb 自身查找逻辑，当前未采用。
 
 ## 7. 下一步
 

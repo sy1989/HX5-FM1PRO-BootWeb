@@ -14,7 +14,6 @@ os.makedirs(SUPPORT, exist_ok=True)
 
 ASSETS = [
     ("zx_recv", os.path.join(HERE, "zx_recv")),
-    ("bootweb.uImage", os.path.join(ROOT, "bootweb", "bootweb.uImage")),
     ("bootweb-g7615.uImage", os.path.join(ROOT, "bootweb", "bootweb-g7615.uImage")),
     ("zx_bootweb_ctl", os.path.join(ROOT, "bootweb", "ctl", "zx_bootweb_ctl")),
 ]

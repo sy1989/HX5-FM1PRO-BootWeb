@@ -39,7 +39,6 @@
 #define IDM_BASE		0x19280000UL
 #define SW_BASE			0x1a000000UL
 
-#ifdef SOC_ZX279132
 /* G7615 GPIOs (buttons/LEDs active-low, phy-rst active-high) */
 #define GPIO_BTN_RESET		26	/* gpio1.10 */
 #define GPIO_BTN_WLAN		1	/* gpio0.1 */
@@ -50,17 +49,6 @@
 #define GPIO_LED_WAN		23	/* gpio1.7 (NET LED) */
 #define GPIO_LED_WLAN		47	/* gpio2.15 */
 #define GPIO_PHY_RST		36	/* gpio2.4 */
-#else
-/* F7610U GPIOs (all active-low) */
-#define GPIO_BTN_RESET		44
-#define GPIO_BTN_WLAN		40
-#define GPIO_BTN_LED		42
-#define GPIO_LED_POWER		52
-#define GPIO_LED_PON		75
-#define GPIO_LED_FAULT		21
-#define GPIO_LED_WAN		51
-#define GPIO_LED_WLAN		49
-#endif
 
 /* SPI-NAND geometry (256 MiB, 2K page, 64 pages/block = 128 KiB) */
 #define NAND_PAGE_SIZE		2048U
@@ -70,7 +58,6 @@
 #define NAND_TOTAL_BLOCKS	2048U
 
 /* Partition boundaries (128 KiB block indices) */
-#ifdef SOC_ZX279132
 #define BOOTWEB_IH_NAME		"G7615 BootWeb"
 #define BOOTWEB_IH_NAME_LEN	13U
 
@@ -116,47 +103,6 @@
 #define ZXBW_LAYOUT_AUTO	0x00U
 #define ZXBW_LAYOUT_OEM		0x02U
 #define ZXBW_LAYOUT_COMPACT	0x04U
-#else
-#define BOOTWEB_IH_NAME		"F7610U BootWeb"
-#define BOOTWEB_IH_NAME_LEN	14U
-
-/* BootWeb self-update window (see ZX279132 branch for rationale). */
-#define BOOTWEB_IMG_START_BLK	14U
-#define BOOTWEB_IMG_END_BLK	19U
-#define BOOTWEB_IMG_NR_BLKS	6U
-#define BOOTWEB_MAX_UIMAGE_SIZE	0x40000U /* 256 KiB now; window holds 768 KiB */
-
-#define MTD1_UBOOT_START_BLK	1U
-#define MTD1_UBOOT_NR_BLKS	7U
-#define MTD1_ENV_START_BLK	6U	/* 0x0c0000 = mtd1 + 0xa0000 */
-#define MTD1_ENV_NR_BLKS	2U	/* block 6 + bad-block spare block 7 */
-
-#define MTD3_PTAG_START_BLK	12U
-#define MTD3_PTAG_NR_BLKS	8U
-
-#define MTD6_MW_START_BLK	44U	/* 0x580000 */
-#define MTD6_MW_NR_BLKS		8U	/* 0x100000 = 1 MiB */
-
-/* 系统刷写写入下限: mtd0 bootrom + mtd1 (u-boot) 末尾 = mtd2 "others" 起点。 */
-#define FLASH_WRITE_FLOOR_OFF	0x00100000U
-#define KERNEL1_START_BLK	52U	/* 0x00680000 */
-#define FIRST_RESTORABLE_MTD_IDX 8U	/* kernel2..end in g_mtd_table_f7610u/f7610m0 */
-
-#define MTD8_K2_START_BLK	436U	/* 0x3680000 */
-#define MTD8_K2_NR_BLKS		384U	/* 0x3000000 = 48 MiB */
-
-#define UBI_PART_START_BLK	436U	/* 0x03680000 */
-#define UBI_PART_NR_BLKS	1612U	/* 0x0c980000 = 201.5 MiB (blocks 436..2047) */
-#define UBI_PART_MAX_BLKS	1612U
-#define BW_LAYOUT_AUTO		0U
-#define BW_LAYOUT_OEM		1U
-#define BW_LAYOUT_COMPACT	2U
-#define BW_LAYOUT_CUSTOM	3U
-#define ZXBW_LAYOUT_MASK	0x06U	/* reserved0 bits1-2 */
-#define ZXBW_LAYOUT_AUTO	0x00U
-#define ZXBW_LAYOUT_OEM		0x02U
-#define ZXBW_LAYOUT_COMPACT	0x04U
-#endif
 /* reserved0 bit3: kernel1 裸 FIT 委托引导。开机 bootweb 只校验 kernel1
  * FIT 头即交回 U-Boot, 由 bootcmd_orig 按内核分区固定长度 nand read 整区
  * 读入再 bootm(bootm 按 FIT 头 totalsize 解析) —— 换内核无需同步 env。
@@ -188,8 +134,6 @@
 #define ZXBW_MODE_BOOTWEB	2U
 #define ZXBW_FLAG_UBI_REBUILT	0x01U
 #define ZXBW_BOARD_MASK		0x70U
-#define ZXBW_BOARD_F7610U	0x10U
-#define ZXBW_BOARD_F7610M0	0x20U
 #define ZXBW_BOARD_G7615	0x30U
 #define ZXBW_BOARD_HX5_FM1PRO	0x40U
 
@@ -349,7 +293,6 @@ void hw_bootweb_img_disallow(void);
  * *state_out=0 original / 1 hooked. Returns 0 ok, -1 error/not-found. */
 int bk_bootzpon_hook(int action, int *state_out);
 const struct mtd_info_entry *get_mtd_table(uint32_t *count);
-int hw_is_f7610m0(void);
 int hw_is_hx5_fm1pro(void);
 const char *hw_get_model_name(void);
 

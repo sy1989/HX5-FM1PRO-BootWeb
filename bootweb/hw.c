@@ -295,7 +295,6 @@ void gpio_init(void)
 	};
 	size_t i;
 
-#ifdef SOC_ZX279132
 	/* Ensure PinMux1 GPIO/RGMII/MDIO pads match G7615/HX5-FM1Pro hardware before touching GPIOs */
 	static const uint32_t pinmux1_init[6] = {
 		0x1e00c8e7U, 0x096d8258U, 0x0007fbffU,
@@ -305,9 +304,6 @@ void gpio_init(void)
 		mmio_w32(PINMUX1_BASE + (i * 4U), pinmux1_init[i]);
 	/* Ensure external/internal PHYs are out of reset */
 	gpio_set_output(GPIO_PHY_RST, 1);
-#else
-	mmio_w32(LSP0CRPM_BASE + 0x40U, mmio_r32(LSP0CRPM_BASE + 0x40U) | 0x1U);
-#endif
 	for (i = 0; i < sizeof(btns) / sizeof(btns[0]); i++) {
 		uint32_t b = btns[i] >> 4;
 		uint32_t m = 1U << (btns[i] & 15U);
@@ -346,7 +342,7 @@ void gpio_set_output(uint32_t pin, int high)
 
 void led_set(uint32_t pin, int on)
 {
-	/* All F7610U LEDs are active-low */
+	/* G7615/HX5-FM1Pro LEDs are active-low */
 	gpio_set_output(pin, on ? 0 : 1);
 }
 
@@ -355,12 +351,7 @@ void soc_reset(void)
 	bprintf("[BootWeb] Rebooting SoC...\n");
 	uart_flush();
 	mdelay(20);
-#ifdef SOC_ZX279132
 	mmio_w32(TOPCRM_BASE + 0x204U, 1U);
-#else
-	mmio_w32(TOPCRM_BASE + 0x04U, 0x103U);
-	mmio_w32(TOPCRM_BASE + 0x48U, 0x1U);
-#endif
 	for (;;)
 		mdelay(100);
 }
@@ -652,11 +643,7 @@ static void layout_apply(uint32_t kern_start, uint32_t ubi_start)
 	g_ubi_start_blk = ubi_start;
 	g_ubi_nr_blks = NAND_TOTAL_BLOCKS - ubi_start;
 	g_kern_nr_blks = ubi_start - kern_start;
-#ifdef SOC_ZX279132
 	g_ubi_min_good = g_ubi_nr_blks - 104U;
-#else
-	g_ubi_min_good = g_ubi_nr_blks - 112U;
-#endif
 }
 
 /* 找第一个连续 ≥8 块 UBI# 的区域起点；没有返回 0。 */
@@ -886,7 +873,6 @@ static int is_writable_block(uint32_t block)
 		return 1;
 	if (block >= g_ubi_start_blk && block < g_ubi_start_blk + g_ubi_nr_blks)
 		return 1;
-#ifdef SOC_ZX279132
 /* HX5/G7615: 还原原厂分区时放开 mtd2..mtd7 (block 24..503:
    others/tags/wlan/usercfg/middle/kernel1)。上界固定为原厂 kernel2 起点(504)，
    不随运行时布局变化——即使紧凑布局把 UBI 放到 280，恢复原厂 kernel1
@@ -896,11 +882,6 @@ static int is_writable_block(uint32_t block)
 	    block >= (MTD1_ENV_START_BLK + MTD1_ENV_NR_BLKS) &&
 	    block < MTD8_K2_START_BLK)
 		return 1;
-#else
-	if (g_allow_mtd_restore_write &&
-	    block >= (hw_is_f7610m0() ? 332U : g_ubi_start_blk))
-		return 1;
-#endif
 	return 0;
 }
 
@@ -959,14 +940,9 @@ int nand_init(uint8_t id_out[4])
 	uint8_t cfg = 0;
 	uint8_t need = 0x10U;
 
-#ifdef SOC_ZX279132
 	/* Enable SPIFC clocks and ensure CS0 is selected (bit 29 = 0) */
 	mmio_w32(LSP0CRPM_BASE + 0x2cU, mmio_r32(LSP0CRPM_BASE + 0x2cU) | 0x13U);
 	mmio_w32(LSP0CRPM_BASE + 0x3cU, mmio_r32(LSP0CRPM_BASE + 0x3cU) & ~0x20000000U);
-#else
-	/* Enable SPIFC wclk & pclk */
-	mmio_w32(LSP0CRPM_BASE + 0x3cU, mmio_r32(LSP0CRPM_BASE + 0x3cU) | 0xc0U);
-#endif
 	udelay(10);
 
 	bw_memset(id_out, 0, 4);
@@ -1297,7 +1273,6 @@ int bk_bootzpon_hook(int action, int *state_out)
 	return 0;
 }
 
-#ifdef SOC_ZX279132
 static const struct mtd_info_entry g_mtd_table_g7615[11] = {
 	{ "u-boot",         0x0000000U, 0x0300000U },
 	{ "others",         0x0300000U, 0x0200000U },
@@ -1324,11 +1299,6 @@ static int buf_contains_str(const void *hay, size_t hay_len, const char *needle)
 		if (bw_memcmp(h + i, needle, nlen) == 0)
 			return 1;
 	}
-	return 0;
-}
-
-int hw_is_f7610m0(void)
-{
 	return 0;
 }
 
@@ -1406,102 +1376,6 @@ const struct mtd_info_entry *get_mtd_table(uint32_t *count)
 		*count = 11U;
 	return g_mtd_table_g7615;
 }
-#else
-static const struct mtd_info_entry g_mtd_table_f7610u[13] = {
-	{ "bootrom",        0x0000000U, 0x0020000U },
-	{ "u-boot",         0x0020000U, 0x00e0000U },
-	{ "others",         0x0100000U, 0x0080000U },
-	{ "parameter-tags", 0x0180000U, 0x0100000U },
-	{ "wlan",           0x0280000U, 0x0100000U },
-	{ "usercfg",        0x0380000U, 0x0200000U },
-	{ "middleware",     0x0580000U, 0x0100000U },
-	{ "kernel1",        0x0680000U, 0x3000000U },
-	{ "kernel2",        0x3680000U, 0x3000000U },
-	{ "framework1",     0x6680000U, 0x1000000U },
-	{ "framework2",     0x7680000U, 0x1000000U },
-	{ "preplugin_data", 0x8680000U, 0x1800000U },
-	{ "plugin_data",    0x9e80000U, 0x6180000U },
-};
-
-static const struct mtd_info_entry g_mtd_table_f7610m0[12] = {
-	{ "bootrom",        0x0000000U, 0x0020000U },
-	{ "u-boot",         0x0020000U, 0x00e0000U },
-	{ "others",         0x0100000U, 0x0080000U },
-	{ "parameter_tags", 0x0180000U, 0x0100000U },
-	{ "wlan",           0x0280000U, 0x0100000U },
-	{ "usercfg",        0x0380000U, 0x0200000U },
-	{ "middle",         0x0580000U, 0x0100000U },
-	{ "kernel1",        0x0680000U, 0x2300000U },
-	{ "kernel2",        0x2980000U, 0x2300000U },
-	{ "osgi1",          0x4c80000U, 0x3900000U },
-	{ "osgi2",          0x8580000U, 0x3900000U },
-	{ "plugin_data",    0xbe80000U, 0x4180000U },
-};
-
-int hw_is_f7610m0(void)
-{
-	static int s_is_m0 = -1;
-	static uint8_t pg[NAND_PAGE_SIZE];
-	struct zxbw_state st;
-	uint32_t blk;
-
-	if (s_is_m0 >= 0)
-		return s_is_m0;
-
-	/* Detect OEM kernel1 partition size in ZTE firmware header at 0x00680000 */
-	for (blk = 52U; blk < 60U; blk++) {
-		if (nand_block_is_bad(blk))
-			continue;
-		if (nand_read_page(blk, 0, pg) == 0 &&
-		    le32_r(pg + 0) == 0x99999999U &&
-		    le32_r(pg + 4) == 0x44444444U &&
-		    le32_r(pg + 8) == 0x55555555U &&
-		    le32_r(pg + 12) == 0xaaaaaaaaU &&
-		    le32_r(pg + 0x160U) == 0x00680000U) {
-			uint32_t k1_sz = le32_r(pg + 0x164U);
-			if (k1_sz == 0x02300000U) {
-				s_is_m0 = 1;
-				return s_is_m0;
-			}
-			if (k1_sz == 0x03000000U) {
-				s_is_m0 = 0;
-				return s_is_m0;
-			}
-		}
-		break;
-	}
-
-	if (zxbw_load_state(&st) == 0 &&
-	    (st.reserved0 & ZXBW_BOARD_MASK) == ZXBW_BOARD_F7610M0) {
-		s_is_m0 = 1;
-	} else {
-		s_is_m0 = 0;
-	}
-	return s_is_m0;
-}
-
-int hw_is_hx5_fm1pro(void)
-{
-	return 0;
-}
-
-const char *hw_get_model_name(void)
-{
-	return hw_is_f7610m0() ? "F7610 / F7610M0 (256MB)" : "F7610U / F4610U (256MB)";
-}
-
-const struct mtd_info_entry *get_mtd_table(uint32_t *count)
-{
-	if (hw_is_f7610m0()) {
-		if (count)
-			*count = 12U;
-		return g_mtd_table_f7610m0;
-	}
-	if (count)
-		*count = 13U;
-	return g_mtd_table_f7610u;
-}
-#endif
 
 int nand_read_mtd_range(uint32_t mtd_idx, uint32_t offset, uint8_t *out, uint32_t len)
 {

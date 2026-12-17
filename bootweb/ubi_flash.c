@@ -329,11 +329,7 @@ void zxbw_get_identity(uint8_t mac[6], char sn[32])
 			bw_memcpy(mac, ptag_mac, 6);
 		} else if (read_uboot_ethaddr(mac) != 0) {
 			mac[0] = 0x02; mac[1] = 0x76;
-#ifdef SOC_ZX279132
 			mac[2] = 0x15;
-#else
-			mac[2] = 0x10;
-#endif
 			mac[3] = 0x00; mac[4] = 0x00; mac[5] = 0x01;
 		}
 	}
@@ -349,11 +345,7 @@ void zxbw_get_identity(uint8_t mac[6], char sn[32])
 		if (ptag_sn[0]) {
 			bw_strlcpy(sn, ptag_sn, 32);
 		} else {
-#ifdef SOC_ZX279132
 			bw_strlcpy(sn, hw_is_hx5_fm1pro() ? "ZTE-HX5-FM1Pro" : "ZTE-G7615", 32);
-#else
-			bw_strlcpy(sn, hw_is_f7610m0() ? "ZTE-F7610M0" : "ZTE-F7610U", 32);
-#endif
 		}
 	}
 }
@@ -765,16 +757,9 @@ static int fdt_next_token(const uint8_t *dtb, uint32_t struct_end, uint32_t stri
 
 static int is_legacy_merged_part(const char *name)
 {
-#ifdef SOC_ZX279132
 	return (bw_strcmp(name, "partition@6700000") == 0 ||
 		bw_strcmp(name, "partition@9900000") == 0 ||
 		bw_strcmp(name, "partition@cb00000") == 0);
-#else
-	return (bw_strcmp(name, "partition@6680000") == 0 ||
-		bw_strcmp(name, "partition@7680000") == 0 ||
-		bw_strcmp(name, "partition@8680000") == 0 ||
-		bw_strcmp(name, "partition@9e80000") == 0);
-#endif
 }
 
 static int patch_inner_dtb_large_ubi(uint8_t *dtb, uint32_t dtb_len)
@@ -815,11 +800,7 @@ static int patch_inner_dtb_large_ubi(uint8_t *dtb, uint32_t dtb_len)
 		if (tok == FDT_BEGIN_NODE) {
 			depth++;
 			if (!in_del) {
-#ifdef SOC_ZX279132
 				if (bw_strcmp(sname, "partition@3f00000") == 0) {
-#else
-				if (bw_strcmp(sname, "partition@3680000") == 0) {
-#endif
 					in_k2 = 1;
 					k2_depth = depth;
 				} else if (is_legacy_merged_part(sname)) {
@@ -832,17 +813,10 @@ static int patch_inner_dtb_large_ubi(uint8_t *dtb, uint32_t dtb_len)
 			    bw_strcmp(sname, "reg") == 0 && plen == 8U) {
 				uint32_t p_addr = be32_r(dtb + pval_off);
 				uint32_t p_size = be32_r(dtb + pval_off + 4U);
-#ifdef SOC_ZX279132
 				if (p_addr == 0x03f00000U && p_size != 0x0c100000U) {
 					be32_w(dtb + pval_off + 4U, 0x0c100000U);
 					modified = 1;
 				}
-#else
-				if (p_addr == 0x03680000U && p_size != 0x0c980000U) {
-					be32_w(dtb + pval_off + 4U, 0x0c980000U);
-					modified = 1;
-				}
-#endif
 			}
 		} else if (tok == FDT_END_NODE) {
 			if (in_del && depth == del_depth) {
@@ -996,8 +970,8 @@ int patch_fit_fdt_large_ubi(uint8_t *fit, uint32_t fit_len)
  *   G7615dianxin/mtd1.bin (电信)       0x8806a8e8  0x8804e5e0  0x8804e5e8  0x88011f48
  *   TELECOM2/mtd1_u-boot.bin          0x8806c008  0x8804e698  0x8804e6a0  0x88011ff0
  * (TELECOM/mtd1.bin is byte-identical to the 电信 entry.)
- * HX5-FM1Pro is a rebadged G7615 (also SOC_ZX279132), so HX5 / 移动 / 电信 /
- * TELECOM2 all compile with SOC_ZX279132 and share bootweb-g7615.uImage --
+ * HX5-FM1Pro is a rebadged G7615, so HX5 / 移动 / 电信 /
+ * TELECOM2 all share bootweb-g7615.uImage --
  * the carrier cannot be told apart at build time. The runtime probe below
  * therefore tries every candidate: relocation offset is recovered from a
  * window around gd by requiring all three pointer fields plus both strings
@@ -1370,11 +1344,7 @@ int mtd8_load_fit_to_ram(uintptr_t dst_addr, uint32_t *out_size)
 	}
 
 	if (patch_fit_fdt_large_ubi(dst, total_sz)) {
-#ifdef SOC_ZX279132
 		bprintf("[BootWeb] Patched legacy kernel FIT FDT for unified 193 MiB UBI\n");
-#else
-		bprintf("[BootWeb] Patched legacy kernel FIT FDT for unified 201.5 MiB UBI\n");
-#endif
 	}
 
 	dcache_clean_range(dst, (total_sz + 4095U) & ~4095U);
@@ -3033,7 +3003,6 @@ int bootweb_self_update(const uint8_t *img, size_t img_len, char *msg_buf, size_
 static uint8_t s_env_buf[NAND_BLOCK_SIZE];
 static uint8_t s_env_new[NAND_BLOCK_SIZE];
 
-#ifdef SOC_ZX279132
 static const char BOOTWEB_BOOTCMD_KV[] =
 	"bootcmd=mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; "
 	"bootm 0x8e000000; setenv bootargs; bootm 0x8c000000; run bootcmd_orig";
@@ -3049,23 +3018,7 @@ static const char *get_oem_bootcmd_fallback(void)
 	       "rootfstype=jffs2 pcie_pme=nomsi vid=55 mem=$(memsize) patch=9ef80000;"
 	       "bootm 0x88000240#conf@132SG;";
 }
-#else
-static const char BOOTWEB_BOOTCMD_KV[] =
-	"bootcmd=mw.l 0x8c000000 0; nand read 0x8e000000 0x580000 0x40000; "
-	"bootm 0x8e000000; setenv bootargs; bootm 0x8c000000; run bootcmd_orig";
 
-static const char *get_oem_bootcmd_fallback(void)
-{
-	if (hw_is_f7610m0()) {
-		return "setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
-		       "rootfstype=jffs2 mem=$(memsize);bootm 0x88000000";
-	}
-	return "setenv bootargs console=ttyAMA0,115200n8 earlyprintk=pl011,0x10d0d000 "
-	       "swiotlb=128 rdinit=/sbin/init mem=$(memsize);bootm 0x88000000";
-}
-#endif
-
-#ifdef SOC_ZX279132
 static int mem_contains(const char *hay, uint32_t hay_len, const char *needle)
 {
 	uint32_t nlen = (uint32_t)bw_strlen(needle);
@@ -3079,7 +3032,6 @@ static int mem_contains(const char *hay, uint32_t hay_len, const char *needle)
 	}
 	return 0;
 }
-#endif
 
 static int env_append_pair(uint8_t *buf, uint32_t *dst_off,
 			   const char *prefix, uint32_t plen,
@@ -3559,7 +3511,6 @@ int oem_k1_is_valid(void)
 	return verify_oem_k1_on_flash();
 }
 
-#ifdef SOC_ZX279132
 static const char *maybe_normalize_g7615_orig(const char *orig_val, uint32_t orig_len,
 					      char *scratch, size_t scratch_sz,
 					      int *normalized)
@@ -3585,7 +3536,6 @@ static const char *maybe_normalize_g7615_orig(const char *orig_val, uint32_t ori
 	}
 	return scratch;
 }
-#endif
 
 /* In the bootzpon scheme bootcmd stays at its OEM value and do_settings() is
  * never reached before `run o`. The live chain is env `o`, written by
@@ -3608,13 +3558,8 @@ static int env_ensure_order_kv(const char *bcmd_kv, uint32_t bcmd_kv_len)
  * 仍落 run bootcmd_orig 兜底。 */
 static int build_delegate_bootcmd(char *buf, size_t sz)
 {
-#ifdef SOC_ZX279132
 	static const char BW_READ[] =
 		"nand read 0x8e000000 0x1100000 0x40000; ";
-#else
-	static const char BW_READ[] =
-		"nand read 0x8e000000 0x580000 0x40000; ";
-#endif
 
 	if (bsnprintf(buf, sz,
 		      "bootcmd=mw.l 0x8c000000 0; "
@@ -3910,10 +3855,8 @@ static int uboot_env_restore_oem(char *msg_buf, size_t msg_sz)
 	int n = 0, i, wrote_bootcmd = 0, npages;
 	const char *orig_val = get_oem_bootcmd_fallback();
 	uint32_t orig_val_len = (uint32_t)bw_strlen(orig_val);
-#ifdef SOC_ZX279132
 	static char norm_orig[512];
 	int orig_norm = 0;
-#endif
 
 	for (env_blk = MTD1_ENV_START_BLK;
 	     env_blk < MTD1_ENV_START_BLK + MTD1_ENV_NR_BLKS; env_blk++) {
@@ -3962,12 +3905,10 @@ static int uboot_env_restore_oem(char *msg_buf, size_t msg_sz)
 		off = end + 1U;
 	}
 
-#ifdef SOC_ZX279132
 	orig_val = maybe_normalize_g7615_orig(orig_val, orig_val_len,
 					      norm_orig, sizeof(norm_orig), &orig_norm);
 	orig_val_len = (uint32_t)bw_strlen(orig_val);
 	(void)orig_norm;
-#endif
 
 	bw_memset(s_env_new, 0xff, NAND_BLOCK_SIZE);
 	dst_off = 4;

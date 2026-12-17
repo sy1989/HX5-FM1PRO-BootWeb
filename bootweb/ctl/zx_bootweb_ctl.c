@@ -19,20 +19,12 @@
 
 #define MTD_PAGE_SIZE		2048U
 #define MTD_BLOCK_SIZE		(128U * 1024U)
-#define MTD1_SIZE_131		0xe0000U
-#define MTD1_ENV_OFF_131	0xa0000U
 #define MTD1_SIZE_132		0x300000U
 #define MTD1_ENV_OFF_132	0x280000U
 #define MTD1_ENV_SIZE		0x20000U
-#define MTD6_SIZE_131		0x100000U
 #define MTD6_SIZE_132		0x600000U
-#define MTD7_SIZE_CU		0x3000000U
-#define MTD7_SIZE_CT		0x2300000U
 #define MTD7_SIZE_G7615		0x2800000U
-#define MTD8_SIZE_CU		0x3000000U
-#define MTD8_SIZE_CT		0x2300000U
 #define MTD8_SIZE_G7615		0x2800000U
-#define MTD8_UNIFIED_SIZE	0x0c980000U
 #define MTD8_UNIFIED_SIZE_G7615	0x0c100000U
 
 #define ZXBW_STATE_MAGIC	0x5742585aU
@@ -41,8 +33,6 @@
 #define ZXBW_MODE_OEM_ONCE	1U
 #define ZXBW_MODE_BOOTWEB	2U
 #define ZXBW_BOARD_MASK		0x70U
-#define ZXBW_BOARD_F7610U	0x10U
-#define ZXBW_BOARD_F7610M0	0x20U
 #define ZXBW_BOARD_G7615	0x30U
 #define ZXBW_BOARD_HX5_FM1PRO	0x40U
 /* kernel read recipe tail (matches bootweb/hw.h) */
@@ -216,20 +206,15 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 {
 	int m1 = -1, m6 = -1, m7 = -1, m8 = -1;
 	uint32_t s1 = 0, s6 = 0, s7 = 0, s8 = 0;
-	int is_middle = 0;
+	int is_hx5;
 
-	if (find_mtd_info("u-boot", &m1, &s1) != 0 ||
-	    (s1 != MTD1_SIZE_131 && s1 != MTD1_SIZE_132)) {
+	if (find_mtd_info("u-boot", &m1, &s1) != 0 || s1 != MTD1_SIZE_132) {
 		fprintf(stderr, "Error: valid 'u-boot' partition not found (sz=0x%x)\n", s1);
 		return -1;
 	}
 
-	if (find_mtd_info("middleware", &m6, &s6) == 0) {
-		is_middle = 0;
-	} else if (find_mtd_info("middle", &m6, &s6) == 0) {
-		is_middle = 1;
-	} else {
-		fprintf(stderr, "Error: MTD partition 'middleware' or 'middle' not found\n");
+	if (find_mtd_info("middle", &m6, &s6) != 0) {
+		fprintf(stderr, "Error: MTD partition 'middle' not found\n");
 		return -1;
 	}
 
@@ -244,72 +229,30 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 	(void)m7;
 
 	memset(cfg, 0, sizeof(*cfg));
-	if (s1 == MTD1_SIZE_132) {
-		int is_hx5;
-		if (s6 != MTD6_SIZE_132 || s7 != MTD7_SIZE_G7615 ||
-		    (s8 != MTD8_SIZE_G7615 && s8 != MTD8_UNIFIED_SIZE_G7615)) {
-			fprintf(stderr,
-				"Error: ZX279132 G7615/HX5-FM1Pro partition size mismatch (s6=0x%x s7=0x%x s8=0x%x)\n",
-				s6, s7, s8);
-			return -1;
-		}
-		is_hx5 = detect_is_hx5_fm1pro(m7);
-		cfg->board_flag = is_hx5 ? ZXBW_BOARD_HX5_FM1PRO : ZXBW_BOARD_G7615;
-		cfg->mtd1_size = MTD1_SIZE_132;
-		cfg->mtd1_env_off = MTD1_ENV_OFF_132;
-		cfg->mtd6_size = MTD6_SIZE_132;
-		cfg->ih_name = "G7615 BootWeb";
-		cfg->o_val =
-			/* Install stage: bootweb only. Kernel read + bootm kernel are
-			 * added later by bootweb itself when OpenWrt is flashed. */
-			"nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000";
-		cfg->oem_bootcmd_fallback = is_hx5 ?
-			"setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
-			"rootfstype=jffs2 pcie_pme=nomsi  vid=155 mem=$(memsize) patch=9ef80000;"
-			"bootm 0x88000240#conf@132SG;" :
-			"setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
-			"rootfstype=jffs2 pcie_pme=nomsi vid=55 mem=$(memsize) patch=9ef80000;"
-			"bootm 0x88000240#conf@132SG;";
-	} else {
-		if (s6 != MTD6_SIZE_131) {
-			fprintf(stderr, "Error: mtd%d size=0x%x mismatch (expected 0x%x)\n",
-				m6, s6, MTD6_SIZE_131);
-			return -1;
-		}
-		if ((s7 != MTD7_SIZE_CU && s7 != MTD7_SIZE_CT) ||
-		    (s8 != MTD8_SIZE_CU && s8 != MTD8_SIZE_CT && s8 != MTD8_UNIFIED_SIZE)) {
-			fprintf(stderr,
-				"Error: ZX279131 kernel partition size mismatch (s7=0x%x s8=0x%x)\n",
-				s7, s8);
-			return -1;
-		}
-		if (is_middle || s7 == MTD7_SIZE_CT || s8 == MTD8_SIZE_CT) {
-			if (s7 != MTD7_SIZE_CT) {
-				fprintf(stderr, "Error: F7610M0 kernel1 size=0x%x mismatch\n", s7);
-				return -1;
-			}
-			cfg->board_flag = ZXBW_BOARD_F7610M0;
-		} else {
-			cfg->board_flag = ZXBW_BOARD_F7610U;
-		}
-		cfg->mtd1_size = MTD1_SIZE_131;
-		cfg->mtd1_env_off = MTD1_ENV_OFF_131;
-		cfg->mtd6_size = MTD6_SIZE_131;
-		cfg->ih_name = "F7610U BootWeb";
-		cfg->o_val =
-			/* Install stage: bootweb only. Kernel read + bootm kernel are
-			 * added later by bootweb itself when OpenWrt is flashed. */
-			"nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000";
-		if (cfg->board_flag == ZXBW_BOARD_F7610M0) {
-			cfg->oem_bootcmd_fallback =
-				"setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
-				"rootfstype=jffs2 mem=$(memsize);bootm 0x88000000";
-		} else {
-			cfg->oem_bootcmd_fallback =
-				"setenv bootargs console=ttyAMA0,115200n8 earlyprintk=pl011,0x10d0d000 "
-				"swiotlb=128 rdinit=/sbin/init mem=$(memsize);bootm 0x88000000";
-		}
+	if (s6 != MTD6_SIZE_132 || s7 != MTD7_SIZE_G7615 ||
+	    (s8 != MTD8_SIZE_G7615 && s8 != MTD8_UNIFIED_SIZE_G7615)) {
+		fprintf(stderr,
+			"Error: ZX279132 G7615/HX5-FM1Pro partition size mismatch (s6=0x%x s7=0x%x s8=0x%x)\n",
+			s6, s7, s8);
+		return -1;
 	}
+	is_hx5 = detect_is_hx5_fm1pro(m7);
+	cfg->board_flag = is_hx5 ? ZXBW_BOARD_HX5_FM1PRO : ZXBW_BOARD_G7615;
+	cfg->mtd1_size = MTD1_SIZE_132;
+	cfg->mtd1_env_off = MTD1_ENV_OFF_132;
+	cfg->mtd6_size = MTD6_SIZE_132;
+	cfg->ih_name = "G7615 BootWeb";
+	cfg->o_val =
+		/* Install stage: bootweb only. Kernel read + bootm kernel are
+		 * added later by bootweb itself when OpenWrt is flashed. */
+		"nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000";
+	cfg->oem_bootcmd_fallback = is_hx5 ?
+		"setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
+		"rootfstype=jffs2 pcie_pme=nomsi  vid=155 mem=$(memsize) patch=9ef80000;"
+		"bootm 0x88000240#conf@132SG;" :
+		"setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
+		"rootfstype=jffs2 pcie_pme=nomsi vid=55 mem=$(memsize) patch=9ef80000;"
+		"bootm 0x88000240#conf@132SG;";
 
 	*mtd1_idx = m1;
 	*mtd6_idx = m6;
@@ -1982,7 +1925,7 @@ int main(int argc, char **argv)
 	if (strcmp(argv[1], "install") == 0) {
 		int apply_hook = 1;
 		if (argc < 3) {
-			fprintf(stderr, "Usage: %s install <bootweb.uImage> [--no-hook]\n", argv[0]);
+			fprintf(stderr, "Usage: %s install <bootweb-g7615.uImage> [--no-hook]\n", argv[0]);
 			return 1;
 		}
 		for (int i = 3; i < argc; i++)
@@ -1994,7 +1937,7 @@ int main(int argc, char **argv)
 
 	if (strcmp(argv[1], "update-bootweb") == 0) {
 		if (argc < 3) {
-			fprintf(stderr, "Usage: %s update-bootweb <bootweb.uImage>\n", argv[0]);
+			fprintf(stderr, "Usage: %s update-bootweb <bootweb-g7615.uImage>\n", argv[0]);
 			return 1;
 		}
 		return cmd_update_bootweb(mtd1_idx, &cfg, argv[2]);
@@ -2002,11 +1945,11 @@ int main(int argc, char **argv)
 
 #ifdef PONWRT_FIRMWARE
 	fprintf(stderr,
-		"Usage: %s {status|state|mode <owrt|bootweb|oem>|owrt|bootweb|oem|env <get [key]|set <key> <value>|list|export-image <file>|import-image <file>>|update-bootweb <bootweb.uImage>}\n",
+		"Usage: %s {status|state|mode <owrt|bootweb|oem>|owrt|bootweb|oem|env <get [key]|set <key> <value>|list|export-image <file>|import-image <file>>|update-bootweb <bootweb-g7615.uImage>}\n",
 		argv[0]);
 #else
 	fprintf(stderr,
-		"Usage: %s {status|state|mode <owrt|bootweb|oem>|install <bootweb.uImage> [--no-hook]|bootzpon-hook <check|apply|revert>|env <get [key]|set <key> <value>|list|export-image <file>|import-image <file>>|update-bootweb <bootweb.uImage>}\n",
+		"Usage: %s {status|state|mode <owrt|bootweb|oem>|install <bootweb-g7615.uImage> [--no-hook]|bootzpon-hook <check|apply|revert>|env <get [key]|set <key> <value>|list|export-image <file>|import-image <file>>|update-bootweb <bootweb-g7615.uImage>}\n",
 		argv[0]);
 #endif
 	return 1;

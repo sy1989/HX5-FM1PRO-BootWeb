@@ -1,6 +1,6 @@
 # ZTE-BootWeb — 网页版 U-Boot 恢复台
 
-**ZTE-BootWeb** 是专为 **`ZX279131`（ZTE F7610 / F7610U / F4610U / F7610M0）** 与 **`ZX279132`（ZTE G7615 / HX5-FM1Pro，注：暂不支持 `ZX279133` G7615V2）** 编写的**免拆机、裸机运行**极简引导器与 Web 恢复控制台（类 Breed / 网页不死 U-Boot 体验），以及配套的 Windows / Linux 自动识别免拆安装工具（256 MiB SPI-NAND）。
+**ZTE-BootWeb** 是专为 **`ZX279132`（ZTE G7615 / HX5-FM1Pro，注：暂不支持 `ZX279133` G7615V2）** 编写的**免拆机、裸机运行**极简引导器与 Web 恢复控制台（类 Breed / 网页不死 U-Boot 体验），以及配套的 Windows / Linux 自动识别免拆安装工具（256 MiB SPI-NAND）。
 
 > 相关固件源码仓库：https://github.com/czghzh/openwrt
 
@@ -11,7 +11,7 @@
 1. **免拆安装、不动原厂引导主体**：BootWeb（约 50 KiB 裸机 uImage）写入 mtd1 空闲块 blk14–19（首个好块起紧凑写入）；仅补丁 mtd1 blk3/blk4 的 bootzpon 命令名槽与两处指针。原厂 RSA 校验链与 `kernel1` 安装时不做任何改动；驱动层物理块写保护仅覆盖 U-Boot 区（bootrom + U-Boot 代码，含坏块窗口外的 mtd1 全部）——系统刷写与分区刷写均只有 mtd1 不可写，其余分区按需写入。
 2. **bootzpon 劫持 + env `o` 引导链**：原厂 Stage 2 每次开机先调用 `bootzpon`，补丁后自动执行 `run o;bootzpon`。安装时 `o` 只启 BootWeb；刷入第三方系统后 BootWeb 按固件类型补全读 kernel 段并记入 env `kstart/klen/kmode`，开机直启内核；`run o` 整链失败自动回落原厂路径。`bootcmd` 全程保持原厂值、不受 `do_settings()` 影响；状态全在 env（自带 CRC），不占 mtd6。
 3. **镜像窗口免坏块操心**：mtd1 blk14–19（768 KiB），当前镜像上限 256 KiB；固定起点 `0x1c0000` 紧凑写入，`nand_read_skip_bad` 读写两侧对称跳坏块，坏块顺延无需任何记录变量。`bootm` 内存地址按机型指纹自动适配（固化 4 组原厂 dump 指纹，未知构建 fail-closed 拒绝），无需按运营商分别编译镜像。
-4. **开箱即用网页恢复台（`http://192.168.1.1/`）**：裸机直接驱动 ZX279131 / ZX279132（G7615 含 2.5G + 3×1G LAN）交换机 / PP DMA / MDIO，网线插任意 LAN 口即连；内置轻量 DHCP 与流式 HTTP/TCP 栈，浏览器直传大固件。两步刷写（先只读探测、页面确认后写入）、UBI 就地增量更新（已有健康 UBI 仅擦写 kernel/rootfs/data 卷映射块）、FIT-FDT 运行时动态修补、全部分区流式备份下载、网页自升级（浏览器端 uImage 预检 + 设备端校验 + 单块授权写入逐页回读）、恢复引导原厂 / 卸载 BootWeb / 自定义运行链（o链）在线编辑。
+4. **开箱即用网页恢复台（`http://192.168.1.1/`）**：裸机直接驱动 ZX279132 网络硬件（G7615 含 2.5G + 3×1G LAN）交换机 / PP DMA / MDIO，网线插任意 LAN 口即连；内置轻量 DHCP 与流式 HTTP/TCP 栈，浏览器直传大固件。两步刷写（先只读探测、页面确认后写入）、UBI 就地增量更新（已有健康 UBI 仅擦写 kernel/rootfs/data 卷映射块）、FIT-FDT 运行时动态修补、全部分区流式备份下载、网页自升级（浏览器端 uImage 预检 + 设备端校验 + 单块授权写入逐页回读）、恢复引导原厂 / 卸载 BootWeb / 自定义运行链（o链）在线编辑。
 5. **配套安装工具**：Linux 安装器 `zx_bootweb_ctl`（`bootzpon-hook {check|apply|revert}`、BootWeb 安装/重装、字节级回读校验）、Windows 一键刷机 GUI / PowerShell 脚本、Telnet 免拆安装脚本、本地 mock 预览后台。
 
 ---
@@ -61,7 +61,7 @@ ZTE-BootWeb/
     ├── flasher_core.c / .h     # 核心安装流程（出站 TCP 推包，规避 Windows 防火墙入站拦截）
     ├── win_main.c              # Windows 原生 Win32 GUI 客户端源码
     ├── linux_cli.c             # Linux 命令行安装客户端源码
-    ├── gen_embed.py            # 将 bootweb.uImage / bootweb-g7615.uImage / zx_bootweb_ctl / zx_recv 打包内嵌为 C 头文件
+    ├── gen_embed.py            # 将 bootweb-g7615.uImage / zx_bootweb_ctl / zx_recv 打包内嵌为 C 头文件
     ├── flash-zte-bootweb.ps1   # Windows 纯 PowerShell 备选安装脚本
     ├── 一键刷机.bat            # Windows 一键启动脚本批处理
     └── 使用说明.txt            # 打包随附的用户中文说明
@@ -130,12 +130,9 @@ python3 bootweb/install_from_telnet.py --host 192.168.1.1
 
 ### 第四步：升级 BootWeb 自身
 
-- **网页端升级（推荐）**：进入 `http://192.168.1.1/`，在 **「更新 BootWeb」** 区域选择新版镜像（`ZX279131` 机型为 `bootweb.uImage`，`ZX279132` `G7615 / HX5-FM1Pro` 机型为 `bootweb-g7615.uImage`，体积均在 `4 KiB ~ 256 KiB` 之间），点击 **「上传并更新 BootWeb」**，提示校验写入成功后点击「立即重启设备」即可进入新版恢复台。
+- **网页端升级（推荐）**：进入 `http://192.168.1.1/`，在 **「更新 BootWeb」** 区域选择新版镜像 `bootweb-g7615.uImage`（体积在 `4 KiB ~ 256 KiB` 之间），点击 **「上传并更新 BootWeb」**，提示校验写入成功后点击「立即重启设备」即可进入新版恢复台。
 - **OpenWrt 命令行升级**：
   ```sh
-  # ZX279131 (F7610 / F7610U / F4610U / F7610M0)
-  zx_bootweb_ctl update-bootweb /tmp/bootweb.uImage
-  # ZX279132 (G7615 / HX5-FM1Pro)
   zx_bootweb_ctl update-bootweb /tmp/bootweb-g7615.uImage
   ```
 
@@ -143,13 +140,13 @@ python3 bootweb/install_from_telnet.py --host 192.168.1.1
 
 ### 第五步：分区备份还原与原厂系统启动 / 卸载
 
-`bootrom`、`u-boot`、配置校准分区及原厂主系统 `kernel1`（`ZX279131` 为 `mtd0 ~ mtd7`；`G7615` 为 `mtd0 ~ mtd6`）始终保持只读保护且未被改动，回原厂无需还原这些分区。
+`bootrom`、`u-boot`、配置校准分区及原厂主系统 `kernel1`（`mtd0 ~ mtd6`）始终保持只读保护且未被改动，回原厂无需还原这些分区。
 
 1. **未刷入 OpenWrt 时自动引导原厂系统**：
    - 若用户尚未刷入 OpenWrt（或已还原原厂分区），后续断电或正常重启设备时 BootWeb 会自动检测到原厂 `kernel1` 有效并直接引导进入原厂系统（通电时按住 WiFi / WPS / LED 键仍可随时回到 BootWeb 恢复台）。
 2. **还原原厂后端分区（可展开/叠合批量上传）**：
    - 若此前已刷入 OpenWrt（原厂后端分区已被整理为 UBI），请在 **「分区还原与原厂系统」** 区域点击展开 **`▶ 展开原厂分区还原列表`**。
-   - 按行逐个选齐被覆盖分区的原厂备份文件（F7610 / F7610M0 为 `mtd8~mtd11`；F7610U / F4610U 为 `mtd8~mtd12`；G7615 网页恢复台对应为 `mtd7~mtd10`）后，点击底部唯一的 **「上传并还原」** 按钮（未选齐时按钮保持禁用），BootWeb 将按顺序直接擦写覆盖原有 UBI 头并逐页校验写回原厂格式（无需预先手动还原 UBI 格式）。
+   - 按行逐个选齐被覆盖分区的原厂备份文件（网页恢复台对应为 `mtd7~mtd10`）后，点击底部唯一的 **「上传并还原」** 按钮（未选齐时按钮保持禁用），BootWeb 将按顺序直接擦写覆盖原有 UBI 头并逐页校验写回原厂格式（无需预先手动还原 UBI 格式）。
 3. **彻底卸载 BootWeb（恢复原厂引导）**：
    - 若原厂后端分区已被 OpenWrt 覆盖，请先按上一步还原原厂分区备份；未刷入 OpenWrt 或已还原原厂分区时，重启设备 BootWeb 检测到原厂 `kernel1` 有效会自动引导进入原厂系统。
    - **「卸载 BootWeb 并恢复原厂引导」**：校验原厂 `kernel1` 头完好后，自动恢复原厂 U-Boot 环境变量（不擦除 `mtd6`），重启后彻底卸载 BootWeb 并回到原厂系统（网页不再提供单次「引导进入原厂系统」按钮）。
@@ -174,9 +171,8 @@ make dist
 ```
 
 构建完成后将在 `dist/` 目录下生成以下文件：
-- `dist/bootweb.uImage` —— `ZX279131`（F7610 / F7610U / F4610U / F7610M0）BootWeb 裸机镜像（可用于网页自升级或命令行更新）
-- `dist/bootweb-g7615.uImage` —— `ZX279132`（G7615 / HX5-FM1Pro）专用 BootWeb 裸机镜像
-- `dist/ZTE-BootWeb-Windows刷机工具.zip` —— Windows 一键刷机工具完整发布包（已内嵌双镜像并自动识别机型）
+- `dist/bootweb-g7615.uImage` —— `ZX279132`（G7615 / HX5-FM1Pro）BootWeb 裸机镜像（可用于网页自升级或命令行更新）
+- `dist/ZTE-BootWeb-Windows刷机工具.zip` —— Windows 一键刷机工具完整发布包（已内嵌镜像并自动识别机型）
 - `dist/zx_bootweb_ctl` —— 设备端管理工具（静态链接，同时兼容原厂内核与 OpenWrt）
 - `dist/zx_bootweb_ctl_ponwrt` —— OpenWrt 系统精简版管理工具
 
@@ -197,27 +193,13 @@ make dist
 | `release_body` | Release 说明文本；留空时优先读 `docs/RELEASE_NOTES.md`，再退回最近一次 tag 以来的 `git log` |
 | `prerelease`（默认关） | 标记为预发布版本 |
 
-流水线会自动安装 aarch64 / mingw-w64 交叉编译器与 Node.js（页面 esbuild 压缩），执行 `make dist`，并校验两个 uImage 的魔数 / 头 CRC / 数据 CRC / 128 KiB 对齐后才继续上传或发布。仅「上传 Artifacts」与「发布 Release」两项由开关控制，编译始终执行。
+流水线会自动安装 aarch64 / mingw-w64 交叉编译器与 Node.js（页面 esbuild 压缩），执行 `make dist`，并校验 uImage 的魔数 / 头 CRC / 数据 CRC / 128 KiB 对齐后才继续上传或发布。仅「上传 Artifacts」与「发布 Release」两项由开关控制，编译始终执行。
 
 ---
 
 ## 技术原理与闪存写保护范围
 
-### 1. `ZX279131`（F7610 / F7610U / F4610U / F7610M0，256 MiB SPI-NAND）
-
-> 注：当前发布重点为 `ZX279132`（G7615 / HX5-FM1Pro）；`ZX279131` 路径未随 bootzpon 方案更新验证，仍按旧布局描述，仅供参考。
-
-| 区域 / 分区 | 偏移范围 | 大小 | BootWeb 权限与用途 |
-| --- | --- | --- | --- |
-| `bootrom` | `0x00000000 .. 0x00020000` | 128 KiB | **严格只读**，硬件擦写函数拒绝访问（F7610U / F4610U 为 `mtd0`，F7610 / F7610M0 原厂为 `mtd13`） |
-| `u-boot` 代码段 (`mtd1`) | `0x00020000 .. 0x000C0000` | 640 KiB | **严格只读**，保留原厂安全引导主体 |
-| `u-boot` 环境变量 (`mtd1+0xA0000`) | `0x000C0000 .. 0x00100000` | 256 KiB | 配置 BootWeb 引导与 `bootcmd_orig`；支持一键恢复原厂 `bootcmd` |
-| `others` / `parameter-tags`(`parameter_tags`) / `wlan` / `usercfg` | `0x00100000 .. 0x00580000` | 4.5 MiB | **严格只读**，仅支持网页备份下载（含 Wi-Fi 校准与 MAC/SN） |
-| `middleware` / `middle` (`mtd6`) | `0x00580000 .. 0x00680000` | 1 MiB | 前 512 KiB 存 `bootweb.uImage`，后 512 KiB 存 `zxbw_state` 启动状态；卸载时不擦除（还原原厂 bootcmd 后不再引导） |
-| `kernel1` (`mtd7`) | F7610U / F4610U: `0x00680000 .. 0x03680000`<br>F7610 / F7610M0: `0x00680000 .. 0x02980000` | 48 MiB / 35 MiB | **严格只读**，支持网页备份下载，保留不触碰 |
-| 统一 OpenWrt UBI 区 | `0x03680000 .. 0x10000000` | 201.5 MiB | F7610U / F4610U（13 分区 `mtd0~mtd12`）与 F7610 / F7610M0（12 分区 `mtd0~mtd11`：`kernel2`/`osgi1`/`osgi2`/`plugin_data`）均支持刷机前逐个下载备份；首次刷入 OpenWrt 时自动整理为单一连续 UBI（自动跳过硬件坏块） |
-
-### 2. `ZX279132`（G7615 / HX5-FM1Pro，256 MiB SPI-NAND）
+### 1. `ZX279132`（G7615 / HX5-FM1Pro，256 MiB SPI-NAND）
 
 | 区域 / 分区 | 偏移范围 | 大小 | BootWeb 权限与用途 |
 | --- | --- | --- | --- |
@@ -228,7 +210,7 @@ make dist
 | `kernel1` (`mtd7`) | `0x01700000 .. 0x03F00000` | 40 MiB | **严格只读**，保留原厂主系统不触碰，支持网页备份下载 |
 | 统一 OpenWrt UBI 区 (`mtd8~mtd11`) | `0x03F00000 .. 0x10000000` | 193 MiB | 刷机前支持逐个下载 `kernel2`/`osgi1`/`osgi2`/`plugin_data` 备份；首次刷入 OpenWrt 时自动整理为单一连续 UBI（自动跳过硬件坏块） |
 
-### 3. 原厂 Stage 2 启动链与方案边界（`bootzpon` 预读 `kernel1`）
+### 2. 原厂 Stage 2 启动链与方案边界（`bootzpon` 预读 `kernel1`）
 
 原厂 Stage 2 开机并不是直接执行 `bootcmd`，而是先 `run_command("bootzpon", 0)`（VA `0x88011724`）。`bootzpon` 命令处理函数 `0x88003b18` → `0x88003a28` → `0x880039c8` 内部先通过 `0x88005170` 读 flash、`0x880053f0` 把 `kernel1` 解析/解密/装载到 `0x88000000`（FIT 位于 `0x88000240`），随后才执行 `do_settings()`（`0x880056c8`）并 `getenv("bootcmd")` → `run_command(bootcmd)`。`bootcmd` 里的 `bootm 0x88000240#conf@132SG` 只是启动已经装好的 FIT，不负责读 `kernel1`；预读/解析失败时 `bootzpon` 直接返回，`bootcmd` 根本不会执行。
 
@@ -242,7 +224,7 @@ make dist
 
 ---
 
-### 4. 内存地址角色说明（看串口日志不再混淆）
+### 3. 内存地址角色说明（看串口日志不再混淆）
 
 `bootm <地址>` 的参数是 **FIT 镜像在内存中的暂存位置**，不是内核运行地址——U-Boot 从该地址解析 FIT、取 kernel 节点的 `load`/`entry`，再把内核搬运/解压到 `load` 处执行。实测 `zte_g7615-cmcc` 固件的 FIT 中 `kernel-1` 的 `load = entry = 0x80200000`。四个易混地址：
 
