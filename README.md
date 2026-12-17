@@ -6,38 +6,13 @@
 
 ---
 
-## 本轮主要更新
+## 核心特性
 
-1. **两步刷写流程（先检测、后写入）**：
-   - 固件「上传」与「写入」拆分为两步：上传后先在设备端只读探测固件（包类型 / 是否含独立 kernel 分区 / 设备树声明的分区布局），页面以高亮行展示识别结果、当前分区布局与本次写入将覆盖的原厂 `mtd` 分区，确认无误后再点「确认写入」。
-   - 引导方式随检测结果联动：固件含独立 kernel 分区时默认「委托 bootcmd」且可改；kernel 位于 UBI 内时锁定「BootWeb 读内存引导」不可选。
-   - **内存引导 bootm 地址按机型自动适配**：HX5-FM1Pro 与移动 / 电信 / TELECOM2 G7615 同为 `SOC_ZX279132`、共用 `bootweb-g7615.uImage`，但各原厂 U-Boot 的 `bootm` 命令表地址不同。BootWeb 从原厂 dump 固化了 4 组地址指纹，运行时逐组比对 gd 附近的重定位偏移，三指针 + 两段字符串全部吻合才跳转（未知构建直接拒绝，fail-closed），无需按运营商分别编译镜像。
-   - **内存地址角色说明（看串口日志不再混淆）**：`bootm <地址>` 的参数是 **FIT 镜像在内存中的暂存位置**，不是内核运行地址——U-Boot 从该地址解析 FIT、取 kernel 节点的 `load`/`entry`，再把内核搬运/解压到 `load` 处执行。实测 `zte_g7615-cmcc` 固件的 FIT 中 `kernel-1` 的 `load = entry = 0x80200000`。四个易混地址：
-
-     | 地址 | 角色 | 来源 |
-     |---|---|---|
-     | `0x8c000000` | nand read 暂存 kernel FIT + `bootm` 参数 | BootWeb `FIT_LOAD_ADDR` |
-     | `0x80200000` | 内核实际 `load`/`entry` | 固件 FIT 写死 |
-     | `0x8f000000` | 原厂 env `bootm 0x8f000000`，也是 BootWeb 链接原点 | 原厂 / `bootweb.ld` |
-     | `0x88000xxx` | 原厂 `bootcmd_orig` 的 `bootm 0x88000xxx#conf@132SG`（do_settings 每次改写） | 原厂 U-Boot |
-
-     `0x8c000000` 是刻意选的空闲区：`FIT_MAX_SIZE = 31 MiB`，`0x8c000000 + 0x1f00000 = 0x8df00000` 正好接上 force-web magic，其上依次是 BootWeb uImage 暂存 `0x8e000000`、BootWeb 运行区 `0x8f000000`、上传缓冲 `0x90000000`、合成 UBI `0x96000000`，互不重叠；内核运行的 `0x80200000`（32 MiB 处）远在其下，也不冲突。原厂的 `0x8f000000` / `0x88000xxx` 只是原厂引导自身 FIT 的位置，与我们的 kernel 读取地址无关。
-2. **委托 bootcmd 引导（独立 kernel 分区机型）**：
-   - 刷写时自动改写 U-Boot `bootcmd`：在启动 BootWeb **之前**插入按内核分区固定长度的 `nand read`（换内核/重刷后每次开机重新读取，无需再改 env），BootWeb 校验通过后直接交回 `bootm` 已预读到内存的内核；委托位持久化在 `zxbw` 状态区。
-   - 启动安全兜底：每次开机只读校验 env 中委托链是否已生效，未生效（刚写入待下次 / 写失败 / 被外部改回）时本次仍由 BootWeb 自己读内核引导；「启动已安装系统」路径同样兜底，两条启动路径均闭环，不会落回异常的原厂 bootcmd。
-   - env 写入时机收敛：仅在刷写确认时写入引导方式相关 env，开机与日常操作只读不写。
-3. **UBI 就地更新（免全量重建）**：
-   - 取消手动「重建 UBI」按钮：首次刷机自动建区；已有健康 UBI（卷表 CRC + 卷名匹配校验通过）时仅擦写 `kernel`/`rootfs`/`data` 卷映射的物理块并清空 `rootfs_data`，二次刷机擦写量远小于全量重建；布局或卷不兼容时自动回退全量重建。
-4. **镜像与网页瘦身**：
-   - 网页资源经 esbuild 压缩（JS/CSS minify）后 gzip 内嵌（56.6 KB → 19 KB，约 33%），HTTP 响应带 `Content-Encoding: gzip`。
-   - `bootweb-g7615.uImage` 以 `0xFF`（NAND 擦除态）补齐至 128 KiB 整数倍，头部记录真实 payload 大小与 CRC，实际本版镜像恰为 128 KiB 整。
-5. **BootWeb 自升级浏览器端预检**：
-   - 选择升级镜像时即在浏览器本地解析 uImage 魔数 / 头 CRC / 数据 CRC / 体积范围，任何一项不通过直接提示原因且禁止上传；设备端原有 8 项校验与试写预检保持不变。
-6. **安装后默认不重启**：图形工具复选框默认不勾选、PowerShell 询问默认 N，安装完成先停在原系统便于检查验证；需要重启进 BootWeb 时勾选/回答 Y 即可（CLI 对应去掉 `--no-reboot`）。不重启时工具会给出手动进入 BootWeb 的指引。
-7. **卸载与初装链收敛**：
-   - 网页移除「引导进入原厂系统（保留 BootWeb）」按钮及 `/api/boot_oem` 路由，侧栏「启动已安装系统」改走 `/api/reboot`；
-   - 卸载「卸载 BootWeb 并恢复原厂引导」新增勾选框选择是否同时还原 bootzpon 劫持（默认勾选，失败不阻塞卸载）；还原原厂 env 时删除 `o`/`boff`/`kstart`/`klen`/`kmode`/`zmode`/`zflags`，**不擦除 mtd6**；
-   - 引导链位于 env `o`，`bootcmd` 全程保持原厂值：安装时 `o` 只启 bootweb，刷入第三方系统后由 bootweb 按内核类型补全读 kernel + bootm kernel；原厂 Stage 2 的 `bootzpon` 被劫持为 `run o;bootzpon`。方案详见 [`docs/BOOTZPON-HOOK-PLAN.md`](docs/BOOTZPON-HOOK-PLAN.md)。
+1. **免拆安装、不动原厂引导主体**：BootWeb（约 50 KiB 裸机 uImage）写入 mtd1 空闲块 blk14–19（首个好块起紧凑写入）；仅补丁 mtd1 blk3/blk4 的 bootzpon 命令名槽与两处指针。原厂 RSA 校验链、`kernel1`、参数/校准/配置分区零改动；内核与闪存驱动内置物理块写保护白名单（引导主体、`others`、`parameter-tags`、`wlan`、`usercfg`、`kernel1` 严格禁止擦写）。
+2. **bootzpon 劫持 + env `o` 引导链**：原厂 Stage 2 每次开机先调用 `bootzpon`，补丁后自动执行 `run o;bootzpon`。安装时 `o` 只启 BootWeb；刷入第三方系统后 BootWeb 按固件类型补全读 kernel 段并记入 env `kstart/klen/kmode`，开机直启内核；`run o` 整链失败自动回落原厂路径。`bootcmd` 全程保持原厂值、不受 `do_settings()` 影响；状态全在 env（自带 CRC），不占 mtd6。
+3. **镜像窗口免坏块操心**：mtd1 blk14–19（768 KiB），当前镜像上限 256 KiB；固定起点 `0x1c0000` 紧凑写入，`nand_read_skip_bad` 读写两侧对称跳坏块，坏块顺延无需任何记录变量。`bootm` 内存地址按机型指纹自动适配（固化 4 组原厂 dump 指纹，未知构建 fail-closed 拒绝），无需按运营商分别编译镜像。
+4. **开箱即用网页恢复台（`http://192.168.1.1/`）**：裸机直接驱动 ZX279131 / ZX279132（G7615 含 2.5G + 3×1G LAN）交换机 / PP DMA / MDIO，网线插任意 LAN 口即连；内置轻量 DHCP 与流式 HTTP/TCP 栈，浏览器直传大固件。两步刷写（先只读探测、页面确认后写入）、UBI 就地增量更新（已有健康 UBI 仅擦写 kernel/rootfs/data 卷映射块）、FIT-FDT 运行时动态修补、全部分区流式备份下载、网页自升级（浏览器端 uImage 预检 + 设备端校验 + 单块授权写入逐页回读）、恢复引导原厂 / 卸载 BootWeb / 自定义运行链（o链）在线编辑。
+5. **配套安装工具**：Linux 安装器 `zx_bootweb_ctl`（`bootzpon-hook {check|apply|revert}`、BootWeb 安装/重装、字节级回读校验）、Windows 一键刷机 GUI / PowerShell 脚本、Telnet 免拆安装脚本、本地 mock 预览后台。
 
 ---
 
@@ -50,23 +25,6 @@
 ### 2. ZTE BootWeb 网页恢复台
 
 ![ZTE BootWeb 恢复台](docs/bootweb-ui.jpg)
-
----
-
-## 核心特性
-
-1. **免拆安装、零变砖写保护**：
-   - 不替换原厂 RSA 校验链中的引导主体，仅将约 `50 KiB` 的裸机 `bootweb.uImage` / `bootweb-g7615.uImage` 写入 `mtd1` 空闲块 blk14–19（首个好块），引导链放 env `o` 变量；劫持 Stage 2 的 `bootzpon` 字符串槽执行 `run o;bootzpon`，`bootcmd` 保持原厂值不受 `do_settings()` 影响。不修改验签区、不使用 `.flags` 护栏。
-   - 内核与闪存驱动内置物理块写保护白名单，严格禁止擦写引导主体、`others`、`parameter-tags`/`parameter_tags`（设备参数）、`wlan`（Wi-Fi 校准）、`usercfg`（原厂配置）与 `kernel1`（原厂主系统）。
-2. **开箱即用网页恢复台（`http://192.168.1.1/`）**：
-   - 裸机直接驱动 **`ZX279131` / `ZX279132`（含 G7615 2.5G + 3×1G LAN）** 交换机 / PP DMA / MDIO（自动清除原厂 U-Boot 对 PHY 设置的掉电标志），网线插入任意 LAN 口即可连接。
-   - 内置轻量 DHCP 服务（自动为电脑下发 `192.168.1.100/24`）及流式 HTTP / TCP 栈，支持浏览器直接上传大容量固件。
-3. **UBI 布局自动整理 + 运行时设备树兼容**：
-   - 首次刷机时自动将原厂拆分的多段后端应用/数据分区整理为完整连续的大 UBI 分区（`ZX279131` 为 **201.5 MiB**，`G7615` 为 **193 MiB**）；已存在健康 UBI 时就地增量更新（仅擦写 kernel/rootfs/data 卷映射块），无需全量重建。
-   - 同时内置 **运行时 FIT-FDT 动态修补**：即使刷入按旧版分区表打包的固件，BootWeb 也会在加载进内存引导时自动修补设备树分区的长度与节点，并重算外层 FIT 哈希（CRC32 + SHA-1）。
-4. **网页自升级与全部分区单独备份**：
-   - 内置 **「更新 BootWeb」** 卡片：上传新版 `bootweb.uImage`（`G7615` 对应 `bootweb-g7615.uImage`）时自动执行 8 项安全校验（体积范围、Legacy `uImage` 魔数、头/数据 CRC32、加载/入口地址 `0x8f000000`、ARM64 Standalone 类型与镜像标识），仅刷写恢复引导块并保留状态分区，支持一键重启直接体验新版。
-   - 内置全部分区单独流式打包下载（含引导/校准分区与原厂系统/插件分区：`ZX279131` 为 `mtd0`~`mtd12`，`G7615` 为 `mtd1`~`mtd11`），首次刷机及「重建 UBI」前可随时逐个下载保存本地备份。
 
 ---
 
@@ -119,7 +77,7 @@ ZTE-BootWeb/
 1. 网线连接电脑与设备任意 LAN 口（电脑网卡设为自动获取 IP，或手动配置 `192.168.1.100/24`）。
 2. 开启设备原厂 Telnet（默认地址 `192.168.1.1:23`，默认账号 `root`，密码 `Zte521`）。
 
-> 本工具仅将 BootWeb 写入空闲 `mtd6` 并设置保护性 U-Boot 启动项，不刷写大固件，保留底层启动保护。
+> 本工具仅将 BootWeb 写入 mtd1 空闲块 blk14–19（首个好块起紧凑写入）并打 bootzpon 名槽补丁，不刷写大固件，保留底层启动保护。
 
 #### 方式 A：Windows 一键刷机工具（推荐）
 
@@ -247,6 +205,8 @@ make dist
 
 ### 1. `ZX279131`（F7610 / F7610U / F4610U / F7610M0，256 MiB SPI-NAND）
 
+> 注：当前发布重点为 `ZX279132`（G7615 / HX5-FM1Pro）；`ZX279131` 路径未随 bootzpon 方案更新验证，仍按旧布局描述，仅供参考。
+
 | 区域 / 分区 | 偏移范围 | 大小 | BootWeb 权限与用途 |
 | --- | --- | --- | --- |
 | `bootrom` | `0x00000000 .. 0x00020000` | 128 KiB | **严格只读**，硬件擦写函数拒绝访问（F7610U / F4610U 为 `mtd0`，F7610 / F7610M0 原厂为 `mtd13`） |
@@ -261,10 +221,10 @@ make dist
 
 | 区域 / 分区 | 偏移范围 | 大小 | BootWeb 权限与用途 |
 | --- | --- | --- | --- |
-| `u-boot` 代码与补丁段 (`mtd1`) | `0x00000000 .. 0x00280000` | 2.5 MiB | **严格只读**，保留原厂安全引导主体与内核补丁模块 |
-| `u-boot` 环境变量 (`mtd1+0x280000`) | `0x00280000 .. 0x00300000` | 512 KiB | 含坏块备块；配置 BootWeb 引导与 `bootcmd_orig`；支持一键恢复原厂 `bootcmd` |
+| `u-boot` 代码与补丁段 (`mtd1`) | `0x00000000 .. 0x00280000` | 2.5 MiB | 整体只读保护，仅两处例外：blk3/blk4 bootzpon 名槽与指针补丁（严格上下文定位 + 整块回读校验）；blk14–19 为 BootWeb 镜像窗口（单块临时授权写入） |
+| `u-boot` 环境变量 (`mtd1+0x280000`) | `0x00280000 .. 0x00300000` | 512 KiB | 含坏块备块；存放 `o/kstart/klen/kmode/zmode/zflags` 引导状态，`bootcmd` 保持原厂值 |
 | `others` / `parameter_tags` / `wlan` / `usercfg` (`mtd2~mtd5`) | `0x00300000 .. 0x01100000` | 14 MiB | **严格只读**，仅支持网页备份下载（含 Wi-Fi 校准与 MAC/SN） |
-| `middle` (`mtd6`) | `0x01100000 .. 0x01700000` | 6 MiB | 存放 `bootweb-g7615.uImage` 与 `zxbw_state` 启动状态；卸载时不擦除（还原原厂 bootcmd 后不再引导） |
+| `middle` (`mtd6`) | `0x01100000 .. 0x01700000` | 6 MiB | 当前方案**不再使用**（BootWeb 在 mtd1 blk14–19、状态在 env），保持原样不触碰 |
 | `kernel1` (`mtd7`) | `0x01700000 .. 0x03F00000` | 40 MiB | **严格只读**，保留原厂主系统不触碰，支持网页备份下载 |
 | 统一 OpenWrt UBI 区 (`mtd8~mtd11`) | `0x03F00000 .. 0x10000000` | 193 MiB | 刷机前支持逐个下载 `kernel2`/`osgi1`/`osgi2`/`plugin_data` 备份；首次刷入 OpenWrt 时自动整理为单一连续 UBI（自动跳过硬件坏块） |
 
@@ -279,6 +239,21 @@ make dist
 - **可以**：原厂后端分区（如 mtd9 ~ mtd11）被 UBI 覆盖时，BootWeb 仍能自己从 mtd8+ UBI kernel 卷读 OpenWrt 内核并启动（原厂系统此时不完整，回原厂需先刷回原厂分区备份）。
 
 详细反汇编流程、格式字段与逐项边界见 [`docs/BOOT-FLOW-AND-SCOPE.md`](docs/BOOT-FLOW-AND-SCOPE.md)。
+
+---
+
+### 4. 内存地址角色说明（看串口日志不再混淆）
+
+`bootm <地址>` 的参数是 **FIT 镜像在内存中的暂存位置**，不是内核运行地址——U-Boot 从该地址解析 FIT、取 kernel 节点的 `load`/`entry`，再把内核搬运/解压到 `load` 处执行。实测 `zte_g7615-cmcc` 固件的 FIT 中 `kernel-1` 的 `load = entry = 0x80200000`。四个易混地址：
+
+| 地址 | 角色 | 来源 |
+|---|---|---|
+| `0x8c000000` | nand read 暂存 kernel FIT + `bootm` 参数 | BootWeb `FIT_LOAD_ADDR` |
+| `0x80200000` | 内核实际 `load`/`entry` | 固件 FIT 写死 |
+| `0x8f000000` | 原厂 env `bootm 0x8f000000`，也是 BootWeb 链接原点 | 原厂 / `bootweb.ld` |
+| `0x88000xxx` | 原厂 `bootcmd_orig` 的 `bootm 0x88000xxx#conf@132SG`（do_settings 每次改写） | 原厂 U-Boot |
+
+`0x8c000000` 是刻意选的空闲区：`FIT_MAX_SIZE = 31 MiB`，`0x8c000000 + 0x1f00000 = 0x8df00000` 正好接上 force-web magic，其上依次是 BootWeb uImage 暂存 `0x8e000000`、BootWeb 运行区 `0x8f000000`、上传缓冲 `0x90000000`、合成 UBI `0x96000000`，互不重叠；内核运行的 `0x80200000`（32 MiB 处）远在其下，也不冲突。原厂的 `0x8f000000` / `0x88000xxx` 只是原厂引导自身 FIT 的位置，与我们的 kernel 读取地址无关。
 
 ---
 
