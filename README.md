@@ -24,7 +24,7 @@
 
 ### 2. ZTE BootWeb 网页恢复台
 
-![ZTE BootWeb 恢复台](docs/bootweb-ui.jpg)
+![ZTE BootWeb 恢复台](docs/bootweb-ui.png)
 
 ---
 
@@ -34,7 +34,7 @@
 ZTE-BootWeb/
 ├── Makefile                    # 顶层一键构建与打包入口
 ├── docs/
-│   ├── bootweb-ui.jpg          # ZTE BootWeb 网页恢复台实拍截图
+│   ├── bootweb-ui.png          # ZTE BootWeb 网页恢复台界面截图（本地模拟后台预览）
 │   └── windows-flasher-ui.png  # Windows 一键刷机工具界面截图
 ├── web/                        # 恢复台单页界面源码（构建时经 esbuild 压缩 + gzip 内嵌）
 │   ├── index.html / app.css
@@ -140,13 +140,13 @@ python3 bootweb/install_from_telnet.py --host 192.168.1.1
 
 ### 第五步：分区备份还原与原厂系统启动 / 卸载
 
-`bootrom`、`u-boot`、配置校准分区及原厂主系统 `kernel1`（`mtd0 ~ mtd6`）始终保持只读保护且未被改动，回原厂无需还原这些分区。
+`bootrom`、`u-boot`、配置校准分区及原厂主系统 `kernel1`（`mtd0 ~ mtd7`）始终保持只读保护且未被改动，回原厂无需还原这些分区。
 
 1. **未刷入 OpenWrt 时自动引导原厂系统**：
    - 若用户尚未刷入 OpenWrt（或已还原原厂分区），后续断电或正常重启设备时 BootWeb 会自动检测到原厂 `kernel1` 有效并直接引导进入原厂系统（通电时按住 WiFi / WPS / LED 键仍可随时回到 BootWeb 恢复台）。
 2. **还原原厂后端分区（可展开/叠合批量上传）**：
    - 若此前已刷入 OpenWrt（原厂后端分区已被整理为 UBI），请在 **「分区还原与原厂系统」** 区域点击展开 **`▶ 展开原厂分区还原列表`**。
-   - 按行逐个选齐被覆盖分区的原厂备份文件（网页恢复台对应为 `mtd7~mtd10`）后，点击底部唯一的 **「上传并还原」** 按钮（未选齐时按钮保持禁用），BootWeb 将按顺序直接擦写覆盖原有 UBI 头并逐页校验写回原厂格式（无需预先手动还原 UBI 格式）。
+   - 按行逐个选齐被覆盖分区的原厂备份文件（网页恢复台对应为 `mtd8~mtd11`）后，点击底部唯一的 **「上传并还原」** 按钮（未选齐时按钮保持禁用），BootWeb 将按顺序直接擦写覆盖原有 UBI 头并逐页校验写回原厂格式（无需预先手动还原 UBI 格式）。
 3. **彻底卸载 BootWeb（恢复原厂引导）**：
    - 若原厂后端分区已被 OpenWrt 覆盖，请先按上一步还原原厂分区备份；未刷入 OpenWrt 或已还原原厂分区时，重启设备 BootWeb 检测到原厂 `kernel1` 有效会自动引导进入原厂系统。
    - **「卸载 BootWeb 并恢复原厂引导」**：校验原厂 `kernel1` 头完好后，自动恢复原厂 U-Boot 环境变量（不擦除 `mtd6`），重启后彻底卸载 BootWeb 并回到原厂系统（网页不再提供单次「引导进入原厂系统」按钮）。

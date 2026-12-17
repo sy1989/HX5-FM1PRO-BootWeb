@@ -1,6 +1,6 @@
 /* 本地模拟后台：仅用于浏览器预览 BootWeb 页面 UI，不写任何设备。
  * 用法：node web/mock-server.js  然后浏览器打开 http://localhost:8123
- * 页面加载后自动切到「分区刷写」视图，方便查看右上角两个新按钮。 */
+ * 加 ?view=parts 自动切到「分区刷写」视图，方便查看右上角三个新按钮。 */
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -151,7 +151,8 @@ function handleApi(req, res, u, p) {
 const INJECT = [
   '<script>',
   'document.title="设备恢复（模拟后台预览）";',
-  'setTimeout(function(){try{if($("vParts"))switchView("vParts");',
+  'var vpParts=location.search.indexOf("view=parts")>=0;',
+  'setTimeout(function(){try{if(vpParts&&$("vParts"))switchView("vParts");',
   'logLine("[模拟后台] 已连接：这是静态预览，所有写入按钮只演示 UI，不会真正擦写设备。");',
   '}catch(e){}},150);',
   '</script>',
