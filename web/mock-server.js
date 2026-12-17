@@ -17,35 +17,53 @@ const MIME = {
 
 const BOOTCMD = 'nand read 0x89200000 0x1700000 0x280000; bootm 0x89200000';
 let O_CHAIN = 'nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000';
+/* 分区布局模拟: 'auto' 按 ?model 决定, 'std'/'telecom' 手动覆盖(仅内存)。 */
+let PT_MANUAL = 'auto';
 
 /* ?model=telecom 模拟电信 vid=91 的分区布局, 便于核对网页分区卡片渲染。
  * (在 /api/info 请求处理处按 query 动态选择, 见下方 server 回调用途。) */
 const PARTS_STD = [
-  { idx: 0,  name: 'u-boot',         size: 3145728 },
-  { idx: 1,  name: 'others',         size: 2097152 },
-  { idx: 2,  name: 'parameter tags', size: 2097152 },
-  { idx: 3,  name: 'wlan',           size: 2097152 },
-  { idx: 4,  name: 'usercfg',        size: 8388608 },
-  { idx: 5,  name: 'middle',         size: 6291456 },
-  { idx: 6,  name: 'kernel1',        size: 41943040 },
-  { idx: 7,  name: 'kernel2',        size: 41943040 },
-  { idx: 8,  name: 'osgi1',          size: 52428800 },
-  { idx: 9,  name: 'osgi2',          size: 52428800 },
-  { idx: 10, name: 'plugin_data',    size: 55662720 },
+  { idx: 0,  name: 'u-boot',         size: 3145728,  off: 0x0000000 },
+  { idx: 1,  name: 'others',         size: 2097152,  off: 0x0300000 },
+  { idx: 2,  name: 'parameter tags', size: 2097152,  off: 0x0500000 },
+  { idx: 3,  name: 'wlan',           size: 2097152,  off: 0x0700000 },
+  { idx: 4,  name: 'usercfg',        size: 8388608,  off: 0x0900000 },
+  { idx: 5,  name: 'middle',         size: 6291456,  off: 0x1100000 },
+  { idx: 6,  name: 'kernel1',        size: 41943040, off: 0x1700000 },
+  { idx: 7,  name: 'kernel2',        size: 41943040, off: 0x3f00000 },
+  { idx: 8,  name: 'osgi1',          size: 52428800, off: 0x6700000 },
+  { idx: 9,  name: 'osgi2',          size: 52428800, off: 0x9900000 },
+  { idx: 10, name: 'plugin_data',    size: 55662720, off: 0xcb00000 },
 ];
 /* 电信 vid=91: framework/framework1/dbus 在前, kernel1=mtd9 48M, kernel2=mtd10 48M */
+/* mtd 号序≠地址序：mtd5 framework@0x7700000 在地址上排在 mtd8 dbus@0x1500000 之后。
+   off 用于网页按物理地址升序显示, idx 仍是真实 mtd 索引供 ?mtd= 备份/刷写。 */
 const PARTS_TELECOM = [
-  { idx: 0,  name: 'u-boot',         size: 3145728 },
-  { idx: 1,  name: 'others',         size: 2097152 },
-  { idx: 2,  name: 'parameter tags', size: 4194304 },
-  { idx: 3,  name: 'wlan',           size: 4194304 },
-  { idx: 4,  name: 'usercfg',        size: 8388608 },
-  { idx: 5,  name: 'framework',      size: 16777216 },
-  { idx: 6,  name: 'framework1',     size: 16777216 },
-  { idx: 7,  name: 'dbus',           size: 2097152 },
-  { idx: 8,  name: 'kernel1',        size: 50331648 },
-  { idx: 9,  name: 'kernel2',        size: 50331648 },
-  { idx: 10, name: 'plugin_data',    size: 109051904 },
+  { idx: 0,  name: 'u-boot',         size: 3145728,  off: 0x0000000 },
+  { idx: 1,  name: 'others',         size: 2097152,  off: 0x0300000 },
+  { idx: 2,  name: 'parameter tags', size: 4194304,  off: 0x0500000 },
+  { idx: 3,  name: 'wlan',           size: 4194304,  off: 0x0900000 },
+  { idx: 4,  name: 'usercfg',        size: 8388608,  off: 0x0d00000 },
+  { idx: 5,  name: 'framework',      size: 16777216, off: 0x7700000 },
+  { idx: 6,  name: 'framework1',     size: 16777216, off: 0x8700000 },
+  { idx: 7,  name: 'dbus',           size: 2097152,  off: 0x1500000 },
+  { idx: 8,  name: 'kernel1',        size: 50331648, off: 0x1700000 },
+  { idx: 9,  name: 'kernel2',        size: 50331648, off: 0x4700000 },
+  { idx: 10, name: 'plugin_data',    size: 109051904, off: 0x9700000 },
+];
+/* 联通 vid=141 (产品串 ZXHN G7610): mtd 号序=地址序, 内核 48M, 11 分区 */
+const PARTS_UNICOM = [
+  { idx: 0,  name: 'u-boot',         size: 3145728,  off: 0x0000000 },
+  { idx: 1,  name: 'others',         size: 2097152,  off: 0x0300000 },
+  { idx: 2,  name: 'parameter tags', size: 2097152,  off: 0x0500000 },
+  { idx: 3,  name: 'wlan',           size: 2097152,  off: 0x0700000 },
+  { idx: 4,  name: 'usercfg',        size: 8388608,  off: 0x0900000 },
+  { idx: 5,  name: 'middle',         size: 6291456,  off: 0x1100000 },
+  { idx: 6,  name: 'kernel1',        size: 50331648, off: 0x1700000 },
+  { idx: 7,  name: 'kernel2',        size: 50331648, off: 0x4700000 },
+  { idx: 8,  name: 'framework',      size: 16777216, off: 0x7700000 },
+  { idx: 9,  name: 'framework1',     size: 16777216, off: 0x8700000 },
+  { idx: 10, name: 'plugin_data',    size: 109051904, off: 0x9700000 },
 ];
 const info = {
   model: 'HX5-FM1Pro',
@@ -122,14 +140,35 @@ function send(res, code, type, body) {
 function json(res, obj) { send(res, 200, 'application/json; charset=utf-8', JSON.stringify(obj)); }
 function text(res, s) { send(res, 200, 'text/plain; charset=utf-8', s); }
 
+function mockEffLayout(u) {
+  if (PT_MANUAL !== 'auto') return PT_MANUAL;
+  const m = u.searchParams && u.searchParams.get('model');
+  if (m === 'telecom') return 'telecom';
+  if (m === 'unicom') return 'unicom';
+  return 'std';
+}
 function handleApi(req, res, u, p) {
   const m = req.method;
   if (m === 'GET' && p === '/api/info') {
-    const tele = u.searchParams && u.searchParams.get('model') === 'telecom';
+    const lay = mockEffLayout(u);
+    const parts = lay === 'telecom' ? PARTS_TELECOM : (lay === 'unicom' ? PARTS_UNICOM : PARTS_STD);
     return json(res, Object.assign({}, info, {
-      model: tele ? 'G7615 电信版' : info.model,
-      parts: tele ? PARTS_TELECOM : PARTS_STD,
+      model: lay === 'telecom' ? 'G7615 电信版' : (lay === 'unicom' ? 'G7615 联通版' : info.model),
+      parts: parts,
+      pt_layout: lay,
+      pt_vid: lay === 'telecom' ? 91 : (lay === 'unicom' ? 141 : 155),
+      pt_manual: PT_MANUAL !== 'auto',
     }));
+  }
+  if (m === 'POST' && p === '/api/ptable') {
+    const v = u.searchParams && u.searchParams.get('set');
+    if (v !== 'auto' && v !== 'std' && v !== 'telecom' && v !== 'unicom')
+      return json(res, { ok: false, msg: '无效的分区布局参数' });
+    PT_MANUAL = v;
+    const lay = (v === 'auto') ? mockEffLayout(u) : v;
+    return json(res, { ok: true, pt_layout: lay,
+      pt_vid: lay === 'telecom' ? 91 : (lay === 'unicom' ? 141 : 155), pt_manual: v !== 'auto',
+      msg: '[模拟] 分区布局已切换（仅内存预览）' });
   }
   if (m === 'GET' && p === '/api/layout') return json(res, layout);
   if (m === 'GET' && p === '/api/state') return json(res, state);

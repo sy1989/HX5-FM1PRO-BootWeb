@@ -608,13 +608,79 @@ void nand_set_restore_unlock(int allow)
 	g_allow_mtd_restore_write = allow ? 1 : 0;
 }
 
-/* ---------- 原厂分区布局按 vid 识别 ----------
+/* ---------- 原厂分区布局按 vid + 产品串识别 ----------
  * 同一颗 ZX279132 的运营商版本分区表不同。以 U-Boot env 的 bootcmd 里
- * "vid=NNN" 为判据(155=HX5移动, 141=移动G7615 均为标准 11 分区表,
- * 91=电信 P1N50 为 13 项布局), 因为 bootcmd 保持原厂值、刷系统不改 env。
+ * "vid=NNN" 为首判据(155=HX5, 91=电信, 141=移动/标准);
+ * vid=141 里混有兩種机型, 再读 kernel1/kernel2 ZTE 包头 +0x180 的产品串:
+ *   "ZXHN G7610" -> 联通 G7615 布局(48MiB 内核, 11 分区)
+ *   (G7610 是 ZTE 通用产品串代号, 非机型名; 电信版包头也是它)
+ *   "ZXHN G761x" -> 标准布局(40MiB 内核)
+ * 读不到(第三方内核覆盖)按标准兜底, 可在网页右上角手动切联通。
  * vid 缓存, 首次使用时探测; 无法识别按标准布局(向后兼容)。 */
-static int s_part_layout = -1;	/* -1=未探测, BW_PT_STD/BW_PT_TELECOM */
+static int s_part_layout = -1;	/* -1=未探测, BW_PT_STD/BW_PT_TELECOM/BW_PT_UNICOM */
 static uint32_t s_part_vid;
+/* 分区刷写页手动覆盖: -1=按 vid 自动, 否则 BW_PT_STD/BW_PT_TELECOM/BW_PT_UNICOM。
+ * 仅内存态, 重启后清空回到自动识别; 让用户在识别不准时人工指定表。 */
+static int s_part_layout_manual = -1;
+
+static int buf_contains_str(const void *hay, size_t hay_len, const char *needle)
+{
+	const uint8_t *h = (const uint8_t *)hay;
+	size_t nlen = bw_strlen(needle);
+	size_t i;
+
+	if (nlen == 0U || hay_len < nlen)
+		return 0;
+	for (i = 0; i <= hay_len - nlen; i++) {
+		if (bw_memcmp(h + i, needle, nlen) == 0)
+			return 1;
+	}
+	return 0;
+}
+
+/* vid=141 时区分联通版与标准 G7615(产品串 G7610 vs G761x): 读 kernel1 的 ZTE 头
+ * +0x180 产品串; kernel1 被第三方覆盖时回退扫 kernel2 的两个候选起点
+ * (标准 504 / 48M 布局 568)。返回 1=联通, 0=标准/未识别。 */
+static int unicom_probe_product(void)
+{
+	static uint8_t pg[NAND_PAGE_SIZE];
+	static const uint32_t probe_blks[3] = {
+		KERNEL1_START_BLK,	/* 184: kernel1 起点 */
+		568U,			/* 48M 布局 kernel2 起点 */
+		MTD8_K2_START_BLK,	/* 504: 标准 kernel2 起点 */
+	};
+	uint32_t i;
+
+	for (i = 0U; i < 3U; i++) {
+		uint32_t blk = probe_blks[i];
+		if (nand_block_is_bad(blk))
+			continue;
+		if (nand_read_page(blk, 0, pg) != 0)
+			continue;
+		if (le32_r(pg + 0) != 0x99999999U ||
+		    le32_r(pg + 4) != 0x44444444U ||
+		    le32_r(pg + 8) != 0x55555555U ||
+		    le32_r(pg + 12) != 0xaaaaaaaaU)
+			continue;
+		if (buf_contains_str(pg + 0x180U, 0x40U, "G7610"))
+			return 1;
+		if (buf_contains_str(pg + 0x180U, 0x40U, "G761"))
+			return 0;
+	}
+	return 0;
+}
+
+void hw_set_part_layout_manual(int layout)
+{
+	s_part_layout_manual = (layout == (int)BW_PT_TELECOM ||
+				layout == (int)BW_PT_UNICOM ||
+				layout == (int)BW_PT_STD) ? layout : -1;
+}
+
+int hw_get_part_layout_manual(void)
+{
+	return s_part_layout_manual;
+}
 
 uint32_t hw_partition_vid(void)
 {
@@ -640,6 +706,8 @@ uint32_t hw_partition_vid(void)
 			s_part_vid = v;
 			if (v == BW_VID_TELECOM)
 				s_part_layout = BW_PT_TELECOM;
+			else if (v == BW_VID_CMCC && unicom_probe_product())
+				s_part_layout = BW_PT_UNICOM;
 			return v;
 		}
 		p++;
@@ -649,26 +717,42 @@ uint32_t hw_partition_vid(void)
 
 int hw_is_telecom_layout(void)
 {
+	/* 手动覆盖优先(分区刷写页右上角切换); 否则按 vid 自动识别。 */
+	if (s_part_layout_manual >= 0)
+		return s_part_layout_manual == (int)BW_PT_TELECOM;
 	(void)hw_partition_vid();
 	return s_part_layout == BW_PT_TELECOM;
 }
 
+int hw_is_unicom_layout(void)
+{
+	if (s_part_layout_manual >= 0)
+		return s_part_layout_manual == (int)BW_PT_UNICOM;
+	(void)hw_partition_vid();
+	return s_part_layout == BW_PT_UNICOM;
+}
+
+static int hw_is_48m_kernel_layout(void)
+{
+	return hw_is_telecom_layout() || hw_is_unicom_layout();
+}
+
 uint32_t hw_oem_kernel1_blk(void)
 {
-	/* 两版 kernel1 都从 blk184 (0x1700000) 起 */
+	/* 各版 kernel1 都从 blk184 (0x1700000) 起 */
 	return KERNEL1_START_BLK;
 }
 
 uint32_t hw_oem_kernel1_nr_blks(void)
 {
-	/* 标准 mtd7 kernel1 40MiB=320块; 电信 mtd9 kernel1 48MiB=384块 */
-	return hw_is_telecom_layout() ? 384U : (MTD8_K2_START_BLK - KERNEL1_START_BLK);
+	/* 标准 mtd7 kernel1 40MiB=320块; 电信/联通 48MiB=384块 */
+	return hw_is_48m_kernel_layout() ? 384U : (MTD8_K2_START_BLK - KERNEL1_START_BLK);
 }
 
 uint32_t hw_oem_kernel2_blk(void)
 {
-	/* 标准 kernel2=mtd8@blk504; 电信 kernel2=mtd10@0x4700000=blk568 */
-	return hw_is_telecom_layout() ? 568U : MTD8_K2_START_BLK;
+	/* 标准 kernel2=mtd8@blk504; 电信 mtd10 / 联通 mtd8 @0x4700000=blk568 */
+	return hw_is_48m_kernel_layout() ? 568U : MTD8_K2_START_BLK;
 }
 
 /* OEM 默认 UBI 起点: 标准 blk504 / 电信 blk568 (kernel2 起点)。
@@ -912,7 +996,7 @@ void bw_layout_set(uint32_t kern_start, uint32_t ubi_start)
 
 /* kernel1 裸 FIT 委托引导 (reserved0 bit3)。语义: 设置/刷写时由
  * ubi_flash.c 的 uboot_env_apply_boot_mode() 置位并把 env bootcmd 切为
- * 委托式(bootm 0x8c000000 前插入按内核分区固定长度的整区 nand read)。
+ * 委托式(bootm 0x88000000 前插入按内核分区固定长度的整区 nand read)。
  * 开机 bootweb 仍在最前面运行, 检测到位且 kernel1 FIT 头有效时不读内存
  * 加载, 直接 return —— 由 bootcmd 里的 nand read 完成装载。 */
 int bw_bootdelegate_get(void)
@@ -1364,20 +1448,23 @@ static const struct mtd_info_entry g_mtd_table_telecom[11] = {
 	{ "plugin_data",    0x9700000U, 0x6800000U },	/* mtd11 */
 };
 
-static int buf_contains_str(const void *hay, size_t hay_len, const char *needle)
-{
-	const uint8_t *h = (const uint8_t *)hay;
-	size_t nlen = bw_strlen(needle);
-	size_t i;
-
-	if (nlen == 0U || hay_len < nlen)
-		return 0;
-	for (i = 0; i <= hay_len - nlen; i++) {
-		if (bw_memcmp(h + i, needle, nlen) == 0)
-			return 1;
-	}
-	return 0;
-}
+/* 联通布局 (vid=141, 产品串 ZXHN G7610 UNI): mtd 号序=地址序, 11 裸分区。
+ * 前 6 项与标准一致, 后 5 项与电信相同尺寸但编号不同:
+ * kernel1=mtd7 48MiB, kernel2=mtd8 48MiB, framework=mtd9/framework1=mtd10
+ * 各16MiB, plugin_data=mtd11 104MiB。mtd12/13 是 kernel 内虚拟 rootfs。 */
+static const struct mtd_info_entry g_mtd_table_unicom[11] = {
+	{ "u-boot",         0x0000000U, 0x0300000U },	/* mtd1 */
+	{ "others",         0x0300000U, 0x0200000U },	/* mtd2 */
+	{ "parameter_tags", 0x0500000U, 0x0200000U },	/* mtd3 */
+	{ "wlan",           0x0700000U, 0x0200000U },	/* mtd4 */
+	{ "usercfg",        0x0900000U, 0x0800000U },	/* mtd5 */
+	{ "middle",         0x1100000U, 0x0600000U },	/* mtd6 */
+	{ "kernel1",        0x1700000U, 0x3000000U },	/* mtd7 */
+	{ "kernel2",        0x4700000U, 0x3000000U },	/* mtd8 */
+	{ "framework",      0x7700000U, 0x1000000U },	/* mtd9 */
+	{ "framework1",     0x8700000U, 0x1000000U },	/* mtd10 */
+	{ "plugin_data",    0x9700000U, 0x6800000U },	/* mtd11 */
+};
 
 int hw_is_hx5_fm1pro(void)
 {
@@ -1461,6 +1548,8 @@ const char *hw_get_model_name(void)
 {
 	if (hw_is_hx5_fm1pro())
 		return "HX5-FM1Pro (256MB)";
+	if (hw_is_unicom_layout())
+		return "ZXHN G7615 联通版 (256MB)";
 	if (hw_is_telecom_layout())
 		return "ZXHN G7615 电信版 (256MB)";
 	return "ZXHN G7615 (256MB)";
@@ -1470,6 +1559,8 @@ const struct mtd_info_entry *get_mtd_table(uint32_t *count)
 {
 	if (count)
 		*count = 11U;
+	if (hw_is_unicom_layout())
+		return g_mtd_table_unicom;
 	return hw_is_telecom_layout() ? g_mtd_table_telecom : g_mtd_table_g7615;
 }
 

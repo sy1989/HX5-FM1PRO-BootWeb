@@ -7,7 +7,7 @@
 >
 > **实施要点（与下文方案一致）：**
 > - 安装时 `o = nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000`（只启 bootweb，不读/启 kernel）；bootweb 镜像写 mtd1 blk14-19 首个好块，读取起点固定 `0x1c0000`，坏块由 `nand_read_skip_bad` 在读写两侧对称跳过，不再使用 boff 变量（卸载仍会清掉旧安装残留的 `boff`）。
-> - 刷第三方系统成功后，bootweb 按内核类型补全 `o`（rawfit 加 `nand read 0x8c000000 $(kstart) $(klen)`），并写 `kstart`/`klen`/`kmode` 到 env（env 自带 CRC）。
+> - 刷第三方系统成功后，bootweb 按内核类型补全 `o`（rawfit 加 `mw.l 0x88000000 0; nand read 0x88000000 $(kstart) $(klen)`，末尾 `bootm 0x88000000`），并写 `kstart`/`klen`/`kmode` 到 env（env 自带 CRC）。内核加载点 `FIT_LOAD_ADDR = 0x88000000`，上限 `FIT_MAX_SIZE = 48 MiB`（`0x03000000`）；BootWeb 在 `bootzpon` 之前（`run o;bootzpon`）启动，主链不含 `run bootcmd_orig`。
 > - `bootcmd` 全程保持原厂值，不写 `sv`；`struct zxbw_state` 退化为 RAM 瞬态缓存，持久化全走 env（`kstart/klen/kmode/zmode/zflags`），mtd6 不再用于状态。
 > - 卸载时清除 `o`/`boff`/`kstart`/`klen`/`kmode`/`zmode`/`zflags`，`run o` 变空操作、回落 `;bootzpon`。
 
@@ -58,11 +58,13 @@ Stage2 映射基址 `VA = 文件偏移 + 0x87fdf800`。全部落在 blk3/blk4（
 
 ## 4. env `o` 变量内容
 
-`o` = 委托式引导链（去掉 `bootcmd=` 前缀），整区读内核到 `0x8c000000` 必须在启动 BootWeb 之前：
+`o` = 委托式引导链（去掉 `bootcmd=` 前缀），整区读内核到 `0x88000000` 必须在启动 BootWeb 之前：
 
 ```
-o=mw.l 0x8c000000 0; nand read 0x8c000000 <kern_start> <kern_len>; nand read 0x8e000000 <bootweb_off> 0x40000; bootm 0x8e000000; setenv bootargs; bootm 0x8c000000
+o=mw.l 0x88000000 0; nand read 0x88000000 <kern_start> <kern_len>; nand read 0x8e000000 <bootweb_off> 0x40000; bootm 0x8e000000; setenv bootargs; bootm 0x88000000
 ```
+
+- 内核加载点 `0x88000000` 是原厂 Stage2 预读 kernel1 的同一块 RAM，但两者互不干扰：原厂整包 ZTE 头 `+0x240` 处是 FIT、由 `bootm 0x88000240` 消费；BootWeb 读入的是裸 FIT、头直接在 `0x88000000`、由 `o` 链末尾 `bootm 0x88000000` 消费。`FIT_MAX_SIZE = 48 MiB`（`0x8b000000` 上界），距 BootWeb 暂存 `0x8e000000` 仍有余量。
 
 - `kern_start/kern_len`、`bootweb_off` 由 `g_kern_*` 记录与机型布局生成（同 `build_delegate_bootcmd()`）。
 - **末尾不放 `run bootcmd_orig`**：回落由劫持串的 `;bootzpon` 承担（原厂 kernel1 预读 + 原厂 bootcmd）。这样卸载/回原厂路径最干净。

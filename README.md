@@ -1,8 +1,8 @@
 # ZTE-BootWeb — 网页版 U-Boot 恢复台
 
-**ZTE-BootWeb** 是专为 **`ZX279132`（ZTE G7615 V1 / HX5-FM1Pro，含移动 vid=141、电信 vid=91 CT 版；注：暂不支持 `ZX279133` G7615V2）** 编写的**免拆机、裸机运行**极简引导器与 Web 恢复控制台（类 Breed / 网页不死 U-Boot 体验），以及配套的 Windows / Linux 自动识别免拆安装工具（256 MiB SPI-NAND）。
+**ZTE-BootWeb** 是专为 **`ZX279132`（ZTE G7615 V1 / HX5-FM1Pro，含移动 vid=141、电信 vid=91 CT 版、联通版 vid=141；注：暂不支持 `ZX279133` G7615V2）** 编写的**免拆机、裸机运行**极简引导器与 Web 恢复控制台（类 Breed / 网页不死 U-Boot 体验），以及配套的 Windows / Linux 自动识别免拆安装工具（256 MiB SPI-NAND）。
 
-> 分区布局按 U-Boot env 的 `vid` 自动识别：`155`=HX5、`141`=移动 G7615（标准 11 分区）、`91`=电信 G7615 V1 CT（kernel1=mtd9 48MiB@0x1700000、kernel2=mtd10 48MiB@0x4700000、framework/dbus 在前、mtd 号序≠地址序）。网页「分区刷写」与安装器/刷机工具均按对应布局工作，无需为运营商分别编译镜像。
+> 分区布局按 U-Boot env 的 `vid` 自动识别：`155`=HX5、`141`=移动 G7615 或联通 G7615（同 vid 撞号，再读 kernel1/kernel2 ZTE 包头 +0x180 产品串区分：`ZXHN G7610`=联通 48MiB 内核布局，`ZXHN G761x`=标准 40MiB 内核；产品串 G7610 是 ZTE 通用代号，不代表机型是 G7610）、`91`=电信 G7615 V1 CT（kernel1=mtd9 48MiB@0x1700000、kernel2=mtd10 48MiB@0x4700000、framework/dbus 在前、mtd 号序≠地址序）。联通布局（11 分区、mtd 号序=地址序）：kernel1=mtd7 48MiB@0x1700000、kernel2=mtd8 48MiB@0x4700000、framework/framework1=mtd9/10 各 16MiB、plugin_data=mtd11 104MiB。网页「分区刷写」与安装器/刷机工具均按对应布局工作，无需为运营商分别编译镜像。若刷了第三方系统导致 `vid`/产品串读不到、`bootcmd` 被覆盖或识别不准，可在**「分区刷写」页右上角的「分区布局」下拉框**手动切换 自动(vid/产品串)/标准/电信/联通——切换立即刷新下方分区卡片、备份与写回目标（API `POST /api/ptable?set=auto|std|telecom|unicom`），仅本次运行有效、重启后恢复自动识别，且不写 env/flash、不改引导链。
 
 > 相关固件源码仓库：https://github.com/czghzh/openwrt
 
@@ -255,12 +255,12 @@ make dist
 
 | 地址 | 角色 | 来源 |
 |---|---|---|
-| `0x8c000000` | nand read 暂存 kernel FIT + `bootm` 参数 | BootWeb `FIT_LOAD_ADDR` |
+| `0x88000000` | nand read 暂存 kernel FIT + `bootm` 参数 | BootWeb `FIT_LOAD_ADDR` |
 | `0x80200000` | 内核实际 `load`/`entry` | 固件 FIT 写死 |
 | `0x8f000000` | 原厂 env `bootm 0x8f000000`，也是 BootWeb 链接原点 | 原厂 / `bootweb.ld` |
-| `0x88000xxx` | 原厂 `bootcmd_orig` 的 `bootm 0x88000xxx#conf@132SG`（do_settings 每次改写） | 原厂 U-Boot |
+| `0x88000240` | 原厂 `bootm 0x88000240#conf@132SG`（ZTE 头 `+0x240` 之后的 FIT） | 原厂 U-Boot |
 
-`0x8c000000` 是刻意选的空闲区：`FIT_MAX_SIZE = 31 MiB`，`0x8c000000 + 0x1f00000 = 0x8df00000` 正好接上 force-web magic，其上依次是 BootWeb uImage 暂存 `0x8e000000`、BootWeb 运行区 `0x8f000000`、上传缓冲 `0x90000000`、合成 UBI `0x96000000`，互不重叠；内核运行的 `0x80200000`（32 MiB 处）远在其下，也不冲突。原厂的 `0x8f000000` / `0x88000xxx` 只是原厂引导自身 FIT 的位置，与我们的 kernel 读取地址无关。
+`0x88000000` 与原厂 Stage2 预读 kernel1 的落点相同，但不冲突：原厂把 kernel1 解成 FIT 后头在 `+0x240`，由 `bootm 0x88000240` 消费；BootWeb 装的裸 FIT 头直接在 `0x88000000`，由 `o` 链末尾的 `bootm 0x88000000` 消费，两者按各自 bootm 地址解析。`FIT_MAX_SIZE = 48 MiB`，`0x88000000 + 0x3000000 = 0x8b000000`，其上依次是 force-web magic `0x8df00000`、BootWeb uImage 暂存 `0x8e000000`、BootWeb 运行区 `0x8f000000`、上传缓冲 `0x90000000`、合成 UBI `0x96000000`，互不重叠；内核运行的 `0x80200000`（32 MiB 处）远在其下，也不冲突。
 
 ---
 

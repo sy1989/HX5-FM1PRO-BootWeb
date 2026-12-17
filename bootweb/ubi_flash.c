@@ -155,10 +155,10 @@ int zxbw_save_state(const struct zxbw_state *st_in)
 
 /* 刷写成功后: 把内核读法写进 env (kstart/klen/kmode), 并按内核类型更新 env o 链。
  *
- *   rawfit: U-Boot 在启动 bootweb 之前整区 nand read 内核到 0x8c000000;
+ *   rawfit: U-Boot 在启动 bootweb 之前整区 nand read 内核到 0x88000000;
  *   ubi:    内核在统一 UBI 卷里, U-Boot 无法直接 nand read, 由 bootweb 自己
- *           读入 0x8c000000 后交回 —— o 链只做 bootweb + 交回后的 bootm。
- * 两条链末尾都是 `bootm 0x8c000000`: bootweb 交回后引导已装 OpenWrt。
+ *           读入 0x88000000 后交回 —— o 链只做 bootweb + 交回后的 bootm。
+ * 两条链末尾都是 `bootm 0x88000000`: bootweb 交回后引导已装 OpenWrt。
  * 安装阶段 o 链不含读内核/bootm 内核(由 zx_bootweb_ctl 写入); 刷机成功后
  * 才由这里按实际情况补全 —— 这正是「后续刷写时 bootweb 更新读和 kernel 的 env」。
  * 失败仅告警, 不阻断刷写。 */
@@ -184,14 +184,14 @@ static void zxbw_record_kernel_recipe(uint8_t mode, uint32_t start, uint32_t len
 	/* 2. 按内核类型重建 o 链 (bootweb 读段写死 0x1c0000, 不碰 bootcmd 原厂值) */
 	if (mode == ZXBW_KREAD_RAW_FIT) {
 		bsnprintf(o_val, sizeof(o_val),
-			"mw.l 0x8c000000 0; "
-			"nand read 0x8c000000 $(kstart) $(klen); "
+			"mw.l 0x88000000 0; "
+			"nand read 0x88000000 $(kstart) $(klen); "
 			"nand read 0x8e000000 0x1c0000 0x40000; "
-			"bootm 0x8e000000; setenv bootargs; bootm 0x8c000000");
+			"bootm 0x8e000000; setenv bootargs; bootm 0x88000000");
 	} else {
 		bsnprintf(o_val, sizeof(o_val),
 			"nand read 0x8e000000 0x1c0000 0x40000; "
-			"bootm 0x8e000000; setenv bootargs; bootm 0x8c000000");
+			"bootm 0x8e000000; setenv bootargs; bootm 0x88000000");
 	}
 	if (zxbw_env_set("o", o_val, NULL, 0U) != 0)
 		rc = -1;
@@ -969,6 +969,7 @@ int patch_fit_fdt_large_ubi(uint8_t *fit, uint32_t fit_len)
  *   G7615_V2.0.6P2T3/mtd1.bin (移动)   0x8806ec00  0x8804e4a8  0x8804e4b0  0x88011e08
  *   G7615dianxin/mtd1.bin (电信)       0x8806a8e8  0x8804e5e0  0x8804e5e8  0x88011f48
  *   TELECOM2/mtd1_u-boot.bin          0x8806c008  0x8804e698  0x8804e6a0  0x88011ff0
+ *   G7615联通/mtd1.bin (联通)          0x8806b880  0x8804e530  0x8804e538  0x88011e40
  * (TELECOM/mtd1.bin is byte-identical to the 电信 entry.)
  * HX5-FM1Pro is a rebadged G7615, so HX5 / 移动 / 电信 /
  * TELECOM2 all share bootweb-g7615.uImage --
@@ -989,6 +990,7 @@ static const struct ub_bootm_fp ub_bootm_fp[] = {
 	{ 0x8806ec00UL, 0x8804e4a8UL, 0x8804e4b0UL, 0x88011e08UL, "移动G7615" },
 	{ 0x8806a8e8UL, 0x8804e5e0UL, 0x8804e5e8UL, 0x88011f48UL, "电信G7615" },
 	{ 0x8806c008UL, 0x8804e698UL, 0x8804e6a0UL, 0x88011ff0UL, "TELECOM2" },
+	{ 0x8806b880UL, 0x8804e530UL, 0x8804e538UL, 0x88011e40UL, "联通G7615" },
 };
 #define UB_FP_COUNT	(sizeof(ub_bootm_fp) / sizeof(ub_bootm_fp[0]))
 #define UB_LINK_BASE		0x87fdf800UL
@@ -1250,23 +1252,91 @@ static int bw_find_uboot_reloc(uintptr_t gd, uint64_t *reloc_out,
 	return -1;
 }
 
+/* Generic fallback behind the fingerprint table: locate the "bootm" cmd_tbl
+ * entry directly by scanning the U-Boot image window with the fixed 48-byte
+ * legacy cmd_tbl layout (+0 name, +8 maxargs/repeatable, +0x10 cmd,
+ * +0x18 usage). Works for any U-Boot 2016.01-rc3 build (new carrier builds
+ * need no table entry); still fail-closed: only an entry whose name string
+ * is exactly "bootm", whose usage string matches, and whose cmd pointer
+ * lands inside the same image window (4-byte aligned) is accepted. */
+static int bw_scan_bootm_entry(uintptr_t gd, uint64_t *reloc_out,
+			       uintptr_t *rec_out, uintptr_t *handler_out)
+{
+	uintptr_t p, start, end;
+
+	if (gd < 0x87000000UL || gd >= 0xa0000000UL)
+		return -1;
+	start = (gd - 0x200UL) & ~(uintptr_t)7UL;
+	end = gd + 0x400UL;
+
+	for (p = start; p <= end; p += 8U) {
+		uint64_t v = *(volatile uint64_t *)p;
+		uint32_t r;
+		uintptr_t code_lo, code_hi, q;
+
+		if ((v & 3UL) != 0UL || v > 0x3fffffffUL)
+			continue;
+		r = (uint32_t)v;
+		code_lo = (uintptr_t)(UB_LINK_BASE + r);
+		code_hi = code_lo + 0x400000UL;
+		/* keep the scan inside DRAM and clear of the low kernel/BootWeb
+		 * data zones; reading is harmless, this just avoids garbage hits */
+		if (code_lo < 0x87000000UL || code_hi > 0xa0000000UL)
+			continue;
+		for (q = code_lo; q + 0x20UL <= code_hi; q += 8U) {
+			uintptr_t nm = (uintptr_t)*(volatile uint64_t *)q;
+			uintptr_t us, cmd;
+			uint32_t maxargs, repeat;
+
+			if (nm < code_lo || nm >= code_hi)
+				continue;
+			if (!bw_same_cstr(nm, UB_NAME_TEXT))
+				continue;
+			us = (uintptr_t)*(volatile uint64_t *)(q + 0x18U);
+			if (us < code_lo || us >= code_hi)
+				continue;
+			if (!bw_same_cstr(us, UB_USAGE_TEXT))
+				continue;
+			maxargs = *(volatile uint32_t *)(q + 0x08U);
+			repeat = *(volatile uint32_t *)(q + 0x0cU);
+			if (maxargs == 0U || maxargs > 65535U || repeat > 1U)
+				continue;
+			cmd = (uintptr_t)*(volatile uint64_t *)(q + 0x10U);
+			if (cmd < code_lo || cmd >= code_hi ||
+			    (cmd & (uintptr_t)3UL) != 0UL)
+				continue;
+			*reloc_out = v;
+			*rec_out = q;
+			*handler_out = cmd;
+			return 0;
+		}
+	}
+	return -1;
+}
+
 static int uboot_bootm_fit_common(const uint8_t *fit, size_t fit_len,
 				  char *msg, size_t msg_sz)
 {
 	uintptr_t gd, rec, handler;
 	uint64_t reloc;
 	const struct ub_bootm_fp *fp = NULL;
+	const char *label;
 	char addr_buf[24];
 	char *argv[3];
 	uint32_t code_lo, code_hi;
 
 	gd = bw_read_gd();
-	if (bw_find_uboot_reloc(gd, &reloc, &fp) != 0) {
+	if (bw_find_uboot_reloc(gd, &reloc, &fp) == 0) {
+		rec = (uintptr_t)(fp->rec + reloc);
+		handler = (uintptr_t)*(volatile uint64_t *)(rec + 0x10U);
+		label = fp->label;
+	} else if (bw_scan_bootm_entry(gd, &reloc, &rec, &handler) == 0) {
+		/* 未知构建（如新运营商版）: 直接按命令表结构扫描定位 bootm */
+		label = "cmd_tbl-scan";
+	} else {
 		bsnprintf(msg, msg_sz, "U-Boot 指纹校验失败（非已知 2016.01-rc3 构建），已拒绝内存引导");
 		return -1;
 	}
-	rec = (uintptr_t)(fp->rec + reloc);
-	handler = (uintptr_t)*(volatile uint64_t *)(rec + 0x10U);
 	code_lo = (uint32_t)(UB_LINK_BASE + reloc);
 	code_hi = code_lo + 0x400000U;
 	if (handler < code_lo || handler >= code_hi || (handler & 3UL) != 0UL) {
@@ -1280,7 +1350,7 @@ static int uboot_bootm_fit_common(const uint8_t *fit, size_t fit_len,
 	argv[2] = (char *)0;
 
 	bprintf("[BootWeb] RAM boot: %s bootm %s (gd=0x%x reloc=0x%x handler=0x%x)\n",
-		fp->label, addr_buf, (unsigned)gd, (unsigned)reloc, (unsigned)handler);
+		label, addr_buf, (unsigned)gd, (unsigned)reloc, (unsigned)handler);
 	dcache_clean_range(fit, (fit_len + 4095U) & ~4095U);
 	__asm__ volatile("dsb sy; isb" ::: "memory");
 
@@ -2807,7 +2877,7 @@ static int mtd8_flash_image_inner(const uint8_t *img, size_t img_len, int reuse,
 		 * come from the firmware's own DTB fixed-partitions when
 		 * present (red-line checked); otherwise the current layout.
 		 * FIT-only by design: the boot fallback loader (and U-Boot's
-		 * bootm 0x8c000000) only accepts FIT images in RAM. */
+		 * bootm 0x88000000) only accepts FIT images in RAM. */
 		kern_len = be32_r(img + 4);
 		if (kern_len < 64 || kern_len > img_len ||
 		    kern_len > FIT_MAX_SIZE) {
@@ -3038,8 +3108,8 @@ static uint8_t s_env_buf[NAND_BLOCK_SIZE];
 static uint8_t s_env_new[NAND_BLOCK_SIZE];
 
 static const char BOOTWEB_BOOTCMD_KV[] =
-	"bootcmd=mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; "
-	"bootm 0x8e000000; setenv bootargs; bootm 0x8c000000; run bootcmd_orig";
+	"bootcmd=mw.l 0x88000000 0; nand read 0x8e000000 0x1100000 0x40000; "
+	"bootm 0x8e000000; setenv bootargs; bootm 0x88000000; run bootcmd_orig";
 
 static const char *get_oem_bootcmd_fallback(void)
 {
@@ -3967,9 +4037,9 @@ static int env_ensure_order_kv(const char *bcmd_kv, uint32_t bcmd_kv_len)
 }
 
 /* 委托式 bootcmd: bootweb 仍在最前面运行。整区读内核放在启动 bootweb
- * **之前** —— U-Boot 先把内核分区固定长度整区读入 0x8c000000(bootm 按
+ * **之前** —— U-Boot 先把内核分区固定长度整区读入 0x88000000(bootm 按
  * FIT 头 totalsize 解析, 换内核/重刷后每次开机都重新读取, 免改 env),
- * 再启动 bootweb; bootweb 交回后直接 bootm 0x8c000000。若放在 bootweb
+ * 再启动 bootweb; bootweb 交回后直接 bootm 0x88000000。若放在 bootweb
  * 之后, 刷写后读取方式变化时(bootweb 按新固件从别处读入内核), 交回后
  * 的无条件 nand read 会把 bootweb 读好的内容覆盖掉。读入/bootm 失败
  * 仍落 run bootcmd_orig 兜底。 */
@@ -3979,10 +4049,10 @@ static int build_delegate_bootcmd(char *buf, size_t sz)
 		"nand read 0x8e000000 0x1100000 0x40000; ";
 
 	if (bsnprintf(buf, sz,
-		      "bootcmd=mw.l 0x8c000000 0; "
-		      "nand read 0x8c000000 0x%08x 0x%08x; %s"
+		      "bootcmd=mw.l 0x88000000 0; "
+		      "nand read 0x88000000 0x%08x 0x%08x; %s"
 		      "bootm 0x8e000000; setenv bootargs; "
-		      "bootm 0x8c000000; run bootcmd_orig",
+		      "bootm 0x88000000; run bootcmd_orig",
 		      (unsigned)(g_kern_start_blk * NAND_BLOCK_SIZE),
 		      (unsigned)((uint32_t)g_kern_nr_blks * NAND_BLOCK_SIZE),
 		      BW_READ) < 0)
@@ -4002,7 +4072,7 @@ int uboot_env_ensure_order(void)
 				   (uint32_t)(sizeof(BOOTWEB_BOOTCMD_KV) - 1U));
 }
 
-/* 只读检查: env 里的 bootcmd 是否已经是委托链(bootm 0x8c000000 前含
+/* 只读检查: env 里的 bootcmd 是否已经是委托链(bootm 0x88000000 前含
  * 内核分区整区 nand read)。U-Boot 本次开机已把 env 读进 RAM, bootweb
  * 此刻补写 env 只对下次开机生效 —— 委托位开着而这里返回 0 时(委托链
  * 刚写入未生效/env 写入失败/被外部改回), 开机链不得交回, 须由 bootweb

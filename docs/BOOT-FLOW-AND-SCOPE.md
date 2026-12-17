@@ -80,7 +80,7 @@ Stage 2 主流程
 - `mtd1` 原厂 Stage 2（含 `bootzpon`、env 区）保留，只改 blk3 的 `bootzpon` 16 字节字符串槽 + blk4 的两处 u64 指针（按机型实测偏移）；
 - `mtd7 kernel1` **原样保留**，保持原厂 ZTE 容器格式与 `+0x240` FIT；
 - 分区布局继续遵循原厂 mtd 表：BootWeb 在 `mtd1` 的 blk14–19（首个好块），OpenWrt 统一 UBI 从 `mtd8` 起；
-- OpenWrt 内核放在 BootWeb 支持的 UBI kernel 卷（或委托链已预先读入内存的内核），由 BootWeb 自己读取后交 `bootm 0x8c000000` 引导；
+- OpenWrt 内核放在 BootWeb 支持的 UBI kernel 卷（或委托链已预先读入内存的内核），由 BootWeb 自己读取后交 `bootm 0x88000000` 引导（内核加载点 `FIT_LOAD_ADDR = 0x88000000`，上限 `FIT_MAX_SIZE = 48 MiB`，即 `0x03000000`；详见 `README.md` 内存表）；
 - 原厂后端分区（如 mtd9 ~ mtd11）被 UBI 覆盖时，BootWeb 启动 OpenWrt 不受影响；但此时原厂系统不完整，要回原厂必须先刷回原厂分区备份。
 
 **不适用 / 不支持**
@@ -93,8 +93,9 @@ Stage 2 主流程
 ## 5. 今天 BootWeb 侧的最终行为（与代码一致）
 
 - 初装 env `o` 链：`nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000`（**只启 bootweb，不读/启 kernel**）；bootweb 镜像写 mtd1 blk14–19 首个好块，从固定起点 blk14 `0x1c0000` 按好块紧凑写入，`nand_read_skip_bad` 读写两侧对称跳坏块，无需 boff 变量。
-- 网页刷好 OpenWrt 后，bootweb 按内核类型补全 `o`：rawfit 加 `mw.l 0x8c000000 0; nand read 0x8c000000 $(kstart) $(klen)`，末尾 `bootm 0x8c000000`；ubi 则由 bootweb 自己读内核交回。同时写 `kstart`/`klen`/`kmode` 到 env（env 自带 CRC）。
-- `bootcmd` 全程保持原厂值，不写 `sv`；`do_settings()` 即使回写 bootcmd 也不影响 `o` 引导链。
+- 网页刷好 OpenWrt 后，bootweb 按内核类型补全 `o`：rawfit 加 `mw.l 0x88000000 0; nand read 0x88000000 $(kstart) $(klen)`，末尾 `bootm 0x88000000`；ubi 则由 bootweb 自己读内核交回。同时写 `kstart`/`klen`/`kmode` 到 env（env 自带 CRC）。
+- `bootcmd` 全程保持原厂值，不写 `sv`；`do_settings()` 即使回写 bootcmd 也不影响 `o` 引导链。BootWeb 在 `bootzpon` **之前**（`run o;bootzpon`）启动，主引导链里没有 `run bootcmd_orig`；交回内核由 `o` 链末尾的 `bootm 0x88000000` 接手。
+- 分区布局按 env `vid` + kernel 产品串自动识别（`155`=HX5 / `91`=电信 / `141`=移动标准或联通：再读 kernel1/kernel2 ZTE 头 +0x180 产品串，`ZXHN G7610`=联通 48M 布局、`ZXHN G761x`=标准 40M；产品串 G7610 为 ZTE 通用代号非机型名）。电信版 kernel1=mtd9、kernel2=mtd10 且 mtd 号序≠地址序；联通版 kernel1=mtd7 48M、kernel2=mtd8 48M、framework/framework1=mtd9/10 各16M、plugin_data=mtd11 104M，mtd 号序=地址序；卡片按物理地址升序显示；刷第三方后识别不到时可在「分区刷写」页右上角手动切换 自动/标准/电信/联通（仅本次运行有效）。
 - 网页已移除「引导进入原厂系统（保留 BootWeb）」按钮及 `/api/boot_oem` 路由；侧栏「启动已安装系统」走 `/api/reboot`。
 - 卸载「卸载 BootWeb 并恢复原厂引导」：
   - 先校验原厂 `kernel1` 头有效；

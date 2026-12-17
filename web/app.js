@@ -2,9 +2,11 @@ var ST={model:'',version:'',ubi_ready:false,fw_ok:false,oem_k1_ok:false,parts:[]
 /* API 的 parts[].idx 从 0 开始（u-boot=0）；原厂 /proc/mtd 从 mtd1 起是 u-boot，显示时 +1 */
 var MTD_OFFSET=1;
 var VIEW_MAP={vSys:'viewSys',vParts:'restoreSel',vTools:'viewTools'};
-/* 严格对应原厂 /proc/mtd 的 mtd1–mtd11（mtd0 是整片 NAND 虚拟视图，不作为分区列出）。
-   rootfs1/rootfs2 是内核启动后从 UBI 卷虚拟出来的块设备，没有独立 Flash 区域，不列出、不备份。 */
-var OEM_PT=[
+/* 原厂 /proc/mtd 的 mtd1–mtd11（mtd0 是整片 NAND 虚拟视图不列出；
+   rootfs1/rootfs2 是 kernel 内子分区无独立 flash）。按 vid 有两套布局,
+   /api/info 上报 pt_layout 后自动切换, 也可在分区刷写页右上角手动指定。 */
+/* 标准布局 vid=155 HX5 / vid=141 移动 */
+var OEM_PT_STD=[
   [1,'u-boot','0x00000000','3M','引导；env 在尾部 0x280000–0x300000 (512K)，只读'],
   [2,'others','0x00300000','2M','严格只读，仅备份'],
   [3,'parameter tags','0x00500000','2M','设备参数，严格只读，仅备份'],
@@ -17,6 +19,35 @@ var OEM_PT=[
   [10,'osgi2','0x09900000','50M','原厂应用区 B（UBI），与 osgi1 互为备份，可备份还原'],
   [11,'plugin_data','0x0cb00000','53M','原厂插件/应用数据区（UBI，含移动 appcore），可备份还原']
 ];
+/* 电信布局 vid=91 P1N50: 11 裸分区, 分区号序≠地址序 */
+var OEM_PT_TELECOM=[
+  [1,'u-boot','0x00000000','3M','引导；env 在尾部 0x280000–0x300000 (512K)，只读'],
+  [2,'others','0x00300000','2M','严格只读，仅备份'],
+  [3,'parameter tags','0x00500000','4M','设备参数，严格只读，仅备份'],
+  [4,'wlan','0x00900000','4M','Wi-Fi 校准，严格只读，仅备份'],
+  [5,'usercfg','0x00d00000','8M','原厂配置，严格只读，仅备份'],
+  [6,'framework','0x07700000','16M','原厂框架 A（UBI），可备份还原'],
+  [7,'framework1','0x08700000','16M','原厂框架 B（UBI），可备份还原'],
+  [8,'dbus','0x01500000','2M','原厂 dbus 参数区，严格只读，仅备份'],
+  [9,'kernel1','0x01700000','48M','原厂主系统，严格只读，不触碰'],
+  [10,'kernel2','0x04700000','48M','原厂第二套系统内核，可备份还原'],
+  [11,'plugin_data','0x09700000','104M','原厂插件/应用数据区（UBI），可备份还原']
+];
+/* 联通布局 vid=141 产品串 ZXHN G7610: 11 分区, mtd 号序=地址序, 内核 48M */
+var OEM_PT_UNICOM=[
+  [1,'u-boot','0x00000000','3M','引导；env 在尾部 0x280000–0x300000 (512K)，只读'],
+  [2,'others','0x00300000','2M','严格只读，仅备份'],
+  [3,'parameter tags','0x00500000','2M','设备参数，严格只读，仅备份'],
+  [4,'wlan','0x00700000','2M','Wi-Fi 校准，严格只读，仅备份'],
+  [5,'usercfg','0x00900000','8M','原厂配置，严格只读，仅备份'],
+  [6,'middle','0x01100000','6M','原厂配置/中间分区，可备份还原'],
+  [7,'kernel1','0x01700000','48M','原厂主系统，严格只读，不触碰'],
+  [8,'kernel2','0x04700000','48M','原厂第二套系统内核，可备份还原'],
+  [9,'framework','0x07700000','16M','原厂框架 A，可备份还原'],
+  [10,'framework1','0x08700000','16M','原厂框架 B，可备份还原'],
+  [11,'plugin_data','0x09700000','104M','原厂插件/应用数据区（UBI），可备份还原']
+];
+var OEM_PT=OEM_PT_STD;  /* 当前生效表, 随布局切换; modeCheck/renderPartNav 均引用它 */
 function mtdNo(i){return i+MTD_OFFSET;}
 function notice(msg){var e=$('notice');if(!e)return;e.hidden=!msg;e.textContent=msg||'';}
 /* 升级按钮旁的独立提示区: 与顶部 notice 分开, 成功/失败就地可见。
@@ -27,13 +58,32 @@ function switchView(key){
   for(var k in VIEW_MAP){setHidden(VIEW_MAP[k],VIEW_MAP[k]!==target);var b=$(k);if(b)b.className=(k===key?'on':'');}
   setHidden('pnavGroup',key!=='vParts');
 }
-/* 侧边栏「分区列表」：mtd号 + 名称 + 大小，起始/说明放 title，点击跳到对应卡片（同 350 的 pnav）。 */
+/* 分区显示顺序：按物理地址(off)升序。电信版 mtd 号序≠地址序
+ * （如 framework=mtd6@0x7700000 排在 dbus=mtd8@0x1500000 之前），
+ * 故显示按地址排；但 idx 保留真实 mtd 索引，供备份/刷写 ?mtd= 使用，
+ * 绝不能拿显示序号当 mtd 参数，否则会刷错分区。 */
+function displayParts(){
+  var out=[];
+  if(ST.parts&&ST.parts.length){
+    out=ST.parts.map(function(p){
+      var off=p.off;
+      if(off===undefined||off===null){var r=OEM_PT[p.idx];off=r?parseInt(r[2],16):0;}
+      return {idx:p.idx,name:p.name,size:p.size,off:off};
+    });
+  }else{
+    out=OEM_PT.map(function(r,i){return {idx:i,name:r[1],size:parseSz(r[3]),off:parseInt(r[2],16)};});
+  }
+  out.sort(function(a,b){return a.off-b.off;});
+  return out;
+}
+/* 侧边栏「分区列表」：按地址升序，mtd号 + 名称 + 大小，起始放 title，点击跳到对应卡片。 */
 function renderPartNav(){
   var nav=$('pnav');if(!nav)return;nav.innerHTML='';
-  OEM_PT.forEach(function(r){
-    var a=document.createElement('a');a.href='#pc-mtd'+r[0];
-    a.title='起始 '+r[2]+' · 大小 '+r[3]+' · '+r[4];
-    a.innerHTML='<b>mtd'+r[0]+'</b><span>'+r[1]+'</span><i>'+r[3]+'</i>';
+  displayParts().forEach(function(p){
+    var n=p.idx+1;
+    var a=document.createElement('a');a.href='#pc-mtd'+n;
+    a.title='起始 0x'+p.off.toString(16)+' · 大小 '+fmtSz(p.size);
+    a.innerHTML='<b>mtd'+n+'</b><span>'+p.name+'</span><i>'+fmtSz(p.size)+'</i>';
     nav.appendChild(a);
   });
 }
@@ -113,10 +163,9 @@ function modeCheck(i){
 }
 function renderCards(){
   var box=$('cards');if(!box)return;box.innerHTML='';
-  /* 静态预览（无 /api/info）时用原厂分区表兜底，保证上传框与刷写按钮可见 */
-  var parts=(ST.parts&&ST.parts.length)?ST.parts:OEM_PT.map(function(r){return {name:r[1],size:parseSz(r[3])};});
-  parts.forEach(function(p,i){
-    var n=i+1;
+  /* 按地址升序显示; i=真实 mtd 索引(用于 DOM id/?mtd=/modeCheck), n=显示 mtd 号 */
+  displayParts().forEach(function(p){
+    var i=p.idx, n=i+1;
     var bootOnly=(i===0);                 /* mtd1 u-boot：含 BTL/代码，唯一只读区 */
     var canWrite=!bootOnly;               /* 仅 mtd1 不可写，其余分区直接可写 */
     var card=document.createElement('div');card.className='pc';card.id='pc-mtd'+n;
@@ -162,10 +211,14 @@ function restorePart(i){
 }
 /* 块号(128KiB) -> 覆盖的原厂 mtd 分区映射。基于 OEM_PT 预计算块区间，
  * UBI 区写入会整区重建，覆盖其中的 mtd8–11 全部原厂分区，必须如实标出。 */
-var PT_BLKS=OEM_PT.map(function(r){
-  var off=parseInt(r[2],16),sz=parseInt(r[3])*1048576;
-  return [r[0],r[1],off/131072,(off+sz)/131072];
-});
+var PT_BLKS=[];
+function rebuildPtBlks(){
+  PT_BLKS=OEM_PT.map(function(r){
+    var off=parseInt(r[2],16),sz=parseInt(r[3])*1048576;
+    return [r[0],r[1],off/131072,(off+sz)/131072];
+  });
+}
+rebuildPtBlks();
 function mtdSpan(s,n){
   var out=[],e=s+n;
   PT_BLKS.forEach(function(p){
@@ -539,9 +592,43 @@ function stateLoad(){
     var n=$('stateNote');if(n)n.textContent='已更新';
   }).catch(function(e){if(o)o.textContent='查询失败: '+e.message;});
 }
+/* 分区刷写页右上角布局切换：自动(按 vid+产品串)/标准/电信/联通。
+ * 后端仅内存态生效，刷新页面仍持有；重启后回到自动识别。 */
+function applyPtableInfo(d){
+  var lay=(d.pt_layout==='telecom')?'telecom':((d.pt_layout==='unicom')?'unicom':'std');
+  OEM_PT=(lay==='telecom')?OEM_PT_TELECOM:((lay==='unicom')?OEM_PT_UNICOM:OEM_PT_STD);
+  rebuildPtBlks();
+  var sel=$('ptableSel');if(sel)sel.value=d.pt_manual?lay:'auto';
+  var note=$('ptableNote');
+  if(note){
+    var vid=(d.pt_vid?('vid='+d.pt_vid):'未读到 vid');
+    var desc=(lay==='telecom')?'电信 P1N50（kernel1=mtd9 48M / kernel2=mtd10 48M）':
+             ((lay==='unicom')?'联通 G7615（kernel1=mtd7 48M / kernel2=mtd8 48M）':
+              '标准 HX5/移动（kernel1=mtd7 40M / kernel2=mtd8 40M）');
+    note.hidden=false;
+    note.textContent='当前分区布局：'+desc+'；'+vid+(d.pt_manual?' · 手动指定（仅本次有效，重启后恢复自动识别）':' · 自动识别')
+      +'。下方卡片、备份与刷写目标均按此表。';
+  }
+}
+function switchPtable(){
+  var sel=$('ptableSel');if(!sel)return;
+  var v=sel.value;
+  var hint={auto:'按设备 vid + 产品串自动识别',std:'标准布局（HX5/移动 11 分区）',telecom:'电信布局（P1N50 11 分区）',unicom:'联通布局（G7615 联通版 11 分区）'}[v]||v;
+  if(!confirm('切换原厂分区布局为「'+hint+'」？\n\n下方分区卡片、下载备份、写回目标都会按新布局的 mtd 表显示。请确认所选布局与设备原厂分区一致，写错分区可能无法恢复。\n\n此切换仅本次 BootWeb 运行有效，重启后恢复按 vid 自动识别。')){
+    var cur=$('ptableSel');if(cur)applyPtableInfo(ST);return;
+  }
+  postJSON('/api/ptable?set='+encodeURIComponent(v)).then(function(j){
+    if(!j||!j.ok){notice('布局切换失败：'+((j&&j.msg)||'请求失败'));if($('ptableSel'))applyPtableInfo(ST);return;}
+    notice('分区布局已切换，卡片与备份目标已刷新');
+    applyPtableInfo(j);            /* 用响应里的 pt_layout 立即刷新, 不等 /api/info */
+    loadInfo();                    /* 重新拉 parts 重渲染卡片 */
+    renderPartNav();
+  }).catch(function(e){notice('布局切换失败：'+e.message);if($('ptableSel'))applyPtableInfo(ST);});
+}
 function loadInfo(){
   getJSON('/api/info').then(function(d){
     ST=d;/* 本固件为 HX5/G7615 专用构建，API idx 0 = 原厂 mtd1，偏移固定 +1 */
+    applyPtableInfo(d);
     renderInfo();renderCards();logLine('设备信息已更新');
   }).catch(function(e){notice('读取设备信息失败: '+e.message);});
 }
@@ -552,6 +639,7 @@ function init(){
   var t=$('theme');if(t)t.onclick=function(){var dark=document.documentElement.dataset.theme==='dark';document.documentElement.dataset.theme=dark?'light':'dark';this.textContent=dark?'亮色':'暗色';};
   var e=$('boot');if(e){e.onclick=doBootInstalled;e.disabled=false;}   /* 设备级操作，页面加载即可用；busy() 会在忙时临时禁用 */
   e=$('reboot');if(e){e.onclick=doReboot;e.disabled=false;}
+  e=$('ptableSel');if(e)e.onchange=switchPtable;
   e=$('sysFullGo');if(e)e.onclick=doUploadProbe;
   e=$('sysClrGo');if(e)e.onclick=doClearOverlay;
   e=$('sysCommitGo');if(e)e.onclick=doCommit;

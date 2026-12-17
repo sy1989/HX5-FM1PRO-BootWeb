@@ -5,6 +5,8 @@
 > 劫持更上游的 `bootzpon`（`run o;bootzpon`）更彻底——引导链放进 env `o`，`do_settings()` 永远碰不到，
 > `bootcmd` 保持原厂，卸载也不再需要恢复 `saveenv`。
 > 本文仅作历史记录保留。当前代码中的 `bootzpon-hook` 命令、`o`/`kstart`/`klen`/`kmode` env 变量均属于新方案。
+>
+> **当前实现速查（2026-12-17 更新，以代码为准）**：下文示例中的 `0x8c000000` 与 `run bootcmd_orig` 均为已废弃方案的原始记录，勿照抄。当前内核加载点为 `FIT_LOAD_ADDR = 0x88000000`、上限 `FIT_MAX_SIZE = 48 MiB`；引导链在 env `o`（`mw.l 0x88000000 0; nand read 0x88000000 $(kstart) $(klen); ...; bootm 0x8e000000; setenv bootargs; bootm 0x88000000`），BootWeb 在 `bootzpon` 之前启动、主链无 `run bootcmd_orig`。分区布局按 `vid` 自动识别、可在网页右上角手动切换。权威说明见 `README.md` 与 `docs/BOOTZPON-HOOK-PLAN.md`。
 
 > 日期：2026-12-16
 > 状态：**已废弃**（原实现已从 `bootweb/ctl/zx_bootweb_ctl.c` 与 `bootweb/hw.c` 移除）。

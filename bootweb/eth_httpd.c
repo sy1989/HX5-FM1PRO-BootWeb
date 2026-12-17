@@ -856,6 +856,9 @@ static void dispatch_http_request(struct tcp_conn *c)
 				"\"ubi_ready\":%s,"
 				"\"fw_ok\":%s,"
 				"\"oem_k1_ok\":%s,"
+				"\"pt_layout\":\"%s\","
+				"\"pt_vid\":%u,"
+				"\"pt_manual\":%s,"
 				"\"kernel_bytes\":%u,"
 				"\"bad_blocks\":%u,"
 				"\"avg_ec\":%u,"
@@ -865,13 +868,17 @@ static void dispatch_http_request(struct tcp_conn *c)
 				ubi_ready ? "true" : "false",
 				fw_ok ? "true" : "false",
 				oem_k1_is_valid() ? "true" : "false",
+				hw_is_unicom_layout() ? "unicom" :
+					(hw_is_telecom_layout() ? "telecom" : "std"),
+				hw_partition_vid(),
+				hw_get_part_layout_manual() >= 0 ? "true" : "false",
 				kbytes, bad, avg_ec);
 		if (pos < 0 || (size_t)pos >= sizeof(json_buf))
 			pos = (int)sizeof(json_buf) - 1;
 		for (p = 0U; p < cnt && (size_t)pos + 64U < sizeof(json_buf); p++) {
 			int n = bsnprintf(json_buf + pos, sizeof(json_buf) - (size_t)pos,
-					  "%s{\"idx\":%u,\"name\":\"%s\",\"size\":%u}",
-					  p ? "," : "", p, tbl[p].name, tbl[p].size);
+					  "%s{\"idx\":%u,\"name\":\"%s\",\"size\":%u,\"off\":%u}",
+					  p ? "," : "", p, tbl[p].name, tbl[p].size, tbl[p].offset);
 			if (n <= 0 || (size_t)(pos + n) >= sizeof(json_buf))
 				break;
 			pos += n;
@@ -948,6 +955,48 @@ static void dispatch_http_request(struct tcp_conn *c)
 		   bw_strcmp(path, "/api/layout?set=auto") == 0) {
 		bw_layout_select(BW_LAYOUT_AUTO);
 		g_bkp_cached_mtd = -1;
+	}
+
+	/* ---- POST /api/ptable?set=auto|std|telecom|unicom: 分区刷写页右上角手动切换
+	 * 原厂分区布局。仅本次运行有效(内存态), 不写 env/flash, 重启回到自动识别。
+	 * 切换后必须清备份映射缓存(分区偏移变了)。 ---- */
+	if (bw_strcmp(method, "POST") == 0 && bw_strncmp(path, "/api/ptable?set=", 16) == 0) {
+		const char *v = path + 16;
+		int layout;
+		if (bw_strcmp(v, "auto") == 0)
+			layout = -1;
+		else if (bw_strcmp(v, "std") == 0)
+			layout = (int)BW_PT_STD;
+		else if (bw_strcmp(v, "telecom") == 0)
+			layout = (int)BW_PT_TELECOM;
+		else if (bw_strcmp(v, "unicom") == 0)
+			layout = (int)BW_PT_UNICOM;
+		else
+			layout = -2;
+		if (layout == -2) {
+			bsnprintf(json_buf, sizeof(json_buf),
+				  "{\"ok\":false,\"msg\":\"无效的分区布局参数\"}");
+		} else {
+			uint32_t i;
+			hw_set_part_layout_manual(layout);
+			/* 分区表偏移/大小变了: 备份映射与整片重建缓存全部失效 */
+			g_bkp_cached_mtd = -1;
+			g_bkp_cached_lidx = 0xffffffffU;
+			for (i = 0U; i < MAX_MTD_PARTS; i++)
+				g_bkp_map_ready[i] = 0U;
+			bsnprintf(json_buf, sizeof(json_buf),
+				  "{\"ok\":true,\"pt_layout\":\"%s\",\"pt_vid\":%u,\"pt_manual\":%s,"
+				  "\"msg\":\"分区布局已切换为 %s（仅本次有效，重启后恢复自动识别）\"}",
+				  hw_is_unicom_layout() ? "unicom" :
+					(hw_is_telecom_layout() ? "telecom" : "std"),
+				  hw_partition_vid(),
+				  hw_get_part_layout_manual() >= 0 ? "true" : "false",
+				  hw_is_unicom_layout() ? "联通（G7615 联通版 11 分区）" :
+					(hw_is_telecom_layout() ? "电信（vid=91）" : "标准（HX5/移动）"));
+		}
+		start_http_resp(c, 200, "application/json", NULL,
+				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		return;
 	}
 
 	/* ---- POST /api/o: body is the raw `o` chain value; single-variable

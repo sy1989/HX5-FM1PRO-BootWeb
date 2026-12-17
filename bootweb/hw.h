@@ -6,8 +6,8 @@
 #include <stddef.h>
 
 /* Memory map */
-#define FIT_LOAD_ADDR		0x8c000000UL
-#define FIT_MAX_SIZE		0x01f00000UL /* 31 MiB */
+#define FIT_LOAD_ADDR		0x88000000UL
+#define FIT_MAX_SIZE		0x03000000UL /* 48 MiB */
 #define FORCE_WEB_MAGIC_ADDR	0x8df00000UL
 #define FORCE_WEB_MAGIC		0x5742585aU  /* "ZXBW" LE */
 
@@ -109,14 +109,22 @@
  *         framework=mtd6@0x7700000 / framework1=mtd7@0x8700000 (各16MiB),
  *         plugin_data=mtd11@0x9700000 104MiB, bbt_reserved=blk2040 1MiB;
  *         rootfs1/rootfs2 是 kernel1/kernel2 内子分区(mtd12/13), 不单列。
- * 两版 kernel1 都从 blk184 (0x1700000) 起, 只是电信 48MiB / 标准 40MiB。
+ *   UNIC (vid=141 联通 G7615, 产品串 ZXHN G7610 UNI; 与标准同为 vid=141):
+ *         mtd 号序=地址序, 11 裸分区: mtd6=middle@0x1100000 6MiB,
+ *         kernel1=mtd7@0x1700000 48MiB, kernel2=mtd8@0x4700000 48MiB
+ *         (UBI 从 blk568 起), framework=mtd9/framework1=mtd10 各16MiB,
+ *         plugin_data=mtd11@0x9700000 104MiB; rootfs1/2(mtd12/13)不单列。
+ * 两版 kernel1 都从 blk184 (0x1700000) 起, 仅标准 40MiB / 其余 48MiB。
  * vid 存于 mtd1 env 的 bootcmd "vid=NNN", BootWeb 只改 `o` 链不改 bootcmd,
- * 刷第三方系统也不动 env, 因此比 kernel1 头(可能被覆盖)更可靠。 */
+ * 刷第三方系统也不动 env。vid=91 -> 电信; vid=141 标准与联通撞号, 需再读
+ * kernel1/kernel2 ZTE 包头 +0x180 产品串区分: "ZXHN G7610"=联通,
+ * "ZXHN G761x"=标准(读不到头时按标准兜底, 可在网页右上角手动切联通)。 */
 #define BW_VID_HX5		155U
 #define BW_VID_CMCC		141U
 #define BW_VID_TELECOM		91U
 #define BW_PT_STD		0U	/* 标准布局: 11 分区 */
 #define BW_PT_TELECOM		1U	/* 电信布局: 11 裸分区(号序≠地址序) */
+#define BW_PT_UNICOM		2U	/* 联通 G7615 布局: 11 分区, 48M 内核 */
 
 #define ZXBW_LAYOUT_MASK	0x06U	/* reserved0 bits1-2: 0=auto 1=oem 2=compact */
 #define ZXBW_LAYOUT_AUTO	0x00U
@@ -150,9 +158,12 @@
  *  0x8f000000 标准版 bootweb-g7615.uImage;
  *  0x81000000 迁移版 bootweb-migrate.uImage —— Syzygy o 链 `go 81000000 wps`
  *  写死跳转的基址, 只有链接在此处的镜像能被他的引导链直接加载。
- * 基址对引导内核无差别 (内核 FIT 在 0x8c000000, entry 另有地址),
- * 仅要求不与 kernel1 预读区(0x88000000+)/FIT 暂存(0x8c000000)/
- * bootweb 读取暂存(0x8e000000) 重叠。 */
+ * 基址对引导内核无差别 (内核 FIT 在 0x88000000, entry 另有地址),
+ * 仅要求不与 FIT 暂存(0x88000000..48MiB)/force-web magic(0x8df00000)/
+ * bootweb 读取暂存(0x8e000000)/运行区(0x8f000000) 重叠。内核加载点
+ * 0x88000000 与原厂 Stage2 预读 kernel1 的地址相同, 但原厂 FIT 头在
+ * +0x240(ZTE 头之后), 由 bootcmd_orig 的 bootm 0x88000240 消费;
+ * 本方案的裸 FIT 头直接在 0x88000000, 两者按各自 bootm 地址解析。 */
 
 /* Boot state in mtd6 */
 #define ZXBW_STATE_MAGIC	0x5742585aU /* "ZXBW" LE */
@@ -403,6 +414,13 @@ uint32_t hw_oem_kernel1_nr_blks(void);
 uint32_t hw_oem_kernel2_blk(void);
 /* 当前布局是否为电信分区表。 */
 int hw_is_telecom_layout(void);
+/* 当前布局是否为联通 G7615 分区表(vid=141 + 产品串 ZXHN G7610)。 */
+int hw_is_unicom_layout(void);
+/* 原厂分区布局手动覆盖(仅本次 BootWeb 运行有效, 重启后回到 vid 自动识别):
+ * -1=自动(按 vid+产品串), BW_PT_STD=标准 11 分区, BW_PT_TELECOM=电信 11 分区,
+ * BW_PT_UNICOM=联通 11 分区。供分区刷写页右上角手动切换。 */
+void hw_set_part_layout_manual(int layout);
+int hw_get_part_layout_manual(void);
 void zxbw_get_identity(uint8_t mac[6], char sn[32]);
 void ubi_invalidate_cache(void);
 void ubi_get_status(int *ubi_ready, int *fw_ok, uint32_t *bad_cnt,

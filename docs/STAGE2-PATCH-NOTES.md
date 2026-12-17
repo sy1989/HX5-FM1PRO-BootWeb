@@ -3,6 +3,8 @@
 > ✅ **当前生效方案**：不 NOP 验签区代码，而是劫持 Stage 2 的 `bootzpon` 字符串槽（`run o;bootzpon`），引导链放 env `o`，详见 `docs/BOOTZPON-HOOK-PLAN.md`。旧的 `saveenv`→`run sv` 方案已废弃（见 `docs/SAVEENV-HOOK.md`）。本文保留的 NOP 与字符串分析仅作研究背景。
 
 > ⚠️ **警示（2026-12-16 更新）**：本文的 Stage 2 NOP 补丁方案经真机证实**会触发 `uE14` 验签失败并变砖**（Stage 2 也在 RSA 验签覆盖范围内）。该方案**已从代码中彻底撤销，禁止实施**。救砖过程与根因见 `docs/BRICK-RECOVERY.md`。本文仅保留作为静态分析研究记录。
+>
+> **当前实现速查（2026-12-17 更新，以代码为准）**：第 5 节方案 B 示例中的 `0x8c000000` / `run bootcmd_orig` 为当时的原始记录。当前内核加载点 `FIT_LOAD_ADDR = 0x88000000`、上限 `FIT_MAX_SIZE = 48 MiB`，引导链在 env `o`、末尾 `bootm 0x88000000`，BootWeb 在 `bootzpon` 之前启动、主链无 `run bootcmd_orig`。权威说明见 `README.md` 与 `docs/BOOTZPON-HOOK-PLAN.md`。
 
 > 日期：2026-12-15
 > 状态：静态分析完成（方案已废弃，勿实施）。

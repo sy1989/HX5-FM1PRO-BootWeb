@@ -240,7 +240,7 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 {
 	int m1 = -1, m6 = -1, m7 = -1, m8 = -1;
 	uint32_t s1 = 0, s6 = 0, s7 = 0, s8 = 0;
-	int is_hx5, is_telecom = 0;
+	int is_hx5, is_telecom = 0, is_unicom = 0;
 	uint32_t vid = 0;
 
 	if (find_mtd_info("u-boot", &m1, &s1) != 0 || s1 != MTD1_SIZE_132) {
@@ -248,9 +248,10 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 		return -1;
 	}
 
-	/* kernel1/kernel2 的名字和大小在标准/电信版不同:
+	/* kernel1/kernel2 的名字和大小在标准/电信/联通版不同:
 	 *   标准: kernel1=40MiB(mtd7), kernel2=40MiB(mtd8)
-	 *   电信: kernel1=48MiB(mtd9), kernel2=48MiB(mtd10) */
+	 *   电信: kernel1=48MiB(mtd9), kernel2=48MiB(mtd10) (vid=91)
+	 *   联通: kernel1=48MiB(mtd7), kernel2=48MiB(mtd8) (vid=141, 产品串 G7610) */
 	if (find_mtd_info("kernel1", &m7, &s7) != 0) {
 		fprintf(stderr, "Error: 'kernel1' partition not found\n");
 		return -1;
@@ -261,6 +262,8 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 	}
 	if (detect_vid_from_cmdline(&vid) == 0 && vid == 91U)
 		is_telecom = 1;
+	if (!is_telecom && s7 == MTD7_SIZE_TELECOM && s8 == MTD8_SIZE_TELECOM)
+		is_unicom = 1;
 
 	if (is_telecom) {
 		/* 电信版: framework(mtd6) 仅用于 unmount, 找不到不致命 */
@@ -270,6 +273,14 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 				"Error: 电信 ZX279132 分区大小不匹配 (kernel1=0x%x kernel2=0x%x, "
 				"期望 0x%x/0x%x)\n", s7, s8,
 				MTD7_SIZE_TELECOM, MTD8_SIZE_TELECOM);
+			return -1;
+		}
+	} else if (is_unicom) {
+		/* 联通版: middle(mtd6) 6MiB, 仅用于 unmount */
+		if (find_mtd_info("middle", &m6, &s6) == 0 && s6 != MTD6_SIZE_132) {
+			fprintf(stderr,
+				"Error: 联通 ZX279132 分区大小不匹配 (s6=0x%x, 期望 0x%x)\n",
+				s6, MTD6_SIZE_132);
 			return -1;
 		}
 	} else {

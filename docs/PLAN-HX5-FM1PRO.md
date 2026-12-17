@@ -2,6 +2,8 @@
 
 > 上一版基于「本地代码库是 SG350H 派生版」的假设已作废。当前工作区已用参考仓库重建，HX5 支持已在代码中，工作重心改为验证、补强和文档化。
 
+> **注（2026-12-17）**：本文是早期规划快照，下文中的 HEAD、`zxbw_state`（mtd6）、`bootcmd_orig`、`saveenv`/`.flags` 护栏、bootweb 写 mtd6 等描述均为**当时的规划/假设**，后续方案已演进——现网方案为 bootzpon 字符串槽劫持 + env `o` 引导链、`zxbw_state` 整体删除（`kstart/klen/kmode` 进 env）、bootweb 写入 mtd1 blk14–19、内核加载点 `0x88000000`（上限 48 MiB）、分区布局按 `vid` 识别并可网页手动切换。当前权威方案见 `docs/BOOTZPON-HOOK-PLAN.md`、`docs/BOOT-FLOW-AND-SCOPE.md` 与 `README.md`。
+
 ## 当前基线（已核实）
 
 - 仓库：`D:/work/7615/hx5-fm1pro-bootweb`

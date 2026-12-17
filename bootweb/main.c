@@ -217,7 +217,7 @@ handover:
 		 * 未生效/env 写入失败), 本次开机 U-Boot 的 bootcmd 形态未知:
 		 * 旧委托链已在 bootweb 前整区预读过 kernel1(RAM 已是有效
 		 * FIT, 直接交回即可); 其他形态没有预读, bootweb 先把
-		 * kernel1 已装内核读入 FIT_LOAD_ADDR (0x8c000000) 再交回,
+		 * kernel1 已装内核读入 FIT_LOAD_ADDR (0x88000000) 再交回,
 		 * bootm 正好接到它。 */
 		if (bw_bootdelegate_get() && kernel1_fit_header_ok() &&
 		    !uboot_env_delegate_chain_ok() &&
@@ -248,7 +248,7 @@ handover:
 		 * bootweb 不读不碰, 交回后 bootm 直接用它。U-Boot 本次开机
 		 * 已把 env 读进 RAM —— 委托链刚写入还没生效(env 写入失败/
 		 * 被外部改回/首次设置)时, 本次 bootcmd 形态未知: bootweb
-		 * 自己整区读内核到 0x8c000000 再交回 —— 新委托链交回后只
+		 * 自己整区读内核到 0x88000000 再交回 —— 新委托链交回后只
 		 * bootm 不再二次 nand read, 旧标准链也不依赖预读, 都能正确
 		 * 引导。env 的补写由刷写等操作完成, 下次开机起才纯委托。 */
 		if (!from_web && bw_bootdelegate_get() && kernel1_fit_header_ok() &&

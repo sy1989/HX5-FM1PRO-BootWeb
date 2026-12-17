@@ -638,12 +638,18 @@ static int check_oem_mtd_table(const char *out, const char **detected_model,
 	int is_tele = strstr(out, "mtd1: 00300000") != NULL && strstr(out, "\"u-boot\"") != NULL &&
 		      strstr(out, "mtd9: 03000000") != NULL && strstr(out, "\"kernel1\"") != NULL &&
 		      strstr(out, "mtd10: 03000000") != NULL && strstr(out, "\"kernel2\"") != NULL;
+	/* 联通布局 (vid=141, 产品串 ZXHN G7610): mtd7 kernel1 48M, mtd8 kernel2 48M */
+	int is_unicom = strstr(out, "mtd1: 00300000") != NULL && strstr(out, "\"u-boot\"") != NULL &&
+			strstr(out, "mtd6: 00600000") != NULL && strstr(out, "\"middle\"") != NULL &&
+			strstr(out, "mtd7: 03000000") != NULL && strstr(out, "\"kernel1\"") != NULL &&
+			strstr(out, "mtd8: 03000000") != NULL && strstr(out, "\"kernel2\"") != NULL;
 
-	if (is_std || is_tele) {
+	if (is_std || is_tele || is_unicom) {
 		if (detected_model)
 			*detected_model = is_tele ? "G7615 电信版" :
-				((strstr(out, "HX5") || strstr(out, "vid=155")) ?
-				 "HX5-FM1Pro" : "G7615");
+				(is_unicom ? "G7615 联通版" :
+				 ((strstr(out, "HX5") || strstr(out, "vid=155")) ?
+				  "HX5-FM1Pro" : "G7615"));
 		if (bw_asset)
 			*bw_asset = "bootweb-g7615.uImage";
 		return 0;
