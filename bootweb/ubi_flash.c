@@ -3065,6 +3065,7 @@ static const char *get_oem_bootcmd_fallback(void)
 }
 #endif
 
+#ifdef SOC_ZX279132
 static int mem_contains(const char *hay, uint32_t hay_len, const char *needle)
 {
 	uint32_t nlen = (uint32_t)bw_strlen(needle);
@@ -3078,6 +3079,7 @@ static int mem_contains(const char *hay, uint32_t hay_len, const char *needle)
 	}
 	return 0;
 }
+#endif
 
 static int env_append_pair(uint8_t *buf, uint32_t *dst_off,
 			   const char *prefix, uint32_t plen,
