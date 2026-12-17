@@ -11,6 +11,7 @@ flasher: bootweb
 dist: bootweb
 	mkdir -p dist
 	cp bootweb/bootweb-g7615.uImage dist/bootweb-g7615.uImage
+	cp bootweb/bootweb-migrate.uImage dist/bootweb-migrate.uImage
 	cp bootweb/ctl/zx_bootweb_ctl dist/zx_bootweb_ctl
 	cp bootweb/ctl/zx_bootweb_ctl_ponwrt dist/zx_bootweb_ctl_ponwrt
 	$(MAKE) -C windows-flasher dist OUT_DIR="$(abspath dist)"

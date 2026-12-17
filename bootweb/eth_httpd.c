@@ -1290,6 +1290,38 @@ static void dispatch_http_request(struct tcp_conn *c)
 	}
 
 	if (bw_strcmp(method, "POST") == 0 &&
+	    bw_strcmp(path, "/api/syzygy_restore") == 0) {
+		static char msg[256];
+		const uint8_t *img = NULL;
+		int rc;
+
+		/* body 非空 = 全新安装模式: body 即他家 uImage, 写入 A/B 双槽;
+		 * body 为空 = 常规还原: 依赖设备上现存的有效槽位 (A/B 任一)。 */
+		if (c->rx_content_len > 0) {
+			if (c->rx_content_len > BOOTWEB_MAX_UIMAGE_SIZE) {
+				bsnprintf(json_buf, sizeof(json_buf),
+					  "{\"ok\":false,\"msg\":\"镜像超过 256 KiB 上限\"}");
+				start_http_resp(c, 200, "application/json", NULL,
+						(const uint8_t *)json_buf,
+						(uint32_t)bw_strlen(json_buf), -1);
+				return;
+			}
+			img = (const uint8_t *)UPLOAD_BUF_ADDR;
+		}
+		rc = syzygy_restore_boot(img, img ? c->rx_content_len : 0,
+					 msg, sizeof(msg));
+
+		if (rc == 0)
+			c->pending_reboot = 1;
+		bsnprintf(json_buf, sizeof(json_buf),
+			  "{\"ok\":%s,\"msg\":\"%s\"}",
+			  rc == 0 ? "true" : "false", msg);
+		start_http_resp(c, 200, "application/json", NULL,
+				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		return;
+	}
+
+	if (bw_strcmp(method, "POST") == 0 &&
 	    (bw_strcmp(path, "/api/restore_oem_boot") == 0 ||
 	     bw_strcmp(path, "/api/restore_oem_boot?restore_saveenv=1") == 0 ||
 	     bw_strcmp(path, "/api/restore_oem_boot?restore_saveenv=0") == 0)) {
@@ -1350,6 +1382,8 @@ static void parse_http_headers(struct tcp_conn *c)
 					max_upload = UPLOAD_MAX_SIZE;
 				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/update_bootweb ", 25) == 0)
 					max_upload = BOOTWEB_MAX_UIMAGE_SIZE;
+				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/syzygy_restore ", 25) == 0)
+					max_upload = BOOTWEB_MAX_UIMAGE_SIZE; /* 可选: 他家镜像全新安装 */
 				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/boot_ram ", 19) == 0)
 					max_upload = FIT_MAX_SIZE;
 				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/restore_mtd?mtd=", 26) == 0)

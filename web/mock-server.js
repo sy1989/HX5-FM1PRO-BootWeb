@@ -137,6 +137,8 @@ function handleApi(req, res, u, p) {
       return json(res, { ok: true, msg: '[模拟] 已把 o 链复位为安装时状态（仅进 BootWeb），请点左侧「重启」' });
     if (p.indexOf('/api/restore_oem_boot') === 0)
       return json(res, { ok: true, msg: '[模拟] 已卸载 BootWeb：删除自有 env，按勾选还原 bootzpon 劫持，正在重启' });
+    if (p === '/api/syzygy_restore')
+      return json(res, { ok: true, msg: '[模拟] Syzygy 引导恢复/全新安装完成（镜像窗口 + env 已重建），设备正在重启' });
     if (p === '/api/reboot')
       return json(res, { ok: true, msg: '[模拟] 设备正在重启' });
     if (p.indexOf('/api/flash_commit') === 0)

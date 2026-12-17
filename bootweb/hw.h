@@ -126,6 +126,15 @@
 #define BOOTWEB_IMG_NR_BLKS	6U
 #define BOOTWEB_MAX_UIMAGE_SIZE	0x40000U /* 256 KiB now; window holds 768 KiB */
 
+/* BootWeb 镜像链接基址任意: 自家 o 链 plain `bootm` 全程认镜像头, 自升级
+ * 按头加载、无需改 env。当前构建两个产物:
+ *  0x8f000000 标准版 bootweb-g7615.uImage;
+ *  0x81000000 迁移版 bootweb-migrate.uImage —— Syzygy o 链 `go 81000000 wps`
+ *  写死跳转的基址, 只有链接在此处的镜像能被他的引导链直接加载。
+ * 基址对引导内核无差别 (内核 FIT 在 0x8c000000, entry 另有地址),
+ * 仅要求不与 kernel1 预读区(0x88000000+)/FIT 暂存(0x8c000000)/
+ * bootweb 读取暂存(0x8e000000) 重叠。 */
+
 /* Boot state in mtd6 */
 #define ZXBW_STATE_MAGIC	0x5742585aU /* "ZXBW" LE */
 #define ZXBW_STATE_VERSION	1U
@@ -403,6 +412,21 @@ struct fw_probe {
 int fw_probe_image(const uint8_t *img, size_t img_len,
 		   struct fw_probe *pr, char *msg_buf, size_t msg_sz);
 int bootweb_self_update(const uint8_t *img, size_t img_len, char *msg_buf, size_t msg_sz);
+/* Syzygy o 链自动迁移: env 的 o 含 m6_ 特征时重写为我们的链并删除 m6_*。
+ * 返回 1=已迁移(调用方应 soc_reset), 0=非 Syzygy 布局(无需迁移), -1=失败。 */
+int syzygy_env_migrate(char *msg_buf, size_t msg_sz);
+/* Syzygy 引导还原/全新安装。
+ * img 非空 = 全新安装: 上传他家镜像写 A/B 双槽（跳坏块紧凑写, 任一槽
+ *   成功即可用, 供此前从未装过他家引导的设备）, 重建他家 env;
+ *   本引导自己的镜像 (镜像名相同) 会被拒绝。
+ * img 为空 = 常规还原: 只认 B 槽 (blk17-18) 的他家镜像（镜像名鉴别,
+ *   挡下因 A 区坏块溢写进 B 的本引导迁移镜像）; A 区好块够才回写 A,
+ *   A 区坏块过多则不动 A、仅恢复 env (他的链 m6_a 失败由 m6_b 从 B 引导)。
+ * env 重建 = 删我们的私有状态 (o/kstart/klen/kmode/zmode/zflags),
+ *   追加他家 o + m6_* 全套。
+ * 返回 0=成功(调用方安排重启), -1=失败(未改动任何状态)。 */
+int syzygy_restore_boot(const uint8_t *img, uint32_t img_len,
+			char *msg_buf, size_t msg_sz);
 /* mode: 0=自动(按文件大小) 1=padnand(整片等大补FF) 2=skipnand(紧凑跳坏块) */
 int mtd_restore_partition(uint32_t mtd_idx, const uint8_t *img, size_t img_len,
 			  int mode, char *msg_buf, size_t msg_sz);

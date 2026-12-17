@@ -13,6 +13,7 @@
 3. **镜像窗口免坏块操心**：mtd1 blk14–19（768 KiB），当前镜像上限 256 KiB；固定起点 `0x1c0000` 紧凑写入，`nand_read_skip_bad` 读写两侧对称跳坏块，坏块顺延无需任何记录变量。`bootm` 内存地址按机型指纹自动适配（固化 4 组原厂 dump 指纹，未知构建 fail-closed 拒绝），无需按运营商分别编译镜像。
 4. **开箱即用网页恢复台（`http://192.168.1.1/`）**：裸机直接驱动 ZX279132 网络硬件（G7615 含 2.5G + 3×1G LAN）交换机 / PP DMA / MDIO，网线插任意 LAN 口即连；内置轻量 DHCP 与流式 HTTP/TCP 栈，浏览器直传大固件。两步刷写（先只读探测、页面确认后写入）、UBI 就地增量更新（已有健康 UBI 仅擦写 kernel/rootfs/data 卷映射块）、FIT-FDT 运行时动态修补、全部分区流式备份下载、网页自升级（浏览器端 uImage 预检 + 设备端校验 + 单块授权写入逐页回读）、恢复引导原厂 / 卸载 BootWeb / 自定义运行链（o链）在线编辑。
 5. **配套安装工具**：Linux 安装器 `zx_bootweb_ctl`（`bootzpon-hook {check|apply|revert}`、BootWeb 安装/重装、字节级回读校验）、Windows 一键刷机 GUI / PowerShell 脚本、Telnet 免拆安装脚本、本地 mock 预览后台。
+6. **从 Syzygy 改版引导一键迁移**：`bootweb-migrate.uImage`（0x81000000 基址）写进他的 A/B 槽后，被他的 o 链 `go 81000000 wps` 直接加载执行，检测到 `m6_*` 环境特征即自动改写 `o` 为我们的链并删除其全部变量，重启后即纯本引导方案——无需串口、无需先回原厂。
 
 ---
 
@@ -45,7 +46,8 @@ ZTE-BootWeb/
 │   └── mk_webinc.py            # 将页面 gzip 后生成为 C 头 web.inc
 ├── bootweb/                    # AArch64 裸机恢复控制台与控制工具源码
 │   ├── start.S                 # 入口上下文保存、栈切换、BSS 清零、Cache/Timer 汇编原语
-│   ├── bootweb.ld              # 链接脚本（加载/运行基址 0x8f000000）
+│   ├── bootweb.ld              # 链接脚本（标准版基址 0x8f000000）
+│   ├── bootweb-migrate.ld      # 迁移版链接脚本（基址 0x81000000，兼容 Syzygy o 链 go 跳转）
 │   ├── main.c                  # 引导控制、3 秒物理按键检测窗、委托引导交接、FIT 加载跳转
 │   ├── hw.h / hw.c             # SPIFC SPI-NAND 驱动、GPIO/LED、UART0、CRC32/SHA-1、写保护白名单
 │   ├── ubi_flash.c             # UBI 扫描/就地更新、固件探测、FIT-FDT 动态修补、env 引导方式管理、BootWeb 自升级
@@ -130,7 +132,8 @@ python3 bootweb/install_from_telnet.py --host 192.168.1.1
 
 ### 第四步：升级 BootWeb 自身
 
-- **网页端升级（推荐）**：进入 `http://192.168.1.1/`，在 **「更新 BootWeb」** 区域选择新版镜像 `bootweb-g7615.uImage`（体积在 `4 KiB ~ 256 KiB` 之间），点击 **「上传并更新 BootWeb」**，提示校验写入成功后点击「立即重启设备」即可进入新版恢复台。
+- **网页端升级（推荐）**：进入 `http://192.168.1.1/`，在 **「更新 BootWeb」** 区域选择新版镜像（体积在 `4 KiB ~ 256 KiB` 之间），点击 **「上传并更新 BootWeb」**，提示校验写入成功后点击「立即重启设备」即可进入新版恢复台。
+  加载基址不做限制：o 链 `bootm` 全程认镜像头（loados 按头搬运、跳头内入口），标准版（0x8f000000）与迁移版（0x81000000）可随意互换升级，均无需改动任何环境变量。
 - **OpenWrt 命令行升级**：
   ```sh
   zx_bootweb_ctl update-bootweb /tmp/bootweb-g7615.uImage
@@ -153,6 +156,23 @@ python3 bootweb/install_from_telnet.py --host 192.168.1.1
 
 ---
 
+### 从 Syzygy 改版引导（M6.x-OPEN）一键迁移
+
+已刷他人改版引导（Syzygy `o=run m6_a; run m6_b` 双槽方案）的设备，无需串口、无需先还原原厂：
+
+1. 下载 Release 中的 **`bootweb-migrate.uImage`**（0x81000000 基址，与他的 `go 81000000` 写死跳转一致；标准版基址不同、塞进去会跳空地址，勿用）。
+2. 在他的恢复台分区刷写界面（或任何能写 mtd1 镜像窗口的方式），将其写入他的 A 槽（blk14 起，`0x1c0000`）。
+3. 重启。开机他的 o 链照常 `bootm start/loados` 把迁移镜像加载到 0x81000000 并 `go` 过去，argv 携带的 `"wps"` 触发迁移：BootWeb 检测到 env 的 `m6_*` 特征后，自动把 `o` 重写为我们的链、删除他全部 `m6_*` 变量（`bootcmd` 原厂值与 bootzpon 补丁不动），随后自动重启。
+4. 重启后即纯本方案引导；因尚未记录已装系统，设备自动进入 `http://192.168.1.1/` 网页恢复台，直接刷入 OpenWrt 即可。此后可随时用 `bootweb-g7615.uImage` 网页自升级换回标准版。
+
+> 迁移只写 env（自带 CRC 逐页回读校验）与镜像窗口，不触碰 kernel1 与后端分区；`run o` 万一失败仍落原厂 `bootcmd` 兜底。
+
+> **迁移是可逆的**：迁移只覆盖他的 A 槽（blk14–15），B 槽（blk17–18）原样保留。想回到他的引导时，在恢复台 **「原厂引导与卸载 BootWeb」** 区域点 **「恢复 Syzygy 改版引导」**：BootWeb 校验 B 槽镜像完好（头/数据 CRC + 0x81000000 基址）后复制回 A 槽，并重建他的 `o=run m6_a; run m6_b` 与全部 `m6_*` 变量（删除本引导的状态变量），自动重启即回到他的引导系统。注意 A 槽迁移后是本引导自己的镜像（基址相同、无法区分），所以还原只认 B 槽作源。
+
+> **也支持从零安装他家引导**：在上述按钮旁选择他家发布的 bootweb 镜像文件再点「恢复 Syzygy 改版引导」，即走「全新安装」——镜像经完整 uImage 校验后写入 A/B 双槽（跳坏块紧凑写，与他家 U-Boot 读取路径对称，任一槽成功即可用）并重建他的 env，此前从未装过他家引导的设备同样适用。
+
+---
+
 ## 从源码编译
 
 ### 编译依赖（Ubuntu / Debian 示例）
@@ -171,7 +191,8 @@ make dist
 ```
 
 构建完成后将在 `dist/` 目录下生成以下文件：
-- `dist/bootweb-g7615.uImage` —— `ZX279132`（G7615 / HX5-FM1Pro）BootWeb 裸机镜像（可用于网页自升级或命令行更新）
+- `dist/bootweb-g7615.uImage` —— `ZX279132`（G7615 / HX5-FM1Pro）BootWeb 裸机镜像，标准版基址 0x8f000000（可用于网页自升级或命令行更新）
+- `dist/bootweb-migrate.uImage` —— 迁移版镜像，基址 0x81000000 的 Syzygy o 链兼容版（见上文迁移小节；日常安装用标准版）
 - `dist/ZTE-BootWeb-Windows刷机工具.zip` —— Windows 一键刷机工具完整发布包（已内嵌镜像并自动识别机型）
 - `dist/zx_bootweb_ctl` —— 设备端管理工具（静态链接，同时兼容原厂内核与 OpenWrt）
 - `dist/zx_bootweb_ctl_ponwrt` —— OpenWrt 系统精简版管理工具

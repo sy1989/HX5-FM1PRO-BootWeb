@@ -372,6 +372,27 @@ function doRestoreBootOem(){
   busy(true);postJSON('/api/restore_boot_oem').then(function(j){busy(false);notice(j.ok?(j.msg||'引导已恢复，请点左侧「重启」'):('失败: '+j.msg));})
     .catch(function(e){busy(false);notice('请求失败');});
 }
+function doSyzygyRestore(){
+  var fi=$('syzygyImg'),f=fi&&fi.files[0];
+  var msg;
+  if(f){
+    msg='确认全新安装 Syzygy 改版引导？\n\n'
+      +'已选择镜像 '+f.name+'，将校验后写入 A 槽 (blk14-15) 与 B 槽 (blk17-18)（跳坏块写入，任一槽成功即可用），并重建他的 env（o=run m6_a; run m6_b 与全部 m6_* 变量，删除本引导的 o/kstart/klen/kmode 等状态）→ 自动重启进入他的引导。\n'
+      +'适用场景：此前未装过 Syzygy 引导（B 槽无备份），用 Syzygy(自闭) G7615 U-Boot 发布的镜像直接安装。\n'
+      +'注意：恢复后本 BootWeb 不再接管开机流程；bootcmd 原厂值与 bootzpon 劫持两家一致，均不受影响。';
+  }else{
+    msg='确认恢复 Syzygy 改版引导？\n\n'
+      +'将执行：校验 B 槽 (blk17-18) 他的备份镜像完好 → 复制回 A 槽 (blk14-15) → 重建他的 env（o=run m6_a; run m6_b 与全部 m6_* 变量，删除本引导的 o/kstart/klen/kmode 等状态）→ 自动重启进入他的引导。\n'
+      +'适用场景：此前用 bootweb-migrate.uImage 从 Syzygy 引导迁移过来（B 槽留有他的原样备份）。注意 A 槽现在是本引导的迁移镜像，不能作源，所以不选镜像时只认 B 槽。\n'
+      +'若 B 槽无有效镜像（如从未装过 Syzygy 引导），请在本按钮上方选择 Syzygy(自闭) G7615 U-Boot 镜像文件走「全新安装」。\n'
+      +'注意：恢复后本 BootWeb 不再接管开机流程；bootcmd 原厂值与 bootzpon 劫持两家一致，均不受影响。';
+  }
+  if(!confirm(msg))return;
+  busy(true);notice(f?'正在全新安装 Syzygy 引导（镜像写入 A/B 双槽 + env 重建）...':'正在恢复 Syzygy 引导（B 槽 → A 槽 + env 重建）...');
+  var req=f?postFile('/api/syzygy_restore',f,null):postJSON('/api/syzygy_restore');
+  req.then(function(j){busy(false);notice(j.ok?(j.msg||'恢复完成，设备正在重启'):('失败: '+j.msg));})
+    .catch(function(e){busy(false);notice('请求失败');});
+}
 function doReboot(){
   if(!confirm('确认立即重启设备？'))return;
   postJSON('/api/reboot').then(function(j){notice(j.ok?(j.msg||'设备正在重启'):('失败: '+j.msg));}).catch(function(){notice('请求失败');});
@@ -538,6 +559,7 @@ function init(){
   e=$('restoreOem');if(e)e.onclick=doRestoreOem;
   e=$('restoreBootOem');if(e)e.onclick=doRestoreBootOem;
   e=$('uninstallBw');if(e)e.onclick=doRestoreOem;
+  e=$('syzygyRestoreBtn');if(e)e.onclick=doSyzygyRestore;
   var desc=$('sysFullDesc');if(desc)desc.textContent='刷写分两步：先「上传并检测」（识别包类型、内核是否有独立分区、DTB 声明布局并提示写入涉及哪些原厂 mtd 分区），确认后再「确认写入」。写入位置按包内 DTB 声明，无声明自动探测；仅 mtd1（U-Boot 区）永不写入，其余分区按声明写入。内核有独立分区时默认委托 bootcmd 引导（可切换）；内核在 UBI 卷内则固定 bootweb 读内存。检测到可利用的 UBI 卷时默认就地更新（只擦已用块），否则全量建区。';
   var upgNote=$('upgNote');if(upgNote)upgNote.textContent='上传 bootweb-g7615.uImage（4 KiB ~ 256 KiB），仅替换 mtd1 blk14–19 的 bootweb 镜像，不改 bootcmd/引导链。';
   var cardHint=$('cardHint');if(cardHint)cardHint.innerHTML='每分区一张卡片：点「下载备份」保存原厂分区；除 <b>mtd1 u-boot</b>（含 BTL 与 U-Boot 代码）始终只读外，其余分区均可直接上传镜像写回（含原厂参数/校准/kernel1，写前请确认用途）。擦除块 128 KiB，起始/大小逐行对应原厂 <code>/proc/mtd</code>。mtd12 rootfs1 / mtd13 rootfs2 是内核从 UBI 卷虚拟的块设备，无独立 Flash 区域，不备份。U-Boot env 位于 <b>mtd1 u-boot</b> 尾部 <code>0x280000</code>（块 20–23，每块 128 KiB）；读写 env 请用「bootweb 与 env」面板。';

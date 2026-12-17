@@ -12,9 +12,7 @@ int bootweb_main(int argc, char *const argv[])
 	char sn[32];
 	struct zxbw_state st;
 	int enter_web = 0;
-
-	(void)argc;
-	(void)argv;
+	int i, syzygy_wps = 0;
 
 	/* U-Boot 2016.01 bootm calls standalone ep twice (FAKE_GO then GO) */
 	if (g_bootm_magic_once != 0x4f4e4345U)
@@ -32,11 +30,37 @@ int bootweb_main(int argc, char *const argv[])
 	bprintf("\n[BootWeb] ZTE %s BootWeb %s (NAND ID=%02x %02x %02x)\n",
 		hw_get_model_name(), BOOTWEB_VERSION, nand_id[0], nand_id[1], nand_id[2]);
 
+	/* Syzygy 迁移触发器: 他家 o 链 `go 81000000 wps` 传入的 argv 是唯一
+	 * 触发签名 (自家 o 链 plain bootm 不带该参数; RAM magic/env/按键另走
+	 * 各自通道)。仅当 env 同时具备他的 m6_* 特征时改写 o 链并重启 ——
+	 * 迁移后开机即纯我们的引导, 无已装系统则自动进 Web 恢复台。 */
+	for (i = 0; i < argc; i++)
+		if (argv[i] && bw_strcmp(argv[i], "wps") == 0) {
+			syzygy_wps = 1;
+			break;
+		}
+
 	/* 解析写入布局 (持久锁 → flash 探测 → OEM 默认)，引导链与刷写引擎都依赖它。
 	 * env 的 bootcmd 不在开机时对账: 刷写/切换引导方式/自升级/启动已安装
 	 * 系统这些「改变状态的操作」各自负责写入; 开机只做只读校验
 	 * (uboot_env_delegate_chain_ok), env 未生效时由读内存兜底保证本次能启动。 */
 	bw_layout_init();
+
+	if (syzygy_wps) {
+		char mig_msg[128];
+		int rc = syzygy_env_migrate(mig_msg, sizeof(mig_msg));
+
+		if (rc > 0) {
+			/* 他的链在 `run o` 之后还跟着 `run m6_b` 引导 B 槽,
+			 * 必须立即重启让新 env 生效, 不能继续跑。 */
+			bprintf("[BootWeb] Migration done -> rebooting to apply.\n");
+			mdelay(200);
+			soc_reset();
+		}
+		if (rc < 0)
+			bprintf("[BootWeb] Syzygy migrate failed: %s\n", mig_msg);
+		/* rc == 0: env 已是我们的链, 照常走下面的正常流程 */
+	}
 
 	zxbw_load_state(&st);
 	zxbw_get_identity(mac, sn);

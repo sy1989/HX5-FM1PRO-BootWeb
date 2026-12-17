@@ -2895,9 +2895,18 @@ int validate_bootweb_uimage(const uint8_t *img, size_t img_len,
 		}
 		(void)tail;
 	}
-	if (be32_r(img + 16U) != 0x8f000000U || be32_r(img + 20U) != 0x8f000000U) {
-		bsnprintf(msg_buf, msg_sz, "加载/入口地址校验失败，非 BootWeb 镜像");
-		return -1;
+	/* 加载/入口地址不设白名单: 自家 o 链 plain `bootm` 全程认镜像头,
+	 * 链接基址任意 (标准版 0x8f000000 / 迁移版 0x81000000 / 未来其他),
+	 * 自升级均按头加载执行, 无需改 env。仅要求 load == ep —— 无压缩
+	 * standalone 镜像必须加载即运行, mkimage_standalone 恒等值产出。 */
+	{
+		uint32_t load = be32_r(img + 16U), ep = be32_r(img + 20U);
+
+		if (load != ep) {
+			bsnprintf(msg_buf, msg_sz,
+				  "加载地址 0x%08x 与入口地址 0x%08x 不一致", load, ep);
+			return -1;
+		}
 	}
 	if (img[28] != 17U || img[29] != 22U || img[30] != 1U || img[31] != 0U) {
 		bsnprintf(msg_buf, msg_sz, "架构或镜像类型不匹配（非 ARM64 Standalone BootWeb）");
@@ -3300,6 +3309,335 @@ int zxbw_env_set(const char *key, const char *value, char *msg, size_t msg_sz)
 	if (!found)
 		items[ni++] = kv_new;
 	return env_write_items(items, ni, msg, msg_sz);
+}
+
+/* ---------- Syzygy o 链自动迁移 ----------
+ * 他的引导链 env: o=run m6_a; run m6_b, m6_go=...; go 81000000 wps。
+ * 迁移版镜像 (0x81000000 基址) 被他的链 `go` 进入时 argv 带 "wps"
+ * (main.c 检测, 自家 bootm 链无此参数), 此处把 env 的 o 重写为我们的
+ * 安装期链并删除全部 m6_* 变量。bootzpon 名槽补丁两家同款无需处理;
+ * bootcmd 保持原厂值不动 (run o 失败时落回原厂引导兜底)。写回经
+ * write_verified_env_block 逐页回读校验; 成功后调用方 soc_reset 重启,
+ * 下次开机起 U-Boot 读到新 env, 纯我们的引导。 */
+static const char SYZYGY_ENV_PREFIX[] = "m6_";
+static const char BW_O_CHAIN_INSTALL[] =
+	"nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000";
+
+int syzygy_env_migrate(char *msg_buf, size_t msg_sz)
+{
+	uint32_t ent_off[ENV_MAX_ENTRIES], ent_len[ENV_MAX_ENTRIES];
+	char *items[ENV_MAX_ENTRIES + 2];
+	const size_t pfx_len = bw_strlen(SYZYGY_ENV_PREFIX);
+	int n, i, ni = 0, found_m6 = 0, found_o = 0;
+
+	if (env_load_live(ent_off, ent_len, &n) < 0) {
+		if (msg_buf)
+			bsnprintf(msg_buf, msg_sz, "env 块读取或 CRC 校验失败，拒绝迁移");
+		return -1;
+	}
+	for (i = 0; i < n; i++) {
+		const char *e = (const char *)&s_env_buf[ent_off[i]];
+		int kl = env_item_keylen(e);
+
+		/* 删除他的 m6_* 全套链变量 */
+		if (kl >= (int)pfx_len &&
+		    bw_memcmp(e, SYZYGY_ENV_PREFIX, pfx_len) == 0) {
+			found_m6 = 1;
+			continue;
+		}
+		/* o 变量原位替换为我们的链 */
+		if (kl == 1 && e[0] == 'o') {
+			items[ni++] = (char *)BW_O_CHAIN_INSTALL;
+			found_o = 1;
+			continue;
+		}
+		items[ni++] = (char *)e; /* NUL-terminated inside s_env_buf */
+	}
+	if (!found_m6)
+		return 0; /* 非 Syzygy 布局 (或已迁移过), 无事可做 */
+	if (!found_o)
+		items[ni++] = (char *)BW_O_CHAIN_INSTALL;
+
+	bprintf("[BootWeb] Syzygy o-chain (m6_*) detected -> migrating env...\n");
+	if (env_write_items(items, ni, msg_buf, msg_sz) != 0)
+		return -1;
+	bprintf("[BootWeb] env migrated: o -> our chain, m6_* removed.\n");
+	return 1;
+}
+
+/* ---------- Syzygy 引导还原（B 槽镜像复制回 A 槽 + 重建他的 env） ----------
+ * 迁移时只覆盖了 A 槽 (blk14 起) 并改写 env，B 槽 (blk17-18) 原样未动。
+ * 还原 = 校验 B 槽仍是他家 uImage（头魔数 + 头 CRC + load=ep=0x81000000
+ * + 数据 CRC）→ 整槽读入内存 → 擦写复制回 A 槽（逐页回读校验）→
+ * 一次重建 env：删除我们的引导链与私有状态（o/kstart/klen/kmode/
+ * zmode/zflags），追加他家完整 o 链与 m6_* 变量（值逐字取自他家
+ * U-Boot 二进制内嵌 env 定义）。bootcmd 原厂值与 bootzpon 名槽补丁
+ * 两家一致，不动。成功后调用方安排重启，开机即回到他家引导。 */
+#define SYZYGY_A_START_BLK	14U	/* 0x1c0000, 他家 A 槽 */
+#define SYZYGY_B_START_BLK	17U	/* 0x220000, 他家 B 槽 */
+#define SYZYGY_SLOT_BLKS	2U	/* 每槽 2 块 = 256 KiB */
+#define SYZYGY_SLOT_BYTES	(SYZYGY_SLOT_BLKS * NAND_BLOCK_SIZE)
+#define SYZYGY_IMG_BASE		0x81000000U
+/* 跳坏块搜索上限 (U-Boot nand read/write 对称跳坏块, 读写按同一路径):
+ * A 槽 blk14..16 —— 故意不含 blk17+, A 区坏块过多(好块不足 2 块)时
+ * 直接报错, 绝不让 A 的紧凑写入越界冲掉 B 槽他家备份镜像;
+ * B 槽 blk17..19 —— 不越 blk20 (env 区)。 */
+#define SYZYGY_A_SPAN_BLKS	3U
+#define SYZYGY_B_SPAN_BLKS	3U
+
+static const char *const SYZYGY_ENV_ITEMS[] = {
+	"o=run m6_a; run m6_b",
+	"m6_ra=nand read 89200000 1c0000 40000",
+	"m6_rb=nand read 89200000 220000 40000",
+	"m6_v=bootm start 89200000",
+	"m6_l=bootm loados",
+	"m6_go=dcache flush; icache flush; go 81000000 wps",
+	"m6_a=run m6_ra m6_v m6_l m6_go",
+	"m6_b=run m6_rb m6_v m6_l m6_go",
+};
+#define SYZYGY_ENV_NR_ITEMS \
+	(sizeof(SYZYGY_ENV_ITEMS) / sizeof(SYZYGY_ENV_ITEMS[0]))
+
+/* 跳坏块整槽读取: 与他家 U-Boot `nand read` (nand_read_skip_bad) 对称 ——
+ * 从 start_blk 起, 坏块跳过, 好块数据紧凑读满 SYZYGY_SLOT_BYTES。
+ * 他家链将来读该槽走的正是同一条物理块序列, 数据一一对应。 */
+static int syzygy_read_slot(uint32_t start_blk, uint32_t max_span, uint8_t *buf,
+			    char *msg_buf, size_t msg_sz, const char *tag)
+{
+	uint32_t got = 0, i;
+	uint32_t blk = start_blk;
+
+	for (i = 0; i < max_span && got < SYZYGY_SLOT_BYTES; i++, blk++) {
+		uint32_t p;
+
+		if (nand_block_is_bad(blk))
+			continue;
+		for (p = 0; p < NAND_PAGES_PER_BLK && got < SYZYGY_SLOT_BYTES; p++) {
+			if (nand_read_page(blk, p, buf + got) != 0) {
+				bsnprintf(msg_buf, msg_sz, "读取 %s块 %u 失败",
+					  tag, blk);
+				return -1;
+			}
+			got += NAND_PAGE_SIZE;
+		}
+	}
+	if (got < SYZYGY_SLOT_BYTES) {
+		bsnprintf(msg_buf, msg_sz,
+			  "%s区域 (blk%u..%u) 好块不足，无法读出整槽镜像",
+			  tag, start_blk, start_blk + max_span - 1U);
+		return -1;
+	}
+	return 0;
+}
+
+/* 跳坏块整槽写入: 从 start_blk 起, 坏块跳过, 把 buf 紧凑写进好块
+ * (与他家 U-Boot 读取路径对称), 逐页回读校验; 写不满说明好块不足。
+ * blk 位于镜像窗口内, 由授权钩子逐块放行。 */
+static int syzygy_write_slot(uint32_t start_blk, uint32_t max_span,
+			     const uint8_t *buf,
+			     char *msg_buf, size_t msg_sz, const char *tag)
+{
+	static uint8_t vpg[NAND_PAGE_SIZE];
+	uint32_t done = 0, i;
+	uint32_t blk = start_blk;
+
+	for (i = 0; i < max_span && done < SYZYGY_SLOT_BYTES; i++, blk++) {
+		uint32_t p;
+
+		if (nand_block_is_bad(blk))
+			continue;
+		hw_bootweb_img_allow(blk);
+		if (nand_erase_block(blk) != 0) {
+			hw_bootweb_img_disallow();
+			bsnprintf(msg_buf, msg_sz, "擦除 %s块 %u 失败", tag, blk);
+			return -1;
+		}
+		for (p = 0; p < NAND_PAGES_PER_BLK && done < SYZYGY_SLOT_BYTES; p++) {
+			if (nand_write_page(blk, p, buf + done) != 0) {
+				hw_bootweb_img_disallow();
+				bsnprintf(msg_buf, msg_sz, "写入 %s失败 (%u:%u)",
+					  tag, blk, p);
+				return -1;
+			}
+			if (nand_read_page(blk, p, vpg) != 0 ||
+			    bw_memcmp(buf + done, vpg, NAND_PAGE_SIZE) != 0) {
+				hw_bootweb_img_disallow();
+				bsnprintf(msg_buf, msg_sz, "校验 %s失败 (%u:%u)",
+					  tag, blk, p);
+				return -1;
+			}
+			done += NAND_PAGE_SIZE;
+		}
+		hw_bootweb_img_disallow();
+	}
+	if (done < SYZYGY_SLOT_BYTES) {
+		bsnprintf(msg_buf, msg_sz,
+			  "%s区域 (blk%u..%u) 好块不足，无法容纳整槽镜像",
+			  tag, start_blk, start_blk + max_span - 1U);
+		return -1;
+	}
+	return 0;
+}
+
+/* 他家 uImage 校验: 魔数 / 头 CRC / 他家基址 / 数据 CRC。
+ * 通过返回 payload 长度 (ih_size), 失败返回 -1 并在 msg_buf 给出原因。 */
+static int syzygy_validate_uimage(const uint8_t *buf, char *msg_buf, size_t msg_sz)
+{
+	uint8_t hdr[64];
+	uint32_t ih_size, hcrc_stored, hcrc_calc, dcrc_stored, dcrc_calc;
+
+	bw_memcpy(hdr, buf, 64U);
+	if (be32_r(hdr + 0) != 0x27051956U) {
+		bsnprintf(msg_buf, msg_sz, "镜像不是 uImage 格式");
+		return -1;
+	}
+	/* 镜像名鉴别: 本引导镜像名为 BOOTWEB_IH_NAME ("G7615 BootWeb")。
+	 * 迁移后 A 区坏块多时, 我们的迁移镜像可能被溢写进 B 区 —— 与他家
+	 * 镜像同基址 0x81000000, 从头部分辨不出, 用镜像名挡住, 避免把
+	 * 自己的镜像当他家备份还原 (还原后会被他的链再次加载触发重迁移)。 */
+	if (bw_memcmp(buf + 32U, BOOTWEB_IH_NAME, BOOTWEB_IH_NAME_LEN) == 0) {
+		bsnprintf(msg_buf, msg_sz,
+			  "这是本引导自己的镜像 (%s)，不是他家备份", BOOTWEB_IH_NAME);
+		return -1;
+	}
+	hcrc_stored = be32_r(hdr + 4U);
+	bw_memset(hdr + 4U, 0, 4U);
+	hcrc_calc = crc32_ieee(hdr, 64U);
+	if (hcrc_calc != hcrc_stored) {
+		bsnprintf(msg_buf, msg_sz, "镜像头部 CRC 校验失败");
+		return -1;
+	}
+	if (be32_r(hdr + 16U) != SYZYGY_IMG_BASE ||
+	    be32_r(hdr + 20U) != SYZYGY_IMG_BASE) {
+		bsnprintf(msg_buf, msg_sz, "镜像基址不是他家 0x81000000");
+		return -1;
+	}
+	ih_size = be32_r(hdr + 12U);
+	if (ih_size < 4096U || ih_size > SYZYGY_SLOT_BYTES - 64U) {
+		bsnprintf(msg_buf, msg_sz, "镜像长度字段异常 (%u 字节)", ih_size);
+		return -1;
+	}
+	dcrc_stored = be32_r(hdr + 24U);
+	dcrc_calc = crc32_ieee(buf + 64U, ih_size);
+	if (dcrc_calc != dcrc_stored) {
+		bsnprintf(msg_buf, msg_sz, "镜像数据 CRC 校验失败");
+		return -1;
+	}
+	return (int)ih_size;
+}
+
+int syzygy_restore_boot(const uint8_t *img, uint32_t img_len,
+			char *msg_buf, size_t msg_sz)
+{
+	static uint8_t slot_buf[SYZYGY_SLOT_BYTES];
+	static const char *const drop_keys[] = {
+		"o", "kstart", "klen", "kmode", "zmode", "zflags",
+	};
+	uint32_t ent_off[ENV_MAX_ENTRIES], ent_len[ENV_MAX_ENTRIES];
+	uint32_t d;
+	char *items[ENV_MAX_ENTRIES + SYZYGY_ENV_NR_ITEMS];
+	int n, i, ni = 0, dropped, ok_a = 0, ok_b = 0;
+
+	/* 1. 取镜像。NAND 读写跳坏块（与他家 U-Boot nand_read_skip_bad 对称），
+	 * 无需槽区固定块全好。
+	 * 上传模式 (img 非空) = 全新安装: 校验后 A/B 双槽尽力写入, 任一槽
+	 * 成功即可用（他的链 m6_a/m6_b 顺序尝试）, 供此前从未装过他家引导
+	 * 的设备; 常规还原 (img 为空) = 只认 B 槽 —— 迁移后 A 槽是我们自己
+	 * 的迁移镜像, 头部与他家镜像同基址无法区分, 拿它当源会在 env 恢复
+	 * 后被他的链再次加载触发自动迁移死循环。 */
+	if (img != NULL) {
+		if (img_len < 64U + 4096U || img_len > SYZYGY_SLOT_BYTES) {
+			bsnprintf(msg_buf, msg_sz,
+				  "上传镜像大小无效 (%u 字节，需 4 KiB ~ 256 KiB)",
+				  img_len);
+			return -1;
+		}
+		bw_memset(slot_buf, 0xff, sizeof(slot_buf));
+		bw_memcpy(slot_buf, img, img_len);
+		if (syzygy_validate_uimage(slot_buf, msg_buf, msg_sz) < 0)
+			return -1;
+
+		ok_a = syzygy_write_slot(SYZYGY_A_START_BLK, SYZYGY_A_SPAN_BLKS,
+					 slot_buf, msg_buf, msg_sz, "A 槽") == 0;
+		if (ok_a)
+			bprintf("[BootWeb] Syzygy slot A written (%u bytes payload).\n",
+				img_len - 64U);
+		ok_b = syzygy_write_slot(SYZYGY_B_START_BLK, SYZYGY_B_SPAN_BLKS,
+					 slot_buf, msg_buf, msg_sz, "B 槽") == 0;
+		if (ok_b)
+			bprintf("[BootWeb] Syzygy slot B written.\n");
+		if (!ok_a && !ok_b)
+			return -1;	/* msg_buf 已带最后一个槽的失败原因 */
+		if (!ok_a || !ok_b)
+			bprintf("[BootWeb] Syzygy single-slot install (one region short of good blocks).\n");
+	} else {
+		/* 常规还原只认 B 槽（迁移时的原样备份）。B 里的镜像还必须
+		 * 确是他家的: A 区坏块多时我们的迁移镜像可能被溢写进 B 区,
+		 * 同基址, 由 syzygy_validate_uimage 的镜像名鉴别挡下。 */
+		char why[80];
+		int rc = -1;
+
+		if (syzygy_read_slot(SYZYGY_B_START_BLK, SYZYGY_B_SPAN_BLKS,
+				     slot_buf, msg_buf, msg_sz, "B 槽") == 0)
+			rc = syzygy_validate_uimage(slot_buf, msg_buf, msg_sz);
+		if (rc < 0) {
+			bsnprintf(why, sizeof(why), "%s", msg_buf);
+			bsnprintf(msg_buf, msg_sz,
+				  "B 槽 (blk17-18) 不能作为他家备份源：%s。可在此界面选择他家镜像文件，走「全新安装」写入",
+				  why);
+			return -1;
+		}
+		/* A 区好块够才回写 A (B→A); 坏块过多则不动 A, 仅恢复 env,
+		 * 他的链 m6_a 读 A 失败后由 m6_b 从 B 槽引导 */
+		ok_a = syzygy_write_slot(SYZYGY_A_START_BLK, SYZYGY_A_SPAN_BLKS,
+					 slot_buf, msg_buf, msg_sz, "A 槽") == 0;
+		bprintf("[BootWeb] Syzygy slot B -> A %s.\n",
+			ok_a ? "copied" :
+			       "skipped (A short of good blocks), env-only restore");
+	}
+
+	/* 2. 重建 env: 删我们的链与私有状态, 追加他家全套变量 */
+	if (env_load_live(ent_off, ent_len, &n) < 0) {
+		bsnprintf(msg_buf, msg_sz, "env 块读取或 CRC 校验失败，拒绝写入");
+		return -1;
+	}
+	for (i = 0; i < n; i++) {
+		const char *e = (const char *)&s_env_buf[ent_off[i]];
+		int kl = env_item_keylen(e);
+
+		dropped = 0;
+		if (kl >= 3 && bw_memcmp(e, "m6_", 3) == 0)
+			dropped = 1;	/* 他家变量下面统一重新追加 */
+		for (d = 0; d < sizeof(drop_keys) / sizeof(drop_keys[0]); d++) {
+			if (kl == (int)bw_strlen(drop_keys[d]) &&
+			    bw_memcmp(e, drop_keys[d], bw_strlen(drop_keys[d])) == 0) {
+				dropped = 1;
+				break;
+			}
+		}
+		if (!dropped)
+			items[ni++] = (char *)e;
+	}
+	for (i = 0; i < (int)SYZYGY_ENV_NR_ITEMS; i++)
+		items[ni++] = (char *)SYZYGY_ENV_ITEMS[i];
+	if (env_write_items(items, ni, msg_buf, msg_sz) != 0)
+		return -1;
+
+	bprintf("[BootWeb] Syzygy env restored (o + m6_*), reboot to take effect.\n");
+	if (img != NULL) {
+		if (ok_a)
+			bsnprintf(msg_buf, msg_sz,
+				  "Syzygy 引导安装完成（镜像已写入 A/B 双槽，env 已重建），重启后生效");
+		else
+			bsnprintf(msg_buf, msg_sz,
+				  "Syzygy 引导安装完成（A 槽 blk14-16 好块不足，仅写入 B 槽；env 已重建），重启后生效。注意：A 区若残留本引导旧镜像，他家链 m6_a 会优先加载——标准版基址不同会引导失败，迁移版会自动迁回本引导");
+	} else {
+		bsnprintf(msg_buf, msg_sz,
+			  ok_a ?
+			  "Syzygy 引导还原完成（B 槽镜像已回写 A 槽，env 已重建），重启后生效" :
+			  "Syzygy 引导还原完成（A 区坏块过多未回写 A，仅恢复 env，他的链将从 B 槽引导），重启后生效");
+	}
+	return 0;
 }
 
 int zxbw_env_replace(const char *text, size_t len, char *msg, size_t msg_sz)

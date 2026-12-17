@@ -102,8 +102,13 @@ env 不在分区刷写里：改自定义运行链（o链）、整块备份/刷�
 <div class="row"><button id="envImgWrite" type="button" disabled>刷写 env 整区</button><span id="envImgNote" class="hint"></span></div>
 <div class="prow" id="envImgProgRow" hidden><progress class="pbar" id="envImgBar" max="100" value="0"></progress><span class="hint" id="envImgProgNote"></span></div>
 <small>写入前校验镜像里至少有一个 CRC 合法的 env 块，随机的 512 KiB 文件会被拒绝；但镜像里的 MAC、bootcmd、mtdparts 会<b>原样覆盖</b>（别机备份会连同 MAC 一起改掉）。镜像是好块紧凑顺序（skipnand），可刷到坏块分布不同的设备上；刷坏 env 只能串口救援，务必先在本机留一份当前镜像。</small></details></details>
-<details id="oemBox"><summary>原厂引导与卸载 BootWeb（高级操作，点击展开）</summary>
-<div class="row" style="margin-top:12px"><button id="restoreOem" type="button">卸载 BootWeb 并恢复原厂引导</button></div>
+<details id="syzygyBox"><summary>恢复 Syzygy(自闭) U-Boot（高级操作，点击展开）</summary>
+<label for="syzygyImg">Syzygy(自闭) G7615 U-Boot 镜像（可选：此前未装过 Syzygy 引导、B 槽无备份时选择，走「全新安装」写入 A/B 双槽，任一槽成功即可）</label>
+<input id="syzygyImg" type="file" accept=".uImage,.img,.bin">
+<div class="row" style="margin-top:12px"><button id="syzygyRestoreBtn" type="button" title="不选镜像: 校验 B 槽 (blk17-18) 他的备份镜像 → 复制回 A 槽并重建他的 o 链与 m6_* 环境变量；选镜像: 全新安装, 写入 A/B 双槽。重启后回到 Syzygy 改版引导">恢复 Syzygy 改版引导</button></div>
+<small>从本 BootWeb 一键回到 Syzygy 改版引导：不选镜像时从 B 槽 (blk17-18) 备份还原（迁移时自动留的），选镜像则全新安装到 A/B 双槽。完成后重建 Syzygy 的 o 链与 m6_* 环境变量并重启，BootWeb 不再接管开机流程。</small></details>
+<details id="oemBox"><summary>卸载 BootWeb 并恢复原厂引导（高级操作，点击展开）</summary>
+<div class="row"><button id="restoreOem" type="button">卸载 BootWeb 并恢复原厂引导</button></div>
 <label class="chk"><input id="restoreSaveenv" type="checkbox" checked>卸载时同时还原 bootzpon 劫持（改回原厂 bootzpon；取消勾选则保留劫持，仅还原 env）</label>
 <small>「卸载并恢复原厂引导」会还原原厂 env（删除 <code>o</code>/<code>kstart</code>/<code>klen</code>/<code>kmode</code>；可勾选是否同时还原 bootzpon 劫持；若还原失败不会阻塞卸载，env 已无 <code>o</code>，<code>run o</code> 为空操作、不影响启动，可稍后用刷机工具撤销劫持）。<b>卸载后 BootWeb 将无法使用，也无法再启动第三方系统</b>；请先确认已把原厂其他分区（mtd8 ~ mtd11 等）刷回原厂备份。</small></details>
 </section>

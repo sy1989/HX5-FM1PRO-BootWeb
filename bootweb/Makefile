@@ -13,12 +13,15 @@ LINUX_CC ?= $(CC)
 
 CFLAGS := -Os -ffreestanding -fno-builtin -fno-stack-protector -fno-pic \
 	-mstrict-align -mgeneral-regs-only -ffixed-x18 -Wall -Wextra -Werror
-LDFLAGS := -nostdlib -static -Wl,--no-warn-rwx-segments -T bootweb.ld
+LD_BASE := -nostdlib -static -Wl,--no-warn-rwx-segments
 
 SRCS_C := hw.c ubi_flash.c eth_httpd.c main.c
 OBJS := start.o $(SRCS_C:.c=.o)
 
-all: bootweb-g7615.uImage ctl/zx_bootweb_ctl ctl/zx_bootweb_ctl_ponwrt
+# 两个构建产物共享同一组 .o，仅链接基址不同:
+#   bootweb-g7615.uImage   0x8f000000 标准版（自家 o 链 plain bootm 认头加载）
+#   bootweb-migrate.uImage 0x81000000 迁移版（兼容 Syzygy o 链 `go 81000000 wps`）
+all: bootweb-g7615.uImage bootweb-migrate.uImage ctl/zx_bootweb_ctl ctl/zx_bootweb_ctl_ponwrt
 
 web.inc: ../tools/page.py ../tools/mk_webinc.py ../web/index.html ../web/app.css ../web/core.js ../web/app.js
 	python3 ../tools/mk_webinc.py web.inc
@@ -30,13 +33,22 @@ start.o: start.S
 	$(CC) $(CFLAGS) -c $< -o $@
 
 bootweb-g7615.elf: $(OBJS) bootweb.ld
-	$(CC) $(CFLAGS) $(OBJS) $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $(OBJS) $(LD_BASE) -T bootweb.ld -o $@
 
 bootweb-g7615.bin: bootweb-g7615.elf
 	$(OBJCOPY) -O binary $< $@
 
 bootweb-g7615.uImage: bootweb-g7615.bin mkimage_standalone.py
 	python3 mkimage_standalone.py bootweb-g7615.bin $@ 0x8f000000 "G7615 BootWeb"
+
+bootweb-migrate.elf: $(OBJS) bootweb-migrate.ld
+	$(CC) $(CFLAGS) $(OBJS) $(LD_BASE) -T bootweb-migrate.ld -o $@
+
+bootweb-migrate.bin: bootweb-migrate.elf
+	$(OBJCOPY) -O binary $< $@
+
+bootweb-migrate.uImage: bootweb-migrate.bin mkimage_standalone.py
+	python3 mkimage_standalone.py bootweb-migrate.bin $@ 0x81000000 "G7615 BootWeb"
 
 ctl/zx_bootweb_ctl: ctl/zx_bootweb_ctl.c
 	$(LINUX_CC) -Os -s -static -Wall -Wextra -Werror $< -o $@
@@ -45,6 +57,7 @@ ctl/zx_bootweb_ctl_ponwrt: ctl/zx_bootweb_ctl.c
 	$(LINUX_CC) -DPONWRT_FIRMWARE -Os -s -static -Wall -Wextra -Werror $< -o $@
 
 clean:
-	rm -f *.o *.elf *.bin web.inc bootweb-g7615.uImage ctl/zx_bootweb_ctl ctl/zx_bootweb_ctl_ponwrt
+	rm -f *.o *.elf *.bin web.inc bootweb-g7615.uImage bootweb-migrate.uImage \
+	      ctl/zx_bootweb_ctl ctl/zx_bootweb_ctl_ponwrt
 
 .PHONY: all clean
