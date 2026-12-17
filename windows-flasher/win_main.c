@@ -134,11 +134,11 @@ static DWORD WINAPI worker_thread(LPVOID lp)
 	} else if (arg->action == ACT_BOOTWEB) {
 		rc = flasher_enter_bootweb(&arg->cfg, &cb);
 	} else if (arg->action == ACT_HOOK_CHECK) {
-		rc = flasher_saveenv_hook(&arg->cfg, &cb, FLASHER_HOOK_CHECK);
+		rc = flasher_bootzpon_hook(&arg->cfg, &cb, FLASHER_HOOK_CHECK);
 	} else if (arg->action == ACT_HOOK_APPLY) {
-		rc = flasher_saveenv_hook(&arg->cfg, &cb, FLASHER_HOOK_APPLY);
+		rc = flasher_bootzpon_hook(&arg->cfg, &cb, FLASHER_HOOK_APPLY);
 	} else if (arg->action == ACT_HOOK_REVERT) {
-		rc = flasher_saveenv_hook(&arg->cfg, &cb, FLASHER_HOOK_REVERT);
+		rc = flasher_bootzpon_hook(&arg->cfg, &cb, FLASHER_HOOK_REVERT);
 	}
 
 	PostMessageW(arg->hwnd, WM_APP_DONE, (WPARAM)arg->action, (LPARAM)(rc == 0 ? 1 : 0));
@@ -202,8 +202,8 @@ static void start_action(enum worker_action act)
 			? L"• 按当前选项，刷入完成后不会自动重启，需稍后手动重启进入 BootWeb。\n"
 			: L"• 刷入完成后约 20~25 秒自动重启进入 BootWeb 网页台。\n";
 		const wchar_t *hook_line = arg->cfg.no_hook
-			? L"• 不打入 saveenv 钩子：下次启动 bootcmd 可能被原厂 U-Boot 恢复，BootWeb 引导或失效。\n"
-			: L"• 将打入 saveenv 钩子：保持 BootWeb 引导跨重启有效（仅改 8 字节字符串）。\n";
+			? L"• 不劫持 bootzpon：下次启动走原厂流程，BootWeb 引导将失效。\n"
+			: L"• 将劫持 bootzpon：保持 BootWeb 引导跨重启有效（仅改 16 字节槽 + 2 个指针）。\n";
 		wchar_t msg[1024];
 		_snwprintf(msg, 1024,
 			   L"确认将网页版 U-Boot (ZTE-BootWeb) 刷入当前设备吗？\n\n"
@@ -219,22 +219,22 @@ static void start_action(enum worker_action act)
 		}
 	} else if (act == ACT_HOOK_REVERT) {
 		if (MessageBoxW(g_hwnd,
-				L"确认撤销 saveenv 钩子吗？\n\n"
-				L"• 仅把 Stage 2 的 run sv 改回原厂 saveenv（8 字节）。\n"
+				L"确认撤销 bootzpon 劫持吗？\n\n"
+				L"• 仅把 Stage 2 的 bootzpon 劫持改回原厂（16 字节槽 + 2 个指针）。\n"
 				L"• 不改动 bootcmd / sv 等环境变量，不擦写任何分区，不重启设备。\n"
 				L"• 撤销后 U-Boot 恢复原厂保存动作；下次启动 bootcmd 可能被改回原厂。\n"
 				L"• 需在原厂系统 / OpenWrt 下执行（不能在 BootWeb 控制台里）。",
-				L"确认撤销 saveenv 钩子", MB_YESNO | MB_ICONQUESTION) != IDYES) {
+				L"确认撤销 bootzpon 劫持", MB_YESNO | MB_ICONQUESTION) != IDYES) {
 			free(arg);
 			return;
 		}
 	} else if (act == ACT_HOOK_APPLY) {
 		if (MessageBoxW(g_hwnd,
-				L"确认单独打入 saveenv 钩子吗？\n\n"
-				L"• 仅把 Stage 2 的 saveenv 改成 run sv（8 字节），不改 env/分区、不重启。\n"
+				L"确认单独打入 bootzpon 劫持吗？\n\n"
+				L"• 仅把 Stage 2 的 bootzpon 改成 run o（16 字节槽 + 2 个指针），不改 env/分区、不重启。\n"
 				L"• 需先确认设备 env 里已有 sv 变量（正常刷入 BootWeb 时会自动写入）。\n"
 				L"• 需在原厂系统 / OpenWrt 下执行。",
-				L"确认打入 saveenv 钩子", MB_YESNO | MB_ICONQUESTION) != IDYES) {
+				L"确认打入 bootzpon 劫持", MB_YESNO | MB_ICONQUESTION) != IDYES) {
 			free(arg);
 			return;
 		}
@@ -286,7 +286,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		g_hInstall = mk_ctrl(L"BUTTON", L"一键刷入 BootWeb 引导", BS_DEFPUSHBUTTON, 206, 56, 280, 34, IDC_BTN_INSTALL);
 		g_hBootweb = mk_ctrl(L"BUTTON", L"原厂重启进 BootWeb", BS_PUSHBUTTON, 504, 56, 196, 34, IDC_BTN_BOOTWEB);
 
-		mk_ctrl(L"STATIC", L"saveenv 钩子：", 0, 18, 100, 108, 20, 0);
+		mk_ctrl(L"STATIC", L"bootzpon 劫持：", 0, 18, 100, 108, 20, 0);
 		g_hCheckHook = mk_ctrl(L"BUTTON", L"检测补丁状态", BS_PUSHBUTTON, 126, 96, 160, 28, IDC_BTN_CHECKHOOK);
 		g_hApplyHook = mk_ctrl(L"BUTTON", L"单独打补丁", BS_PUSHBUTTON, 294, 96, 160, 28, IDC_BTN_APPLYHOOK);
 		g_hRevertHook = mk_ctrl(L"BUTTON", L"撤销补丁", BS_PUSHBUTTON, 462, 96, 160, 28, IDC_BTN_REVERT);
@@ -296,7 +296,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		/* Default OFF: let the user inspect/verify before rebooting. */
 		SendMessageW(g_hChkReboot, BM_SETCHECK, BST_UNCHECKED, 0);
 
-		g_hChkHook = mk_ctrl(L"BUTTON", L"刷入时打入 saveenv 补丁（保持引导跨重启有效）",
+		g_hChkHook = mk_ctrl(L"BUTTON", L"刷入时劫持 bootzpon（保持引导跨重启有效）",
 				    BS_AUTOCHECKBOX, 330, 132, 370, 22, IDC_CHK_HOOK);
 		SendMessageW(g_hChkHook, BM_SETCHECK, BST_CHECKED, 0);
 
@@ -370,11 +370,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		set_busy(0);
 		if (ok && (act == ACT_HOOK_CHECK || act == ACT_HOOK_APPLY || act == ACT_HOOK_REVERT)) {
 			const wchar_t *done = act == ACT_HOOK_CHECK ? L"检测完成（详见日志）。" :
-					      act == ACT_HOOK_APPLY ? L"已打入 saveenv 钩子（详见日志）。" :
-								      L"已撤销 saveenv 钩子（详见日志）。";
+					      act == ACT_HOOK_APPLY ? L"已打入 bootzpon 劫持（详见日志）。" :
+								      L"已撤销 bootzpon 劫持（详见日志）。";
 			wchar_t m[512];
 			_snwprintf(m, 512, L"%s\n\n仅涉及 Stage 2 的 8 字节字符串；bootcmd / sv 环境变量与分区未改动，设备未重启。", done);
-			MessageBoxW(hwnd, m, L"saveenv 钩子操作完成", MB_OK | MB_ICONINFORMATION);
+			MessageBoxW(hwnd, m, L"bootzpon 劫持操作完成", MB_OK | MB_ICONINFORMATION);
 		} else if (ok && act == ACT_INSTALL &&
 		    SendMessageW(g_hChkReboot, BM_GETCHECK, 0, 0) != BST_CHECKED) {
 			MessageBoxW(hwnd,

@@ -15,3 +15,4 @@ windows-flasher/flasher-linux-cli
 windows-flasher/embedded_payloads.h
 windows-flasher/support/
 windows-flasher/.dist_stage/
+.wb_syzygy/

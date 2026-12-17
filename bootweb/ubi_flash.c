@@ -20,118 +20,188 @@
 /* 好块分布启发式的前/后分界: 按当前布局对半分 */
 #define UBI_PART_FRONT_BLKS	(g_ubi_nr_blks / 2U)
 
-static int find_state_block(uint32_t *blk_out)
+/* ---- State persistence now lives entirely in the U-Boot env -------------
+ * The mtd6 "state" block is retired. struct zxbw_state remains a transient
+ * in-memory cache so the many existing call sites are unaffected; its fields
+ * are (de)serialized to env keys:
+ *   kstart/klen/kmode  kernel read recipe (byte address/length + mode)
+ *   zmode              one-shot boot mode: owrt|oem|web
+ *   zflags             hex bitmask (layout/delegate/UBI_REBUILT/board)
+ * mac/sn are NOT persisted: zxbw_get_identity() reads them from the OEM
+ * paramtag / ethaddr chain. Env already carries a whole-block CRC32, so no
+ * separate state CRC/magic is needed. A missing env var is treated as "not
+ * recorded" (probe fallback), which also cleanly migrates old installations
+ * that still have a state block on mtd6.
+ * NOTE: zxbw_env_get/set are declared in hw.h and defined later in this file.
+ */
+static int hex_nibble(char c)
 {
-	int b;
-	/* Search backwards in rear half of mtd6 (e.g. block 51 @ 0x660000, or block 183 @ 0x16e0000) */
-	for (b = (int)(MTD6_MW_START_BLK + MTD6_MW_NR_BLKS - 1);
-	     b >= (int)(MTD6_MW_START_BLK + (MTD6_MW_NR_BLKS / 2U)); b--) {
-		if (!nand_block_is_bad((uint32_t)b)) {
-			*blk_out = (uint32_t)b;
-			return 0;
-		}
-	}
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
 	return -1;
+}
+
+static int parse_hex_u32(const char *s, uint32_t *out)
+{
+	uint32_t v = 0U;
+	int i, nib;
+
+	if (!s || s[0] == '\0')
+		return -1;
+	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+		s += 2;
+	if (*s == '\0')
+		return -1;
+	for (i = 0; s[i]; i++) {
+		if (i >= 8)
+			return -1;
+		nib = hex_nibble(s[i]);
+		if (nib < 0)
+			return -1;
+		v = (v << 4) | (uint32_t)nib;
+	}
+	*out = v;
+	return 0;
+}
+
+/* Refresh the kernel-recipe fields of an in-memory state from env.
+ * Values are accepted only when block-aligned and inside the flash range;
+ * otherwise the recipe is left "not recorded" so boot falls back to probing. */
+static void zxbw_state_load_recipe(struct zxbw_state *st)
+{
+	char val[ZXBW_ENV_VALUE_MAX];
+	uint32_t start = 0U, len = 0U;
+
+	st->recipe_magic = 0;
+	st->kern_start = 0;
+	st->kern_len = 0;
+	st->kern_read_mode = ZXBW_KREAD_NONE;
+	st->recipe_crc32 = 0;
+
+	if (zxbw_env_get("kstart", val, sizeof(val)) != 0 ||
+	    parse_hex_u32(val, &start) != 0)
+		return;
+	if (zxbw_env_get("klen", val, sizeof(val)) != 0 ||
+	    parse_hex_u32(val, &len) != 0)
+		return;
+	if (start % NAND_BLOCK_SIZE != 0U || len == 0U ||
+	    len % NAND_BLOCK_SIZE != 0U ||
+	    start < (uint32_t)KERNEL1_START_BLK * NAND_BLOCK_SIZE ||
+	    (uint64_t)start + (uint64_t)len >
+	        (uint64_t)NAND_TOTAL_BLOCKS * NAND_BLOCK_SIZE)
+		return;
+
+	st->kern_start = start;
+	st->kern_len = len;
+	if (zxbw_env_get("kmode", val, sizeof(val)) == 0 &&
+	    bw_strcmp(val, "ubi") == 0)
+		st->kern_read_mode = ZXBW_KREAD_UBI_VOL;
+	else
+		st->kern_read_mode = ZXBW_KREAD_RAW_FIT;
+	st->recipe_magic = ZXBW_RECIPE_MAGIC;
 }
 
 int zxbw_load_state(struct zxbw_state *st)
 {
-	static uint8_t pg[NAND_PAGE_SIZE];
-	uint32_t blk = 0;
+	char val[ZXBW_ENV_VALUE_MAX];
+	uint32_t flags = 0U;
 
 	bw_memset(st, 0, sizeof(*st));
 	st->magic = ZXBW_STATE_MAGIC;
 	st->version = ZXBW_STATE_VERSION;
 	st->mode = ZXBW_MODE_OWRT;
 
-	if (find_state_block(&blk) != 0)
-		return -1;
-	if (nand_read_page(blk, 0, pg) != 0)
-		return -1;
+	zxbw_state_load_recipe(st);
 
-	{
-		const struct zxbw_state *disk = (const struct zxbw_state *)pg;
-		uint32_t calc;
-		if (disk->magic != ZXBW_STATE_MAGIC || disk->version != ZXBW_STATE_VERSION)
-			return -1;
-		calc = crc32_ieee(disk, offsetof(struct zxbw_state, crc32));
-		if (calc != disk->crc32)
-			return -1;
-		bw_memcpy(st, disk, sizeof(*st));
-		if (st->mode > ZXBW_MODE_BOOTWEB)
-			st->mode = ZXBW_MODE_OWRT;
-		/* kernel read recipe 独立校验: magic + CRC 不符则视为未记录,
-		 * 让引导回退到探测路径(也兼容没有该尾部的 v1 老状态)。 */
-		if (st->recipe_magic != ZXBW_RECIPE_MAGIC ||
-		    crc32_ieee(&st->recipe_magic, ZXBW_RECIPE_CRC_LEN) != st->recipe_crc32) {
-			st->recipe_magic = 0;
-			st->kern_start = 0;
-			st->kern_len = 0;
-			st->kern_read_mode = ZXBW_KREAD_NONE;
-			st->recipe_crc32 = 0;
-		}
+	if (zxbw_env_get("zmode", val, sizeof(val)) == 0) {
+		if (bw_strcmp(val, "web") == 0)
+			st->mode = ZXBW_MODE_BOOTWEB;
+		else if (bw_strcmp(val, "oem") == 0)
+			st->mode = ZXBW_MODE_OEM_ONCE;
 	}
+	if (zxbw_env_get("zflags", val, sizeof(val)) == 0 &&
+	    parse_hex_u32(val, &flags) == 0)
+		st->reserved0 = (uint8_t)flags;
 	return 0;
 }
 
 int zxbw_save_state(const struct zxbw_state *st_in)
 {
-	static uint8_t pg[NAND_PAGE_SIZE];
-	struct zxbw_state st;
-	uint32_t blk = 0;
+	char val[32];
+	int rc = 0;
 
-	if (find_state_block(&blk) != 0)
-		return -1;
-
-	bw_memcpy(&st, st_in, sizeof(st));
-	st.magic = ZXBW_STATE_MAGIC;
-	st.version = ZXBW_STATE_VERSION;
-	st.crc32 = crc32_ieee(&st, offsetof(struct zxbw_state, crc32));
-	/* recipe CRC 只覆盖 recipe 尾部, 与主状态位(mode/flags)解耦 */
-	st.recipe_crc32 = (st.recipe_magic == ZXBW_RECIPE_MAGIC)
-		? crc32_ieee(&st.recipe_magic, ZXBW_RECIPE_CRC_LEN) : 0U;
-
-	bw_memset(pg, 0xff, sizeof(pg));
-	bw_memcpy(pg, &st, sizeof(st));
-
-	if (nand_erase_block(blk) != 0)
-		return -1;
-	if (nand_write_page(blk, 0, pg) != 0)
-		return -1;
-
-	/* Read back verify */
-	bw_memset(pg, 0, sizeof(pg));
-	if (nand_read_page(blk, 0, pg) != 0)
-		return -1;
-	if (bw_memcmp(pg, &st, sizeof(st)) != 0)
-		return -1;
-	return 0;
+	/* Kernel read recipe -> env (the authoritative persistent copy). */
+	if (st_in->recipe_magic == ZXBW_RECIPE_MAGIC) {
+		bsnprintf(val, sizeof(val), "0x%08x", (unsigned)st_in->kern_start);
+		if (zxbw_env_set("kstart", val, NULL, 0U) != 0) rc = -1;
+		bsnprintf(val, sizeof(val), "0x%08x", (unsigned)st_in->kern_len);
+		if (zxbw_env_set("klen", val, NULL, 0U) != 0) rc = -1;
+		zxbw_env_set("kmode",
+			st_in->kern_read_mode == ZXBW_KREAD_UBI_VOL ? "ubi" : "rawfit",
+			NULL, 0U);
+	}
+	/* One-shot boot mode. */
+	{
+		const char *m = "owrt";
+		if (st_in->mode == ZXBW_MODE_BOOTWEB) m = "web";
+		else if (st_in->mode == ZXBW_MODE_OEM_ONCE) m = "oem";
+		zxbw_env_set("zmode", m, NULL, 0U);
+	}
+	bsnprintf(val, sizeof(val), "0x%02x", (unsigned)st_in->reserved0);
+	if (zxbw_env_set("zflags", val, NULL, 0U) != 0) rc = -1;
+	return rc;
 }
 
-/* 刷写成功后固化内核读法到 zxbw_state (类型 + 字节地址/长度)。
- * start/len 为内核实际落点: RAW_FIT=kernel1 裸分区, UBI_VOL=统一 UBI 区。
- * load-modify-save, 保留 mode/mac/sn/委托位等其它字段; 失败仅告警不阻断刷写。 */
+/* 刷写成功后: 把内核读法写进 env (kstart/klen/kmode), 并按内核类型更新 env o 链。
+ *
+ *   rawfit: U-Boot 在启动 bootweb 之前整区 nand read 内核到 0x8c000000;
+ *   ubi:    内核在统一 UBI 卷里, U-Boot 无法直接 nand read, 由 bootweb 自己
+ *           读入 0x8c000000 后交回 —— o 链只做 bootweb + 交回后的 bootm。
+ * 两条链末尾都是 `bootm 0x8c000000`: bootweb 交回后引导已装 OpenWrt。
+ * 安装阶段 o 链不含读内核/bootm 内核(由 zx_bootweb_ctl 写入); 刷机成功后
+ * 才由这里按实际情况补全 —— 这正是「后续刷写时 bootweb 更新读和 kernel 的 env」。
+ * 失败仅告警, 不阻断刷写。 */
 static void zxbw_record_kernel_recipe(uint8_t mode, uint32_t start, uint32_t len)
 {
 	struct zxbw_state st;
+	char o_val[320];
+	int rc;
 
 	if (start % NAND_BLOCK_SIZE != 0U || len == 0U ||
 	    len % NAND_BLOCK_SIZE != 0U)
 		return;
-	/* 读不到现有 state 就不记录: 绝不用空结构覆盖, 以免丢失 mac/sn/mode */
-	if (zxbw_load_state(&st) != 0)
-		return;
+
+	/* 1. 内核读法 -> env (经由 state 缓存的 env 后端) */
+	zxbw_load_state(&st);
 	st.recipe_magic = ZXBW_RECIPE_MAGIC;
 	st.kern_start = start;
 	st.kern_len = len;
 	st.kern_read_mode = mode;
 	st.recipe_reserved[0] = st.recipe_reserved[1] = st.recipe_reserved[2] = 0U;
-	if (zxbw_save_state(&st) == 0)
-		bprintf("[BootWeb] kernel recipe saved: %s @ 0x%08x +0x%x\n",
+	rc = zxbw_save_state(&st);
+
+	/* 2. 按内核类型重建 o 链 (保留 boff 变量引用, 不碰 bootcmd 原厂值) */
+	if (mode == ZXBW_KREAD_RAW_FIT) {
+		bsnprintf(o_val, sizeof(o_val),
+			"mw.l 0x8c000000 0; "
+			"nand read 0x8c000000 $(kstart) $(klen); "
+			"nand read 0x8e000000 $(boff) 0x40000; "
+			"bootm 0x8e000000; setenv bootargs; bootm 0x8c000000");
+	} else {
+		bsnprintf(o_val, sizeof(o_val),
+			"nand read 0x8e000000 $(boff) 0x40000; "
+			"bootm 0x8e000000; setenv bootargs; bootm 0x8c000000");
+	}
+	if (zxbw_env_set("o", o_val, NULL, 0U) != 0)
+		rc = -1;
+
+	if (rc == 0)
+		bprintf("[BootWeb] kernel recipe + env o saved: %s @ 0x%08x +0x%x\n",
 			mode == ZXBW_KREAD_RAW_FIT ? "rawfit" : "ubi",
 			(unsigned)start, (unsigned)len);
 	else
-		bprintf("[BootWeb] WARN: failed to save kernel recipe\n");
+		bprintf("[BootWeb] WARN: failed to save kernel recipe / env o\n");
 }
 
 static int parse_hex_byte(const char *s, uint8_t *out)
@@ -2885,50 +2955,58 @@ int bootweb_self_update(const uint8_t *img, size_t img_len, char *msg_buf, size_
 	static uint8_t pg[NAND_PAGE_SIZE];
 	static uint8_t vpg[NAND_PAGE_SIZE];
 	uint32_t ih_size = 0;
-	uint32_t good_blks[4];
+	uint32_t good_blks[BOOTWEB_IMG_NR_BLKS];
 	uint32_t good_cnt = 0, need_blks, b, off = 0;
+	uint32_t start_blk, boff = BOOTWEB_IMG_START_BLK * NAND_BLOCK_SIZE;
+	char boff_val[32];
 
 	if (validate_bootweb_uimage(img, img_len, &ih_size, msg_buf, msg_sz) != 0)
 		return -1;
 
-	/* Use only first half of mtd6 (blocks 44..47); blocks 48..51 store zxbw_state */
-	for (b = 0; b < 4U; b++) {
-		uint32_t blk = MTD6_MW_START_BLK + b;
-		if (!nand_block_is_bad(blk))
-			good_blks[good_cnt++] = blk;
+	/* Where to (re)write: start at the SAME boff the `o` chain reads from.
+	 * U-Boot's nand read uses nand_read_skip_bad(), so as long as we write
+	 * skipnand-style from this block onward, the chain reads back the exact
+	 * image without any change to boff or the `o` variable. A bad/unset boff
+	 * falls back to the window start (blk14) rather than refusing upgrade. */
+	if (zxbw_env_get("boff", boff_val, sizeof(boff_val)) == 0) {
+		uint32_t v;
+		if (parse_hex_u32(boff_val, &v) == 0 &&
+		    v >= BOOTWEB_IMG_START_BLK * NAND_BLOCK_SIZE &&
+		    v <= BOOTWEB_IMG_END_BLK * NAND_BLOCK_SIZE &&
+		    (v % NAND_BLOCK_SIZE) == 0U)
+			boff = v;
+	}
+	start_blk = boff / NAND_BLOCK_SIZE;
+
+	/* Collect good blocks from boff forward, within the blk14..19 window.
+	 * Image is written compacted over these (skipnand), matching the read
+	 * side's bad-block skipping. */
+	for (b = start_blk; b <= BOOTWEB_IMG_END_BLK; b++) {
+		if (!nand_block_is_bad(b))
+			good_blks[good_cnt++] = b;
 	}
 
 	need_blks = ((uint32_t)img_len + NAND_BLOCK_SIZE - 1U) / NAND_BLOCK_SIZE;
 	if (need_blks == 0 || need_blks > good_cnt) {
-		bsnprintf(msg_buf, msg_sz, "BootWeb 分区可用好块不足 (%u < %u)",
+		bsnprintf(msg_buf, msg_sz,
+			  "BootWeb 窗口可用好块不足 (%u < %u)，镜像过大或坏块过多",
 			  good_cnt, need_blks);
 		return -1;
 	}
 
-	bprintf("[BootWeb] Self-updating BootWeb (%u bytes, %u blocks)...\n",
-		(unsigned)img_len, need_blks);
+	bprintf("[BootWeb] Self-updating %u bytes into %u block(s) from blk%u (boff=0x%x)...\n",
+		(unsigned)img_len, need_blks, (unsigned)start_blk, (unsigned)boff);
 
-	if (good_cnt > need_blks) {
-		uint32_t test_blk = good_blks[good_cnt - 1];
-		uint32_t take = ((uint32_t)img_len > NAND_PAGE_SIZE) ? NAND_PAGE_SIZE : (uint32_t)img_len;
-
-		bw_memset(pg, 0xff, NAND_PAGE_SIZE);
-		bw_memcpy(pg, img, take);
-		if (nand_erase_block(test_blk) != 0 ||
-		    nand_write_page(test_blk, 0, pg) != 0 ||
-		    nand_read_page(test_blk, 0, vpg) != 0 ||
-		    bw_memcmp(pg, vpg, NAND_PAGE_SIZE) != 0 ||
-		    nand_erase_block(test_blk) != 0) {
-			bsnprintf(msg_buf, msg_sz, "闪存写入预检失败 (%u)，原引导未受影响", test_blk);
-			return -1;
-		}
-	}
-
+	/* NO destructive erase-probe here: blk14..19 sit inside U-Boot's
+	 * reserved mtd1. Each block is temporarily permitted only for the exact
+	 * erase/write/verify sequence, then immediately locked again. */
 	for (b = 0; b < need_blks; b++) {
 		uint32_t blk = good_blks[b];
 		uint32_t p;
 
+		hw_bootweb_img_allow(blk);
 		if (nand_erase_block(blk) != 0) {
+			hw_bootweb_img_disallow();
 			bsnprintf(msg_buf, msg_sz, "擦除 BootWeb 块 %u 失败", blk);
 			return -1;
 		}
@@ -2940,27 +3018,30 @@ int bootweb_self_update(const uint8_t *img, size_t img_len, char *msg_buf, size_
 			bw_memcpy(pg, img + off, take);
 
 			if (nand_write_page(blk, p, pg) != 0) {
+				hw_bootweb_img_disallow();
 				bsnprintf(msg_buf, msg_sz, "写入 BootWeb 失败 (%u:%u)", blk, p);
 				return -1;
 			}
 			if (nand_read_page(blk, p, vpg) != 0 ||
 			    bw_memcmp(pg, vpg, NAND_PAGE_SIZE) != 0) {
+				hw_bootweb_img_disallow();
 				bsnprintf(msg_buf, msg_sz, "校验 BootWeb 失败 (%u:%u)", blk, p);
 				return -1;
 			}
 			off += take;
 		}
+		hw_bootweb_img_disallow();
 	}
 
-	{
-		struct zxbw_state st;
-		zxbw_load_state(&st);
-		st.mode = ZXBW_MODE_BOOTWEB;
-		zxbw_save_state(&st);
-	}
+	/* boff, the image start block and the `o` chain are intentionally left
+	 * unchanged: the bootweb read length stays 0x40000 (256 KiB), which is
+	 * the current image limit, so no chain edit is needed on upgrade. */
 
-	bprintf("[BootWeb] Self-update verified (%u bytes).\n", (unsigned)img_len);
-	bsnprintf(msg_buf, msg_sz, "BootWeb 固件校验并写入成功，重启后生效");
+	bprintf("[BootWeb] Self-update verified (%u bytes, ih=%u).\n",
+		(unsigned)img_len, (unsigned)ih_size);
+	bsnprintf(msg_buf, msg_sz,
+		  "BootWeb 固件校验并写入成功（%u 块，从 blk%u 起），重启后生效",
+		  need_blks, (unsigned)start_blk);
 	return 0;
 }
 
@@ -3010,24 +3091,6 @@ static int mem_contains(const char *hay, uint32_t hay_len, const char *needle)
 		if (bw_memcmp(hay + i, needle, nlen) == 0)
 			return 1;
 	}
-	return 0;
-}
-
-/* Build the sv env script that restores a given bootcmd in RAM after
- * do_settings() hooks saveenv to "run sv". sv must stay byte-identical to the
- * bootcmd it protects, else a later do_settings() would restore a stale chain. */
-static int sv_value_from_bootcmd(const char *bcmd_val, uint32_t bcmd_len,
-				 char *out, size_t out_sz)
-{
-	static const char head[] = "setenv bootcmd '";
-	const uint32_t head_len = (uint32_t)(sizeof(head) - 1U);
-
-	if (head_len + bcmd_len + 2U > out_sz)
-		return -1;
-	bw_memcpy(out, head, head_len);
-	bw_memcpy(out + head_len, bcmd_val, bcmd_len);
-	out[head_len + bcmd_len] = '\'';
-	out[head_len + bcmd_len + 1U] = '\0';
 	return 0;
 }
 
@@ -3097,7 +3160,7 @@ static int write_verified_env_block(uint32_t env_blk, uint8_t *env_buf, uint32_t
  * mutation refuses an env block whose CRC does not verify and calls
  * write_verified_env_block() which erases/writes page-by-page and reads
  * every page back before returning success. bootcmd persistence relies on the
- * Stage 2 saveenv->"run sv" hook, not on env-side guards. */
+ * bootzpon string-slot hook (run o;bootzpon), not on env-side guards. */
 #define ENV_MAX_ENTRIES	128U
 
 /* Number of the first good env block, or -1 if none is usable. */
@@ -3270,11 +3333,8 @@ int zxbw_env_set(const char *key, const char *value, char *msg, size_t msg_sz)
 	uint32_t ent_off[ENV_MAX_ENTRIES], ent_len[ENV_MAX_ENTRIES];
 	char *items[ENV_MAX_ENTRIES + 2];
 	static char kv_new[8U + ZXBW_ENV_VALUE_MAX];
-	static char kv_sv[3U + ZXBW_ENV_VALUE_MAX];
-	static char sv_val[ZXBW_ENV_VALUE_MAX];
-	int n, i, ni = 0, found = 0, sv_found = 0;
+	int n, i, ni = 0, found = 0;
 	int klen = (int)bw_strlen(key);
-	int is_bootcmd = (klen == 7 && bw_memcmp(key, "bootcmd", 7) == 0);
 
 	if (!env_key_valid(key, (uint32_t)klen) ||
 	    !env_value_valid(value, (uint32_t)bw_strlen(value))) {
@@ -3285,15 +3345,8 @@ int zxbw_env_set(const char *key, const char *value, char *msg, size_t msg_sz)
 		if (msg) bsnprintf(msg, msg_sz, "env 块读取或 CRC 校验失败，拒绝写入");
 		return -1;
 	}
-	/* When bootcmd is written manually, keep sv in lockstep: with the
-	 * saveenv->run sv hook, sv is what actually restores bootcmd on boot. */
-	if (is_bootcmd &&
-	    sv_value_from_bootcmd(value, (uint32_t)bw_strlen(value),
-				  sv_val, sizeof(sv_val)) == 0) {
-		bsnprintf(kv_sv, sizeof(kv_sv), "sv=%s", sv_val);
-	} else {
-		is_bootcmd = 0;
-	}
+	/* No saveenv/sv hook: bootcmd is stock and do_settings() is never reached
+	 * before `run o`, so writing a key never needs a companion variable. */
 	bsnprintf(kv_new, sizeof(kv_new), "%s=%s", key, value);
 	for (i = 0; i < n; i++) {
 		const char *e = (const char *)&s_env_buf[ent_off[i]];
@@ -3301,17 +3354,12 @@ int zxbw_env_set(const char *key, const char *value, char *msg, size_t msg_sz)
 		if (kl == klen && bw_memcmp(e, key, (uint32_t)klen) == 0) {
 			items[ni++] = kv_new;
 			found = 1;
-		} else if (is_bootcmd && kl == 2 && bw_memcmp(e, "sv", 2) == 0) {
-			items[ni++] = kv_sv;
-			sv_found = 1;
 		} else {
 			items[ni++] = (char *)e; /* NUL-terminated inside s_env_buf */
 		}
 	}
 	if (!found)
 		items[ni++] = kv_new;
-	if (is_bootcmd && !sv_found)
-		items[ni++] = kv_sv;
 	return env_write_items(items, ni, msg, msg_sz);
 }
 
@@ -3552,157 +3600,16 @@ static const char *maybe_normalize_g7615_orig(const char *orig_val, uint32_t ori
 }
 #endif
 
-/*
- * Returns:
- *   0  - env already has BootWeb bootcmd (with "; run bootcmd_orig") and bootcmd_orig
- *   1  - env was updated and written to flash (caller may need reboot so U-Boot reloads bootcmd)
- *  -1  - warning / error reading or updating env
- */
+/* In the bootzpon scheme bootcmd stays at its OEM value and do_settings() is
+ * never reached before `run o`. The live chain is env `o`, written by
+ * zx_bootweb_ctl at install and refreshed by zxbw_record_kernel_recipe() after
+ * each flash. No bootcmd/bootcmd_orig/sv rewriting is needed here. Kept as a
+ * no-op (0 = "already in order") for API compatibility. */
 static int env_ensure_order_kv(const char *bcmd_kv, uint32_t bcmd_kv_len)
 {
-	uint32_t env_blk = 0;
-	int found_blk = 0;
-	uint32_t p, off, dst_off;
-	uint32_t stored_crc, calc_crc;
-	uint32_t ent_off[128], ent_len[128];
-	static char sv_val[ZXBW_ENV_VALUE_MAX];
-	int n = 0, bootcmd_idx = -1, orig_idx = -1, sv_idx = -1, i;
-	int need_bootcmd, need_orig, need_sv, npages;
-	const char *orig_val = get_oem_bootcmd_fallback();
-	uint32_t orig_val_len = (uint32_t)bw_strlen(orig_val);
-#ifdef SOC_ZX279132
-	static char norm_orig[512];
-	int orig_norm = 0;
-#endif
-
-	for (env_blk = MTD1_ENV_START_BLK;
-	     env_blk < MTD1_ENV_START_BLK + MTD1_ENV_NR_BLKS; env_blk++) {
-		if (!nand_block_is_bad(env_blk)) {
-			found_blk = 1;
-			break;
-		}
-	}
-	if (!found_blk) {
-		bprintf("[BootWeb] warn: no good U-Boot env block!\n");
-		return -1;
-	}
-
-	for (p = 0; p < NAND_PAGES_PER_BLK; p++) {
-		if (nand_read_page(env_blk, p, s_env_buf + p * NAND_PAGE_SIZE) != 0) {
-			bprintf("[BootWeb] warn: failed reading U-Boot env blk=%u pg=%u\n",
-				env_blk, p);
-			return -1;
-		}
-	}
-
-	stored_crc = le32_r(s_env_buf);
-	calc_crc = crc32_ieee(s_env_buf + 4, NAND_BLOCK_SIZE - 4U);
-	if (stored_crc != calc_crc) {
-		bprintf("[BootWeb] warn: U-Boot env CRC mismatch (0x%08x != 0x%08x)\n",
-			stored_crc, calc_crc);
-		return -1;
-	}
-
-	off = 4;
-	while (off < NAND_BLOCK_SIZE && s_env_buf[off] != 0U &&
-	       s_env_buf[off] != 0xffU && n < 128) {
-		uint32_t end = off;
-		const char *kv;
-		while (end < NAND_BLOCK_SIZE && s_env_buf[end] != 0U)
-			end++;
-		if (end >= NAND_BLOCK_SIZE) {
-			bprintf("[BootWeb] warn: unterminated U-Boot env entry\n");
-			return -1;
-		}
-		ent_off[n] = off;
-		ent_len[n] = end - off;
-		kv = (const char *)&s_env_buf[off];
-		if (ent_len[n] >= 8U && bw_strncmp(kv, "bootcmd=", 8) == 0)
-			bootcmd_idx = n;
-		else if (ent_len[n] >= 13U && bw_strncmp(kv, "bootcmd_orig=", 13) == 0)
-			orig_idx = n;
-		else if (ent_len[n] >= 3U && bw_strncmp(kv, "sv=", 3) == 0)
-			sv_idx = n;
-		n++;
-		off = end + 1U;
-	}
-
-	/* sv must mirror the exact bootcmd we are about to write. */
-	if (bcmd_kv_len <= 8U ||
-	    sv_value_from_bootcmd(bcmd_kv + 8U, bcmd_kv_len - 8U,
-				  sv_val, sizeof(sv_val)) != 0) {
-		bprintf("[BootWeb] warn: failed building sv from bootcmd\n");
-		return -1;
-	}
-
-	if (orig_idx >= 0 && ent_len[orig_idx] > 13U) {
-		orig_val = (const char *)&s_env_buf[ent_off[orig_idx] + 13U];
-		orig_val_len = ent_len[orig_idx] - 13U;
-	} else if (bootcmd_idx >= 0 && ent_len[bootcmd_idx] > 8U) {
-		const char *cur = (const char *)&s_env_buf[ent_off[bootcmd_idx] + 8U];
-		uint32_t cur_len = ent_len[bootcmd_idx] - 8U;
-		if (!mem_contains(cur, cur_len, "0x8e000000")) {
-			orig_val = cur;
-			orig_val_len = cur_len;
-		}
-	}
-
-#ifdef SOC_ZX279132
-	orig_val = maybe_normalize_g7615_orig(orig_val, orig_val_len,
-					      norm_orig, sizeof(norm_orig), &orig_norm);
-	orig_val_len = (uint32_t)bw_strlen(orig_val);
-#endif
-
-	need_bootcmd = (bootcmd_idx < 0) ||
-		       (ent_len[bootcmd_idx] != bcmd_kv_len) ||
-		       (bw_memcmp(&s_env_buf[ent_off[bootcmd_idx]],
-				  bcmd_kv, bcmd_kv_len) != 0);
-	need_orig = (orig_idx < 0) || (ent_len[orig_idx] <= 13U);
-#ifdef SOC_ZX279132
-	if (orig_norm)
-		need_orig = 1;
-#endif
-	{
-		uint32_t sv_val_len = (uint32_t)bw_strlen(sv_val);
-		need_sv = (sv_idx < 0) ||
-			  (ent_len[sv_idx] != sv_val_len) ||
-			  (bw_memcmp(&s_env_buf[ent_off[sv_idx]], sv_val, sv_val_len) != 0);
-	}
-
-	if (!need_bootcmd && !need_orig && !need_sv)
-		return 0;
-
-	bw_memset(s_env_new, 0xff, NAND_BLOCK_SIZE);
-	dst_off = 4;
-	for (i = 0; i < n; i++) {
-		if (i == bootcmd_idx || i == orig_idx || i == sv_idx)
-			continue;
-		if (env_append_pair(s_env_new, &dst_off, NULL, 0,
-				    (const char *)&s_env_buf[ent_off[i]], ent_len[i]) != 0) {
-			bprintf("[BootWeb] warn: U-Boot env overflow while updating\n");
-			return -1;
-		}
-	}
-
-	if (env_append_pair(s_env_new, &dst_off, NULL, 0,
-			    bcmd_kv, bcmd_kv_len) != 0 ||
-	    env_append_pair(s_env_new, &dst_off, "bootcmd_orig=", 13U,
-			    orig_val, orig_val_len) != 0 ||
-	    env_append_pair(s_env_new, &dst_off, "sv=", 3U,
-			    sv_val, (uint32_t)bw_strlen(sv_val)) != 0) {
-		bprintf("[BootWeb] warn: U-Boot env overflow adding bootcmd/orig/sv\n");
-		return -1;
-	}
-
-	npages = write_verified_env_block(env_blk, s_env_new, dst_off, NULL, 0);
-	if (npages < 0) {
-		bprintf("[BootWeb] warn: failed writing updated U-Boot env (blk=%u)\n", env_blk);
-		return -1;
-	}
-
-	bprintf("[BootWeb] Updated U-Boot env bootcmd/orig/sv (blk=%u, %d pages)\n",
-		env_blk, npages);
-	return 1;
+	(void)bcmd_kv;
+	(void)bcmd_kv_len;
+	return 0;
 }
 
 /* 委托式 bootcmd: bootweb 仍在最前面运行。整区读内核放在启动 bootweb
@@ -4081,12 +3988,18 @@ static int uboot_env_restore_oem(char *msg_buf, size_t msg_sz)
 		const char *kv = (const char *)&s_env_buf[ent_off[i]];
 		uint32_t len = ent_len[i];
 
-		/* Drop sv entirely when restoring OEM env. After uninstall bootcmd is
-		 * already the OEM template, so do_settings() finds it unchanged and
-		 * never runs sv; even if it did, `run sv` on a missing variable is
-		 * harmless (bootcmd keeps the OEM value do_settings just set). A
-		 * leftover BootWeb sv would instead re-apply the BootWeb chain. */
-		if ((len >= 3U && bw_strncmp(kv, "sv=", 3) == 0) ||
+		/* Drop all BootWeb-owned env variables on uninstall. In particular
+		 * `o` MUST be removed: a leftover bootzpon hook runs `run o;bootzpon`,
+		 * and a defined `o` would still boot into BootWeb. With `o` undefined
+		 * that step is a no-op and `;bootzpon` falls through to the OEM path. */
+		if ((len >= 2U && bw_strncmp(kv, "o=", 2) == 0) ||
+		    (len >= 5U && bw_strncmp(kv, "boff=", 5) == 0) ||
+		    (len >= 7U && bw_strncmp(kv, "kstart=", 7) == 0) ||
+		    (len >= 5U && bw_strncmp(kv, "klen=", 5) == 0) ||
+		    (len >= 6U && bw_strncmp(kv, "kmode=", 6) == 0) ||
+		    (len >= 6U && bw_strncmp(kv, "zmode=", 6) == 0) ||
+		    (len >= 7U && bw_strncmp(kv, "zflags=", 7) == 0) ||
+		    (len >= 3U && bw_strncmp(kv, "sv=", 3) == 0) ||
 		    (len >= 10U && bw_strncmp(kv, "ethrotate=", 10) == 0) ||
 		    (len >= 8U && bw_strncmp(kv, "oemboot=", 8) == 0) ||
 		    (len >= 13U && bw_strncmp(kv, "bootcmd_orig=", 13) == 0))
@@ -4315,6 +4228,33 @@ int mtd_restore_partition(uint32_t mtd_idx, const uint8_t *img, size_t img_len,
 	return 0;
 }
 
+/* 恢复引导为「安装 BootWeb 时的原厂引导」——用于「分区刷写」把原厂分区
+ * (mtd7 kernel1 / mtd8 等) 刷回后, 把之前刷 OpenWrt 时补全的委托 o 链复位。
+ *
+ * 只把 env `o` 写回安装时初始值 (bootweb-only, 不读/不 bootm 内核):
+ *   nand read 0x8e000000 $(boff) 0x40000; bootm 0x8e000000
+ * BootWeb 本体 (mtd1 blk14-19)、bootzpon 劫持、boff/zmode 全部保留。下次
+ * 开机经劫持 `run o` 只进 BootWeb; BootWeb 探测到原厂 kernel1 有效即交回
+ * 原厂系统 (main.c 的 oem_k1_is_valid 分支), 不会再去 bootm 已不存在的
+ * 第三方内核。这里不清理 kstart/klen/kmode: 它们已不被 bootweb-only 链
+ * 引用, 留着不影响启动, 将来重刷 OpenWrt 时会被 record_kernel_recipe 覆盖。
+ * 不自动重启 —— 分区刷写场景可能还要继续操作, 由前端提示用户手动重启。 */
+int bootweb_restore_boot_oem(char *msg_buf, size_t msg_sz)
+{
+	static const char o_install[] =
+		"nand read 0x8e000000 $(boff) 0x40000; bootm 0x8e000000";
+	char envmsg[128];
+
+	if (zxbw_env_set("o", o_install, envmsg, sizeof(envmsg)) != 0) {
+		bsnprintf(msg_buf, msg_sz,
+			  "恢复引导失败：env o 写入被拒（%s）", envmsg);
+		return -1;
+	}
+	bsnprintf(msg_buf, msg_sz,
+		  "已把引导链恢复为安装 BootWeb 时的原厂引导（env o 只进 BootWeb，不再读/启第三方内核）；BootWeb 与 bootzpon 劫持均保留。请点击左侧「重启」，BootWeb 将检测原厂内核并进入原厂系统。");
+	return 0;
+}
+
 int bootweb_restore_oem_boot(char *msg_buf, size_t msg_sz, int restore_saveenv)
 {
 	int saveenv_state = 0; /* 0: kept/not requested, 1: restored, 2: restore failed */
@@ -4325,20 +4265,20 @@ int bootweb_restore_oem_boot(char *msg_buf, size_t msg_sz, int restore_saveenv)
 		return -1;
 	}
 
-	/* Optional: try to undo the saveenv->run sv literal BEFORE touching env.
+	/* Optional: try to undo the bootzpon slot hook BEFORE touching env.
 	 * Already-original is a no-op success. A failure MUST NOT abort the uninstall:
-	 * the restore below removes sv and restores the OEM bootcmd, so even if the
-	 * literal still says "run sv", do_settings finds bootcmd == template (and
-	 * "run sv" with no sv variable is harmless anyway). */
+	 * the restore below removes env `o`/kstart/klen/kmode and restores the OEM
+	 * bootcmd, so even if the slot still says "run o;bootzpon", `run o` is a
+	 * no-op with o undefined and `;bootzpon` falls through to the stock path. */
 	if (restore_saveenv) {
 		int hook_state = -1;
-		if (bk_saveenv_hook(2, &hook_state) == 0)
+		if (bk_bootzpon_hook(2, &hook_state) == 0)
 			saveenv_state = 1;
 		else
 			saveenv_state = 2;
 	}
 
-	/* Restore the OEM U-Boot env (removes sv and restores bootcmd). mtd6 is NOT
+	/* Restore the OEM U-Boot env (removes o/kstart/klen/kmode, restores bootcmd). mtd6 is NOT
 	 * erased here: with the OEM bootcmd restored it is never booted again, and
 	 * users normally already restored/cleared it (it is usually empty). */
 	if (uboot_env_restore_oem(msg_buf, msg_sz) != 0)
@@ -4346,12 +4286,12 @@ int bootweb_restore_oem_boot(char *msg_buf, size_t msg_sz, int restore_saveenv)
 
 	if (saveenv_state == 1)
 		bsnprintf(msg_buf, msg_sz,
-			  "已卸载 BootWeb 并恢复原厂 U-Boot 引导（已恢复原厂 saveenv、还原原厂 env），设备正在重启进入原厂系统...");
+			  "已卸载 BootWeb 并恢复原厂 U-Boot 引导（已还原 bootzpon 劫持、还原原厂 env），设备正在重启进入原厂系统...");
 	else if (saveenv_state == 2)
 		bsnprintf(msg_buf, msg_sz,
-			  "已卸载 BootWeb 并恢复原厂 U-Boot 引导（已还原原厂 env，但恢复原厂 saveenv 失败：run sv 补丁仍保留；env 已无 sv 变量，不影响启动，可稍后用刷机工具撤销补丁），设备正在重启进入原厂系统...");
+			  "已卸载 BootWeb 并恢复原厂 U-Boot 引导（已还原原厂 env，但还原 bootzpon 劫持失败：劫持仍保留；env 已无 o 变量，run o 为空操作、不影响启动，可稍后用刷机工具撤销劫持），设备正在重启进入原厂系统...");
 	else
 		bsnprintf(msg_buf, msg_sz,
-			  "已卸载 BootWeb 并恢复原厂 U-Boot 引导（保留 saveenv 补丁，已还原原厂 env），设备正在重启进入原厂系统...");
+			  "已卸载 BootWeb 并恢复原厂 U-Boot 引导（保留 bootzpon 劫持，已还原原厂 env），设备正在重启进入原厂系统...");
 	return 0;
 }

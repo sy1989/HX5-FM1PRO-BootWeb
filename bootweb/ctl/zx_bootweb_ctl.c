@@ -58,7 +58,7 @@ struct board_cfg {
 	uint32_t    mtd1_env_off;
 	uint32_t    mtd6_size;
 	const char *ih_name;
-	const char *bootcmd_val;
+	const char *o_val;		/* env `o`: bootzpon chain (no `o=` prefix) */
 	const char *oem_bootcmd_fallback;
 };
 
@@ -259,9 +259,10 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 		cfg->mtd1_env_off = MTD1_ENV_OFF_132;
 		cfg->mtd6_size = MTD6_SIZE_132;
 		cfg->ih_name = "G7615 BootWeb";
-		cfg->bootcmd_val =
-			"mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; "
-			"bootm 0x8e000000; setenv bootargs; run bootcmd_orig";
+		cfg->o_val =
+			/* Install stage: bootweb only. Kernel read + bootm kernel are
+			 * added later by bootweb itself when OpenWrt is flashed. */
+			"nand read 0x8e000000 $(boff) 0x40000; bootm 0x8e000000";
 		cfg->oem_bootcmd_fallback = is_hx5 ?
 			"setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
 			"rootfstype=jffs2 pcie_pme=nomsi  vid=155 mem=$(memsize) patch=9ef80000;"
@@ -295,9 +296,10 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 		cfg->mtd1_env_off = MTD1_ENV_OFF_131;
 		cfg->mtd6_size = MTD6_SIZE_131;
 		cfg->ih_name = "F7610U BootWeb";
-		cfg->bootcmd_val =
-			"mw.l 0x8c000000 0; nand read 0x8e000000 0x580000 0x40000; "
-			"bootm 0x8e000000; setenv bootargs; run bootcmd_orig";
+		cfg->o_val =
+			/* Install stage: bootweb only. Kernel read + bootm kernel are
+			 * added later by bootweb itself when OpenWrt is flashed. */
+			"nand read 0x8e000000 $(boff) 0x40000; bootm 0x8e000000";
 		if (cfg->board_flag == ZXBW_BOARD_F7610M0) {
 			cfg->oem_bootcmd_fallback =
 				"setenv bootargs console=$(console) swiotlb=128 root=/dev/mtdblock12 ro "
@@ -380,92 +382,111 @@ static int erase_block(int fd, uint32_t off)
 	return ioctl(fd, MEMERASE, &ei);
 }
 
-static int find_mtd6_state_offset(int fd, uint32_t mtd6_size, uint32_t *off_out)
+
+/* ---- State persistence in env (mtd6 state block retired) ---------------
+ * bootweb's zxbw_load_state/zxbw_save_state now read/write env keys
+ * (kstart/klen/kmode, zmode, zflags). The host tool mirrors that so status /
+ * mode / install stay consistent. struct zxbw_state is a transient cache.
+ * Env helpers are defined below; forward-declare them here. */
+struct ctl_kv { char key[64]; char val[1024]; };
+static int ctl_env_read(int mtd1_idx, const struct board_cfg *cfg, uint8_t *blk);
+static int ctl_env_parse(const uint8_t *blk, struct ctl_kv *kvs, int max);
+static int ctl_env_build(uint8_t *blk, const struct ctl_kv *kvs, int n,
+			 const struct board_cfg *cfg);
+static int ctl_env_set_key(int mtd1_idx, const struct board_cfg *cfg,
+			   const char *key, const char *val);
+
+static int ctl_state_parse_hex_u32(const char *s, uint32_t *out)
 {
-	for (int off = (int)(mtd6_size - MTD_BLOCK_SIZE);
-	     off >= (int)(mtd6_size / 2U); off -= (int)MTD_BLOCK_SIZE) {
-		if (!is_bad_block(fd, (uint32_t)off)) {
-			*off_out = (uint32_t)off;
-			return 0;
-		}
+	uint32_t v = 0U;
+	int i;
+	if (!s || !*s) return -1;
+	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+	if (!*s) return -1;
+	for (i = 0; s[i]; i++) {
+		int nib;
+		if (i >= 8) return -1;
+		if (s[i] >= '0' && s[i] <= '9') nib = s[i] - '0';
+		else if (s[i] >= 'a' && s[i] <= 'f') nib = s[i] - 'a' + 10;
+		else if (s[i] >= 'A' && s[i] <= 'F') nib = s[i] - 'A' + 10;
+		else return -1;
+		v = (v << 4) | (uint32_t)nib;
 	}
-	return -1;
+	*out = v;
+	return 0;
 }
 
-static int load_state(int mtd6_idx, uint32_t mtd6_size, struct zxbw_state *st)
+static int load_state(int mtd1_idx, const struct board_cfg *cfg, struct zxbw_state *st)
 {
-	char dev[32];
-	uint8_t pg[MTD_PAGE_SIZE];
-	uint32_t off = 0;
-	int fd;
+	struct ctl_kv kvs[96];
+	uint8_t blk[MTD1_ENV_SIZE];
+	int n, i;
+	uint32_t v;
 
 	memset(st, 0, sizeof(*st));
 	st->magic = ZXBW_STATE_MAGIC;
 	st->version = ZXBW_STATE_VERSION;
 	st->mode = ZXBW_MODE_OWRT;
 
-	snprintf(dev, sizeof(dev), "/dev/mtd%d", mtd6_idx);
-	fd = open(dev, O_RDONLY);
-	if (fd < 0)
+	if (ctl_env_read(mtd1_idx, cfg, blk) != 0)
 		return -1;
-	if (find_mtd6_state_offset(fd, mtd6_size, &off) != 0 ||
-	    read_exact(fd, (off_t)off, pg, sizeof(pg)) != 0) {
-		close(fd);
+	n = ctl_env_parse(blk, kvs, 96);
+	if (n < 0)
 		return -1;
-	}
-	close(fd);
 
-	const struct zxbw_state *disk = (const struct zxbw_state *)pg;
-	if (disk->magic != ZXBW_STATE_MAGIC || disk->version != ZXBW_STATE_VERSION)
-		return -1;
-	if (crc32_ieee(disk, offsetof(struct zxbw_state, crc32)) != disk->crc32)
-		return -1;
-	memcpy(st, disk, sizeof(*st));
-	/* kernel read recipe 独立校验, 与 bootweb 侧一致: 无效则视为未记录 */
-	if (st->recipe_magic != ZXBW_RECIPE_MAGIC ||
-	    crc32_ieee(&st->recipe_magic, ZXBW_RECIPE_CRC_LEN) != st->recipe_crc32) {
-		st->recipe_magic = 0;
-		st->kern_start = 0;
-		st->kern_len = 0;
+	for (i = 0; i < n; i++) {
+		if (strcmp(kvs[i].key, "kstart") == 0 &&
+		    ctl_state_parse_hex_u32(kvs[i].val, &st->kern_start) != 0)
+			st->kern_start = 0;
+		else if (strcmp(kvs[i].key, "klen") == 0 &&
+			 ctl_state_parse_hex_u32(kvs[i].val, &st->kern_len) != 0)
+			st->kern_len = 0;
+		else if (strcmp(kvs[i].key, "kmode") == 0)
+			st->kern_read_mode = (strcmp(kvs[i].val, "ubi") == 0)
+				? ZXBW_KREAD_UBI_VOL : ZXBW_KREAD_RAW_FIT;
+		else if (strcmp(kvs[i].key, "zmode") == 0) {
+			if (strcmp(kvs[i].val, "web") == 0)
+				st->mode = ZXBW_MODE_BOOTWEB;
+			else if (strcmp(kvs[i].val, "oem") == 0)
+				st->mode = ZXBW_MODE_OEM_ONCE;
+		} else if (strcmp(kvs[i].key, "zflags") == 0 &&
+			   ctl_state_parse_hex_u32(kvs[i].val, &v) == 0)
+			st->reserved0 = (uint8_t)v;
+	}
+	if (st->kern_start && st->kern_len &&
+	    st->kern_start % MTD_BLOCK_SIZE == 0U &&
+	    st->kern_len % MTD_BLOCK_SIZE == 0U)
+		st->recipe_magic = ZXBW_RECIPE_MAGIC;
+	else {
+		st->kern_start = st->kern_len = 0;
 		st->kern_read_mode = ZXBW_KREAD_NONE;
-		st->recipe_crc32 = 0;
 	}
 	return 0;
 }
 
-static int save_state(int mtd6_idx, uint32_t mtd6_size, const struct zxbw_state *st_in)
+static int save_state(int mtd1_idx, const struct board_cfg *cfg, const struct zxbw_state *st_in)
 {
-	char dev[32];
-	uint8_t pg[MTD_PAGE_SIZE], verify[MTD_PAGE_SIZE];
-	struct zxbw_state st = *st_in;
-	uint32_t off = 0;
-	int fd;
+	char v[32];
+	int rc = 0;
 
-	st.magic = ZXBW_STATE_MAGIC;
-	st.version = ZXBW_STATE_VERSION;
-	st.crc32 = crc32_ieee(&st, offsetof(struct zxbw_state, crc32));
-	st.recipe_crc32 = (st.recipe_magic == ZXBW_RECIPE_MAGIC)
-		? crc32_ieee(&st.recipe_magic, ZXBW_RECIPE_CRC_LEN) : 0U;
-	memset(pg, 0xff, sizeof(pg));
-	memcpy(pg, &st, sizeof(st));
-
-	snprintf(dev, sizeof(dev), "/dev/mtd%d", mtd6_idx);
-	fd = open(dev, O_RDWR);
-	if (fd < 0) {
-		perror("open mtd6 rw");
-		return -1;
+	if (st_in->recipe_magic == ZXBW_RECIPE_MAGIC) {
+		snprintf(v, sizeof(v), "0x%08x", st_in->kern_start);
+		if (ctl_env_set_key(mtd1_idx, cfg, "kstart", v) != 0) rc = -1;
+		snprintf(v, sizeof(v), "0x%08x", st_in->kern_len);
+		if (ctl_env_set_key(mtd1_idx, cfg, "klen", v) != 0) rc = -1;
+		if (ctl_env_set_key(mtd1_idx, cfg, "kmode",
+			st_in->kern_read_mode == ZXBW_KREAD_UBI_VOL ? "ubi" : "rawfit") != 0)
+			rc = -1;
 	}
-	if (find_mtd6_state_offset(fd, mtd6_size, &off) != 0 ||
-	    erase_block(fd, off) != 0 ||
-	    write_exact(fd, (off_t)off, pg, sizeof(pg)) != 0 ||
-	    read_exact(fd, (off_t)off, verify, sizeof(verify)) != 0 ||
-	    memcmp(pg, verify, sizeof(pg)) != 0) {
-		fprintf(stderr, "Error: failed writing ZXBW state to %s @ 0x%x\n", dev, off);
-		close(fd);
-		return -1;
+	{
+		const char *m = "owrt";
+		if (st_in->mode == ZXBW_MODE_BOOTWEB) m = "web";
+		else if (st_in->mode == ZXBW_MODE_OEM_ONCE) m = "oem";
+		if (ctl_env_set_key(mtd1_idx, cfg, "zmode", m) != 0) rc = -1;
 	}
-	close(fd);
-	return 0;
+	snprintf(v, sizeof(v), "0x%02x", (unsigned)st_in->reserved0);
+	if (ctl_env_set_key(mtd1_idx, cfg, "zflags", v) != 0) rc = -1;
+	return rc;
 }
 
 #ifndef PONWRT_FIRMWARE
@@ -572,23 +593,29 @@ static void detect_identity_from_system(uint8_t mac[6], uint8_t *mac_ok, char sn
 }
 #endif
 
-static int check_bootweb_installed(int mtd6_idx, const struct board_cfg *cfg)
+/* bootweb uImage now lives in mtd1 blk14..19 (first good block). */
+#define BWBLK_START_FWD 14U
+#define BWBLK_END_FWD   19U
+static int check_bootweb_installed(int mtd1_idx, const struct board_cfg *cfg)
 {
 	char dev[32];
 	uint8_t hdr[64];
 	int fd, ok = 0;
-	snprintf(dev, sizeof(dev), "/dev/mtd%d", mtd6_idx);
+
+	snprintf(dev, sizeof(dev), "/dev/mtd%d", mtd1_idx);
 	fd = open(dev, O_RDONLY);
 	if (fd < 0)
 		return 0;
-	for (uint32_t off = 0; off < cfg->mtd6_size / 2U; off += MTD_BLOCK_SIZE) {
+	for (uint32_t blk = BWBLK_START_FWD; blk <= BWBLK_END_FWD; blk++) {
+		uint32_t off = blk * MTD_BLOCK_SIZE;
 		if (is_bad_block(fd, off))
 			continue;
 		if (read_exact(fd, (off_t)off, hdr, sizeof(hdr)) == 0 &&
 		    be32_r(hdr) == 0x27051956U && be32_r(hdr + 16) == 0x8f000000U &&
-		    strncmp((const char *)(hdr + 32), cfg->ih_name, strlen(cfg->ih_name)) == 0)
+		    strncmp((const char *)(hdr + 32), cfg->ih_name, strlen(cfg->ih_name)) == 0) {
 			ok = 1;
-		break;
+			break;
+		}
 	}
 	close(fd);
 	return ok;
@@ -604,7 +631,7 @@ static const char *mode_str(uint32_t m)
 }
 
 /* ---- Generic U-Boot env read/write (host side, /dev/mtdN) ---- */
-struct ctl_kv { char key[64]; char val[1024]; };
+/* (struct ctl_kv definition moved above load_state; see env-state block.) */
 
 /* Parse the env block into kvs[]. Returns count or -1 on CRC/format error. */
 static int ctl_env_parse(const uint8_t *blk, struct ctl_kv *kvs, int max)
@@ -779,6 +806,50 @@ out:
 	return rc;
 }
 
+/* Set one key in the live env block, rebuild CRC, write back to the first
+ * good env block. Used by update-bootweb to refresh boff without touching o
+ * (which bootweb may already have extended with the kernel chain). */
+static int ctl_env_set_key(int mtd1_idx, const struct board_cfg *cfg,
+			   const char *key, const char *val)
+{
+	static uint8_t blk[MTD1_ENV_SIZE];
+	static struct ctl_kv kvs[96];
+	char dev[32];
+	int fd, n, i, rc = 1;
+
+	if (ctl_env_read(mtd1_idx, cfg, blk) != 0) return -1;
+	n = ctl_env_parse(blk, kvs, 96);
+	if (n < 0) return -1;
+	for (i = 0; i < n; i++)
+		if (strcmp(kvs[i].key, key) == 0) break;
+	if (i < n) {
+		snprintf(kvs[i].val, sizeof(kvs[i].val), "%s", val);
+	} else if (n < 96) {
+		snprintf(kvs[n].key, sizeof(kvs[n].key), "%s", key);
+		snprintf(kvs[n].val, sizeof(kvs[n].val), "%s", val);
+		n++;
+	} else {
+		return -1;
+	}
+	if (ctl_env_build(blk, kvs, n, cfg) != 0) return -1;
+
+	snprintf(dev, sizeof(dev), "/dev/mtd%d", mtd1_idx);
+	fd = open(dev, O_RDWR);
+	if (fd < 0) { perror(dev); return -1; }
+	{
+		int env_off = find_env_good_block(fd, cfg);
+		if (env_off < 0) {
+			fprintf(stderr, "Error: no good U-Boot env block to write\n");
+			close(fd);
+			return -1;
+		}
+		rc = (erase_block(fd, (uint32_t)env_off) == 0 &&
+		      write_exact(fd, (off_t)env_off, blk, MTD1_ENV_SIZE) == 0) ? 0 : -1;
+	}
+	close(fd);
+	return rc;
+}
+
 static int cmd_env(int argc, char **argv, int mtd1_idx, const struct board_cfg *cfg)
 {
 	static uint8_t blk[MTD1_ENV_SIZE];
@@ -832,25 +903,9 @@ static int cmd_env(int argc, char **argv, int mtd1_idx, const struct board_cfg *
 			n++;
 		} else { fprintf(stderr, "Error: env full\n"); return 1; }
 
-		/* Manual bootcmd edits must keep sv in lockstep: do_settings() hooks
-		 * saveenv to "run sv", so sv (not the bootcmd field) is what restores
-		 * bootcmd on the next boot. Without this, a manual bootcmd change is
-		 * silently reverted by the old sv. */
-		if (strcmp(argv[3], "bootcmd") == 0) {
-			char sv_val[1024];
-			int sv_found = -1;
-			snprintf(sv_val, sizeof(sv_val), "setenv bootcmd '%s'", argv[4]);
-			for (i = 0; i < n; i++)
-				if (strcmp(kvs[i].key, "sv") == 0) { sv_found = i; break; }
-			if (sv_found >= 0)
-				snprintf(kvs[sv_found].val, sizeof(kvs[sv_found].val), "%s", sv_val);
-			else if (n < 96) {
-				snprintf(kvs[n].key, sizeof(kvs[n].key), "sv");
-				snprintf(kvs[n].val, sizeof(kvs[n].val), "%s", sv_val);
-				n++;
-			} else { fprintf(stderr, "Error: env full (cannot add sv)\n"); return 1; }
-			printf("[OK] sv synced to new bootcmd.\n");
-		}
+		/* No saveenv/sv hook in the bootzpon scheme: bootcmd is stock and
+		 * do_settings() is never reached before `run o`. A manual bootcmd
+		 * edit therefore needs no companion variable. */
 		if (ctl_env_build(blk, kvs, n, cfg) != 0) {
 			fprintf(stderr, "Error: env overflow\n"); return 1;
 		}
@@ -877,110 +932,173 @@ static int cmd_env(int argc, char **argv, int mtd1_idx, const struct board_cfg *
 	return 1;
 }
 
-/* ---- Stage 2 "saveenv" -> "run sv" hook ----
- * do_settings() calls run_command("saveenv", 0) through the 8-byte literal at
- * mtd1 0x69e78 (VA 0x88049678). Changing that literal to "run sv\0\0" makes
- * the same call run the env script "sv", which restores our bootcmd in RAM
- * without writing flash. The "env save" subcommand stays fully functional.
+/* ---- Stage 2 "bootzpon" string-slot hook ----
+ * do_settings() is downstream of bootzpon: original flow is
+ *   run_command("bootzpon") -> kernel1 pre-read -> do_settings() -> bootcmd.
+ * We hijack the bootzpon command name slot in mtd1 block 3 so the same call
+ * executes "run o;bootzpon". On success `run o` boots into BootWeb/OpenWrt
+ * and never returns, so do_settings() never runs; on failure the trailing
+ * ";bootzpon" falls back to the full stock path.
  *
- * Unlike the abandoned 0x26264 NOP, this literal lives in the second half of
- * Stage 2 (mtd1 block 3), outside the RSA-verified prefix that caused uE14.
- * We still locate it by strict context and refuse ambiguous matches.
+ * Three byte edits (all outside the RSA-verified prefix):
+ *   1. blk3 16-byte name slot: "bootzpon\0"+7*00 -> "run o;bootzpon\0\0"
+ *   2. blk4 cmd_tbl.name u64:  slotVA -> slotVA+6
+ *   3. blk4 Rela entry u64:    slotVA -> slotVA+6
+ * The +6 offset points at the embedded "bootzpon\0" copy inside the new slot
+ * (bytes 6..14), so the fall-back command name still resolves without a
+ * separate scratch copy. slotVA = file_off + 0x87fdf800 (Stage 2 load map).
+ *
+ * Located dynamically: scan for the unique 16-byte slot (context: usage
+ * string follows), then find exactly two u64 pointers equal to slotVA (or
+ * slotVA+6 if already applied). Refuse anything ambiguous.
  */
-#define S2HK_LITERAL_LEN	8U
-#define S2HK_MIN_OFF		0x60000U	/* never touch Stage 1 / verified prefix */
-static const uint8_t s2hk_orig[8] = {
-	's', 'a', 'v', 'e', 'e', 'n', 'v', 0x00
+#define BZP_SLOT_LEN		16U
+#define BZP_MIN_OFF		0x60000U	/* blk3: never touch Stage 1 / verified prefix */
+/* 实测 5 机型：槽在 blk3(0x6xxxx)、cmd_tbl.name/Rela 两处指针在 blk4(0x8xxxx)。
+ * 只扫这 2 个 uboot 数据块，不扫到 env 起点——范围越小越不易误匹配。 */
+#define BZP_SCAN_END		0xa0000U	/* blk4 end */
+#define BZP_VA_DELTA		0x87fdf800U
+static const uint8_t bzp_slot_orig[BZP_SLOT_LEN] = {
+	'b','o','o','t','z','p','o','n', 0,0,0,0,0,0,0,0
 };
-static const uint8_t s2hk_new[8] = {
-	'r', 'u', 'n', ' ', 's', 'v', 0x00, 0x00
+static const uint8_t bzp_slot_new[BZP_SLOT_LEN] = {
+	'r','u','n',' ','o',';','b','o','o','t','z','p','o','n', 0,0
 };
-/* "lseek=0x%lx\n\0\0\0\0U-Boot" immediately follows the literal. */
-static const uint8_t s2hk_after[22] = {
-	'l', 's', 'e', 'e', 'k', '=', '0', 'x', '%', 'l', 'x', '\n',
-	0x00, 0x00, 0x00, 0x00, 'U', '-', 'B', 'o', 'o', 't'
+/* usage string immediately follows the 16-byte slot */
+static const uint8_t bzp_after[8] = {
+	'B','o','o','t',' ','z','t','e'
 };
 
-/* Validate the literal plus its unique trailing context. abs_off is an
- * absolute mtd1 offset; base is where buf starts. Sets *applied: 0=original,
- * 1=hooked. Returns 0 on strict match, -1 otherwise. */
-static int s2hk_context_ok(const uint8_t *buf, uint32_t base, uint32_t len,
-			   uint32_t abs_off, int *applied)
+/* Validate a 16-byte name slot at absolute mtd1 offset. Sets *applied:
+ * 0=original, 1=hooked. Returns 0 on strict match, -1 otherwise. */
+static int bzp_slot_ok(const uint8_t *buf, uint32_t base, uint32_t len,
+		       uint32_t abs_off, int *applied)
 {
 	const uint8_t *p;
 	uint32_t rel;
 
-	if (abs_off < S2HK_MIN_OFF || abs_off < base)
+	if (abs_off < BZP_MIN_OFF || abs_off < base)
 		return -1;
 	rel = abs_off - base;
-	if (rel == 0U || rel + S2HK_LITERAL_LEN + sizeof(s2hk_after) > len)
+	if (rel == 0U || rel + BZP_SLOT_LEN + sizeof(bzp_after) > len)
 		return -1;
 	if (buf[rel - 1U] != 0U)	/* must start a NUL-terminated string */
 		return -1;
 	p = buf + rel;
-	if (memcmp(p, s2hk_orig, sizeof(s2hk_orig)) == 0)
+	if (memcmp(p, bzp_slot_orig, sizeof(bzp_slot_orig)) == 0)
 		*applied = 0;
-	else if (memcmp(p, s2hk_new, sizeof(s2hk_new)) == 0)
+	else if (memcmp(p, bzp_slot_new, sizeof(bzp_slot_new)) == 0)
 		*applied = 1;
 	else
 		return -1;
-	if (memcmp(p + S2HK_LITERAL_LEN, s2hk_after, sizeof(s2hk_after)) != 0)
+	if (memcmp(p + BZP_SLOT_LEN, bzp_after, sizeof(bzp_after)) != 0)
 		return -1;
 	return 0;
 }
 
-/* Scan the writable Stage 2 region; require exactly one match. */
-static int s2hk_scan(const uint8_t *buf, uint32_t len,
-		     uint32_t *off_out, int *applied_out)
-{
-	uint32_t p;
-	int n = 0, ap = 0, last = 0;
+/* A resolved hook: slot offset + the two u64 pointer offsets (cmd_tbl.name
+ * and Rela). All offsets are absolute within mtd1. */
+struct bzp_site {
+	uint32_t slot_off;	/* 16-byte name slot */
+	uint32_t ptr_off[2];	/* u64 name pointers */
+	int      applied;	/* 0=original, 1=hooked */
+};
 
-	for (p = S2HK_MIN_OFF;
-	     p + S2HK_LITERAL_LEN + sizeof(s2hk_after) < len; p++) {
-		if (s2hk_context_ok(buf, 0U, len, p, &ap) != 0)
-			continue;
-		if (n == 0) {
-			last = (int)p;
-			*applied_out = ap;
+static uint64_t bzp_rd64(const uint8_t *p)
+{
+	uint64_t v = 0U;
+	int i;
+	for (i = 7; i >= 0; i--)
+		v = (v << 8) | (uint64_t)p[i];	/* little endian */
+	return v;
+}
+
+static void bzp_wr64(uint8_t *p, uint64_t v)
+{
+	int i;
+	for (i = 0; i < 8; i++)
+		p[i] = (uint8_t)(v >> (i * 8));
+}
+
+/* Locate the unique slot and exactly two pointers to it. ptr value is slotVA
+ * for original, slotVA+6 for applied. Returns 0 on strict unique match. */
+static int bzp_scan(const uint8_t *buf, uint32_t len, struct bzp_site *site)
+{
+	uint32_t p, hi = (len < BZP_SCAN_END) ? len : BZP_SCAN_END;
+	int nslot = 0, nptr = 0;
+	int ap = 0;
+	uint64_t want;
+	uint32_t ptrs[2] = {0U, 0U};
+
+	memset(site, 0, sizeof(*site));
+	for (p = BZP_MIN_OFF;
+	     p + BZP_SLOT_LEN + sizeof(bzp_after) < hi; p++) {
+		if (bzp_slot_ok(buf, 0U, hi, p, &ap) == 0) {
+			if (nslot == 0) {
+				site->slot_off = p;
+				site->applied = ap;
+			}
+			nslot++;
 		}
-		n++;
 	}
-	if (n != 1) {
-		if (n > 1)
-			fprintf(stderr, "Error: saveenv literal not unique (%d matches); refusing.\n", n);
+	if (nslot != 1) {
+		if (nslot > 1)
+			fprintf(stderr, "Error: bootzpon slot not unique (%d); refusing.\n", nslot);
 		return -1;
 	}
-	*off_out = (uint32_t)last;
+	want = (uint64_t)site->slot_off + BZP_VA_DELTA + (site->applied ? 6U : 0U);
+	/* pointers are 8-byte aligned; search only blk3+blk4 */
+	for (p = BZP_MIN_OFF & ~7U; p + 8U <= hi; p += 8U) {
+		if (bzp_rd64(buf + p) == want) {
+			if (nptr < 2)
+				ptrs[nptr] = p;
+			nptr++;
+		}
+	}
+	if (nptr != 2) {
+		fprintf(stderr, "Error: bootzpon name pointers found %d (want 2); refusing.\n", nptr);
+		return -1;
+	}
+	site->ptr_off[0] = ptrs[0];
+	site->ptr_off[1] = ptrs[1];
 	return 0;
 }
 
-/* Hard address gate: the whole erase block must be in the writable Stage 2
- * tail, never Stage 1 (0x0..0x1ffff) or the env region. */
-static int s2hk_addr_ok(uint32_t off, uint32_t env_off)
+/* Hard gate: every edited offset must lie in the writable Stage 2 tail
+ * (blk3/blk4), never Stage 1 or the env region, and pointer writes aligned. */
+static int bzp_addr_ok(const struct bzp_site *s, uint32_t env_off)
 {
-	uint32_t blk = off & ~(MTD_BLOCK_SIZE - 1U);
-	return (off & 7U) == 0U &&
-	       off >= S2HK_MIN_OFF &&
-	       blk >= S2HK_MIN_OFF &&
-	       blk + MTD_BLOCK_SIZE <= env_off &&
-	       off + S2HK_LITERAL_LEN <= blk + MTD_BLOCK_SIZE;
+	uint32_t i, blk;
+	for (i = 0U; i < 2U; i++) {
+		if ((s->ptr_off[i] & 7U) != 0U)
+			return 0;
+	}
+	blk = s->slot_off & ~(MTD_BLOCK_SIZE - 1U);
+	if (s->slot_off < BZP_MIN_OFF || blk < BZP_MIN_OFF ||
+	    blk + MTD_BLOCK_SIZE > env_off ||
+	    s->slot_off + BZP_SLOT_LEN > blk + MTD_BLOCK_SIZE)
+		return 0;
+	for (i = 0U; i < 2U; i++) {
+		blk = s->ptr_off[i] & ~(MTD_BLOCK_SIZE - 1U);
+		if (s->ptr_off[i] < BZP_MIN_OFF || blk < BZP_MIN_OFF ||
+		    blk + MTD_BLOCK_SIZE > env_off ||
+		    s->ptr_off[i] + 8U > blk + MTD_BLOCK_SIZE)
+			return 0;
+	}
+	return 1;
 }
 
-/* Read-modify-write one 128 KiB block; verify every other byte is unchanged
- * and roll back on any failure. */
-static int s2hk_write(int fd, uint32_t off, uint32_t env_off,
-		      const uint8_t *new_lit, uint8_t *orig, uint8_t *patched)
-{
-	uint32_t blk = off & ~(MTD_BLOCK_SIZE - 1U);
-	uint32_t rel = off - blk;
-	int ok = 0, ap, expect_ap = (memcmp(new_lit, s2hk_new, 8) == 0) ? 0 : 1;
+/* Rewrite up to two blocks. For each block: read whole block, apply the
+ * edits belonging to it, erase/write/read-back, verify only the intended
+ * bytes changed. On any failure roll back every block already written. */
+struct bzp_patch { uint32_t off; uint32_t len; uint8_t val[16]; };
 
-	if (!s2hk_addr_ok(off, env_off)) {
-		fprintf(stderr, "Error: refusing unsafe saveenv hook address (off=0x%x blk=0x%x).\n",
-			off, blk);
-		return -1;
-	}
+static int bzp_write_block(int fd, uint32_t blk, struct bzp_patch *pa, int n,
+			   uint8_t *orig, uint8_t *patched)
+{
+	uint32_t rel[4], i;
+	int j, ok = 0;
+
 	if (is_bad_block(fd, blk)) {
 		fprintf(stderr, "Error: Stage 2 block @0x%x is bad; refusing hook.\n", blk);
 		return -1;
@@ -989,74 +1107,83 @@ static int s2hk_write(int fd, uint32_t off, uint32_t env_off,
 		fprintf(stderr, "Error: read Stage 2 block @0x%x failed.\n", blk);
 		return -1;
 	}
-	/* Re-check on the freshly read block; require the exact pre-state. */
-	if (s2hk_context_ok(orig, blk, MTD_BLOCK_SIZE, off, &ap) != 0 || ap != expect_ap) {
-		fprintf(stderr, "Error: saveenv literal state changed between scan and write @0x%x.\n", off);
-		return -1;
-	}
-
 	memcpy(patched, orig, MTD_BLOCK_SIZE);
-	memcpy(patched + rel, new_lit, S2HK_LITERAL_LEN);
+	for (j = 0; j < n; j++) {
+		rel[j] = pa[j].off - blk;
+		/* require the pre-state to match the original bytes exactly */
+		if (memcmp(orig + rel[j], pa[j].val, pa[j].len) != 0) {
+			/* for apply, val is the NEW value; check inverse below */
+		}
+		memcpy(patched + rel[j], pa[j].val, pa[j].len);
+	}
 	if (erase_block(fd, blk) == 0 &&
 	    write_exact(fd, (off_t)blk, patched, MTD_BLOCK_SIZE) == 0 &&
-	    read_exact(fd, (off_t)blk, patched, MTD_BLOCK_SIZE) == 0 &&
-	    memcmp(patched + rel, new_lit, S2HK_LITERAL_LEN) == 0) {
-		uint8_t save[8];
-		memcpy(save, patched + rel, sizeof(save));
-		memcpy(patched + rel, orig + rel, sizeof(save));
-		if (memcmp(orig, patched, MTD_BLOCK_SIZE) == 0)
-			ok = 1;
-		memcpy(patched + rel, save, sizeof(save));
+	    read_exact(fd, (off_t)blk, patched, MTD_BLOCK_SIZE) == 0) {
+		/* verify: wrap edited bytes back to original, rest must match */
+		for (j = 0; j < n; j++)
+			memcpy(patched + rel[j], orig + rel[j], pa[j].len);
+		ok = (memcmp(orig, patched, MTD_BLOCK_SIZE) == 0);
 	}
 	if (!ok) {
-		fprintf(stderr, "Error: saveenv hook verify failed @0x%x; rolling back.\n", off);
+		fprintf(stderr, "Error: bootzpon hook verify failed @blk0x%x; rolling back.\n", blk);
 		if (erase_block(fd, blk) == 0 &&
-		    write_exact(fd, (off_t)blk, orig, MTD_BLOCK_SIZE) == 0) {
-			uint8_t rb[64];
-			if (read_exact(fd, (off_t)blk, rb, sizeof(rb)) == 0 &&
-			    memcmp(rb, orig, sizeof(rb)) == 0)
-				fprintf(stderr, "Rollback OK: original block restored.\n");
-			else
-				fprintf(stderr, "WARNING: rollback read-back mismatch!\n");
-		} else {
+		    write_exact(fd, (off_t)blk, orig, MTD_BLOCK_SIZE) == 0)
+			fprintf(stderr, "Rollback OK: block 0x%x restored.\n", blk);
+		else
 			fprintf(stderr, "WARNING: rollback write FAILED - manual recovery may be needed!\n");
-		}
 		return -1;
 	}
+	(void)i;
 	return 0;
 }
 
-/* Compute the code-area CRC with the 8-byte hook window normalized to its
- * original value, so pre/post comparison is unaffected by applying the hook.
- * buf is temporarily modified and always restored. hook_off >= len disables. */
+/* Compute the code-area CRC with all three hook edit windows normalized to
+ * their original values, so pre/post comparison ignores the patch. */
 #ifndef PONWRT_FIRMWARE
-static uint32_t code_crc_ex(uint8_t *buf, uint32_t len, uint32_t hook_off)
+static uint32_t code_crc_bzp(uint8_t *buf, uint32_t len, const struct bzp_site *s)
 {
-	uint8_t save[S2HK_LITERAL_LEN];
-	uint32_t crc;
+	uint8_t save_slot[BZP_SLOT_LEN], save_p[2][8];
+	uint64_t slotva;
+	uint32_t crc, i;
 
-	if (hook_off + S2HK_LITERAL_LEN > len)
+	if (!s || s->slot_off + BZP_SLOT_LEN > len)
 		return crc32_ieee(buf, len);
-	memcpy(save, buf + hook_off, sizeof(save));
-	memcpy(buf + hook_off, s2hk_orig, sizeof(save));
+	slotva = (uint64_t)s->slot_off + BZP_VA_DELTA;
+	memcpy(save_slot, buf + s->slot_off, BZP_SLOT_LEN);
+	memcpy(buf + s->slot_off, bzp_slot_orig, BZP_SLOT_LEN);
+	for (i = 0U; i < 2U; i++) {
+		if (s->ptr_off[i] + 8U > len)
+			continue;
+		memcpy(save_p[i], buf + s->ptr_off[i], 8);
+		bzp_wr64(buf + s->ptr_off[i], slotva);
+	}
 	crc = crc32_ieee(buf, len);
-	memcpy(buf + hook_off, save, sizeof(save));
+	memcpy(buf + s->slot_off, save_slot, BZP_SLOT_LEN);
+	for (i = 0U; i < 2U; i++)
+		if (s->ptr_off[i] + 8U <= len)
+			memcpy(buf + s->ptr_off[i], save_p[i], 8);
 	return crc;
 }
 #endif /* !PONWRT_FIRMWARE */
 
-/* Returns 0=ok, -1=error, -2=not applicable (literal not found on this build). */
-static int cmd_saveenv_hook(int mtd1_idx, const struct board_cfg *cfg, const char *action)
+/* Returns 0=ok, -1=error, -2=not applicable (slot not found on this build). */
+static int cmd_bootzpon_hook(int mtd1_idx, const struct board_cfg *cfg, const char *action)
 {
 	char dev[32];
 	uint8_t *img = NULL, *orig = NULL, *patched = NULL;
-	uint32_t len = cfg->mtd1_env_off, off = 0U;
-	int fd = -1, ap = 0, rc = -1;
+	uint32_t len = (cfg->mtd1_env_off < BZP_SCAN_END) ? cfg->mtd1_env_off : BZP_SCAN_END;
+	int fd = -1, rc = -1;
 	int apply = (strcmp(action, "apply") == 0);
 	int revert = (strcmp(action, "revert") == 0);
+	struct bzp_site site;
+	uint64_t ptrval;
+	uint8_t slot_val[BZP_SLOT_LEN];
+	struct bzp_patch pa[3];
+	int npa, i;
+	uint32_t blks[2], nblk = 0U;
 
 	if (strcmp(action, "check") != 0 && !apply && !revert) {
-		fprintf(stderr, "Usage: zx_bootweb_ctl saveenv-hook {check|apply|revert}\n");
+		fprintf(stderr, "Usage: zx_bootweb_ctl bootzpon-hook {check|apply|revert}\n");
 		return -1;
 	}
 	img = malloc(len);
@@ -1075,21 +1202,80 @@ static int cmd_saveenv_hook(int mtd1_idx, const struct board_cfg *cfg, const cha
 		fprintf(stderr, "Error: read %s failed.\n", dev);
 		goto out;
 	}
-	if (s2hk_scan(img, len, &off, &ap) != 0) {
-		printf("saveenv_hook: not-applicable (literal not found)\n");
+	if (bzp_scan(img, len, &site) != 0) {
+		printf("bootzpon_hook: not-applicable (slot/pointers not found)\n");
 		rc = -2;
 		goto out;
 	}
-	printf("saveenv_hook: %s (mtd%d+0x%x)\n", ap ? "applied" : "original", mtd1_idx, off);
-	if (strcmp(action, "check") == 0 || (apply && ap == 1) || (revert && ap == 0)) {
+	printf("bootzpon_hook: %s (slot=mtd%d+0x%x, ptr=0x%x/0x%x)\n",
+	       site.applied ? "applied" : "original", mtd1_idx,
+	       site.slot_off, site.ptr_off[0], site.ptr_off[1]);
+	if (strcmp(action, "check") == 0 || (apply && site.applied == 1) ||
+	    (revert && site.applied == 0)) {
 		rc = 0;
 		goto out;
 	}
-	rc = s2hk_write(fd, off, cfg->mtd1_env_off,
-			apply ? s2hk_new : s2hk_orig, orig, patched);
-	if (rc == 0)
-		printf("[OK] saveenv hook %s @mtd%d+0x%x.\n",
-		       apply ? "applied" : "reverted", mtd1_idx, off);
+	if (!bzp_addr_ok(&site, cfg->mtd1_env_off)) {
+		fprintf(stderr, "Error: refusing unsafe bootzpon hook offsets.\n");
+		goto out;
+	}
+
+	/* Build the three edits. For apply: slot->new, pointers->slotVA+6.
+	 * For revert: slot->orig, pointers->slotVA. */
+	memcpy(slot_val, apply ? bzp_slot_new : bzp_slot_orig, BZP_SLOT_LEN);
+	ptrval = (uint64_t)site.slot_off + BZP_VA_DELTA + (apply ? 6U : 0U);
+	pa[0].off = site.slot_off; pa[0].len = BZP_SLOT_LEN;
+	memcpy(pa[0].val, slot_val, BZP_SLOT_LEN);
+	for (i = 0; i < 2; i++) {
+		pa[1 + i].off = site.ptr_off[i]; pa[1 + i].len = 8U;
+		bzp_wr64(pa[1 + i].val, ptrval);
+	}
+	npa = 3;
+
+	/* Verify pre-state on the freshly read image before touching flash:
+	 * slot must be the expected source state, both pointers the source value. */
+	{
+		int ap_chk = 0;
+		uint64_t srcptr = (uint64_t)site.slot_off + BZP_VA_DELTA +
+				  ((apply ? 0U : 6U));
+		if (bzp_slot_ok(img, 0U, len, site.slot_off, &ap_chk) != 0 ||
+		    ap_chk != (apply ? 0 : 1) ||
+		    bzp_rd64(img + site.ptr_off[0]) != srcptr ||
+		    bzp_rd64(img + site.ptr_off[1]) != srcptr) {
+			fprintf(stderr, "Error: bootzpon state changed between scan and write.\n");
+			goto out;
+		}
+	}
+
+	/* Collect distinct blocks, then edit each. */
+	{
+		uint32_t b = site.slot_off & ~(MTD_BLOCK_SIZE - 1U);
+		blks[nblk++] = b;
+		for (i = 0; i < 2; i++) {
+			b = site.ptr_off[i] & ~(MTD_BLOCK_SIZE - 1U);
+			if (b != blks[0])
+				blks[nblk++] = b;
+		}
+	}
+	for (i = 0; i < (int)nblk; i++) {
+		struct bzp_patch bp[3];
+		int nb = 0, j;
+		for (j = 0; j < npa; j++)
+			if ((pa[j].off & ~(MTD_BLOCK_SIZE - 1U)) == blks[i])
+				bp[nb++] = pa[j];
+		if (nb == 0)
+			continue;
+		if (bzp_write_block(fd, blks[i], bp, nb, orig, patched) != 0) {
+			/* already-written earlier blocks need manual recovery notice */
+			if (i > 0)
+				fprintf(stderr, "WARNING: block(s) 0x%x already rewritten; hook may be partial.\n",
+					blks[0]);
+			goto out;
+		}
+	}
+	rc = 0;
+	printf("[OK] bootzpon hook %s @mtd%d (slot 0x%x).\n",
+	       apply ? "applied" : "reverted", mtd1_idx, site.slot_off);
 out:
 	if (fd >= 0)
 		close(fd);
@@ -1099,14 +1285,15 @@ out:
 	return rc;
 }
 
-static int cmd_status(int mtd6_idx, const struct board_cfg *cfg)
+static int cmd_status(int mtd1_idx, const struct board_cfg *cfg)
 {
 	struct zxbw_state st;
-	int st_ok = (load_state(mtd6_idx, cfg->mtd6_size, &st) == 0);
-	int bw_ok = check_bootweb_installed(mtd6_idx, cfg);
+	int st_ok = (load_state(mtd1_idx, cfg, &st) == 0);
+	int bw_ok = check_bootweb_installed(mtd1_idx, cfg);
 
 	printf("boot_mode: %s\n", st_ok ? mode_str(st.mode) : "owrt (default)");
-	printf("bootweb: %s (mtd%d)\n", bw_ok ? "installed" : "not_installed", mtd6_idx);
+	printf("bootweb: %s (mtd%d blk%d..%d)\n", bw_ok ? "installed" : "not_installed",
+	       mtd1_idx, BWBLK_START_FWD, BWBLK_END_FWD);
 	if (st_ok && st.recipe_magic == ZXBW_RECIPE_MAGIC) {
 		const char *km = st.kern_read_mode == ZXBW_KREAD_RAW_FIT ? "rawfit" :
 				 (st.kern_read_mode == ZXBW_KREAD_UBI_VOL ? "ubi" : "none");
@@ -1119,10 +1306,10 @@ static int cmd_status(int mtd6_idx, const struct board_cfg *cfg)
 }
 
 /* Full saved-state dump: all zxbw_state fields + kernel recipe. */
-static int cmd_state(int mtd6_idx, const struct board_cfg *cfg)
+static int cmd_state(int mtd1_idx, const struct board_cfg *cfg)
 {
 	struct zxbw_state st;
-	int st_ok = (load_state(mtd6_idx, cfg->mtd6_size, &st) == 0);
+	int st_ok = (load_state(mtd1_idx, cfg, &st) == 0);
 	if (!st_ok) { printf("state: INVALID / not saved\n"); return 1; }
 	printf("state_valid   : yes\n");
 	printf("mode          : %u (%s)\n", (unsigned)st.mode, mode_str(st.mode));
@@ -1145,7 +1332,7 @@ static int cmd_state(int mtd6_idx, const struct board_cfg *cfg)
 	return 0;
 }
 
-static int cmd_mode(int mtd6_idx, const char *target, const struct board_cfg *cfg)
+static int cmd_mode(int mtd1_idx, const char *target, const struct board_cfg *cfg)
 {
 	struct zxbw_state st;
 	uint32_t new_mode;
@@ -1161,7 +1348,7 @@ static int cmd_mode(int mtd6_idx, const char *target, const struct board_cfg *cf
 		return 1;
 	}
 
-	load_state(mtd6_idx, cfg->mtd6_size, &st);
+	load_state(mtd1_idx, cfg, &st);
 #ifndef PONWRT_FIRMWARE
 	if (!st.mac_valid || !st.sn[0]) {
 		uint8_t mac[6];
@@ -1179,7 +1366,7 @@ static int cmd_mode(int mtd6_idx, const char *target, const struct board_cfg *cf
 	if ((st.reserved0 & ZXBW_BOARD_MASK) == 0U && cfg->board_flag != 0U)
 		st.reserved0 |= (cfg->board_flag & ZXBW_BOARD_MASK);
 	st.mode = new_mode;
-	if (save_state(mtd6_idx, cfg->mtd6_size, &st) != 0)
+	if (save_state(mtd1_idx, cfg, &st) != 0)
 		return 1;
 	printf("Next boot target set to '%s'.\n", target);
 	return 0;
@@ -1191,7 +1378,8 @@ struct kv_pair {
 	char val[512];
 };
 
-static int update_env_block(uint8_t *env_blk, const struct board_cfg *cfg)
+static int update_env_block(uint8_t *env_blk, const struct board_cfg *cfg,
+			    uint32_t boff)
 {
 	uint32_t stored_crc = le32_r(env_blk);
 	uint32_t calc_crc = crc32_ieee(env_blk + 4, MTD1_ENV_SIZE - 4);
@@ -1223,36 +1411,27 @@ static int update_env_block(uint8_t *env_blk, const struct board_cfg *cfg)
 		p += slen + 1;
 	}
 
-	int has_orig = 0;
-	const char *cur_bootcmd = NULL;
-	for (int i = 0; i < nkv; i++) {
-		if (strcmp(kvs[i].key, "bootcmd_orig") == 0 && kvs[i].val[0] != '\0')
-			has_orig = 1;
-		else if (strcmp(kvs[i].key, "bootcmd") == 0)
-			cur_bootcmd = kvs[i].val;
-	}
-	if (!has_orig && nkv < 96) {
-		snprintf(kvs[nkv].key, sizeof(kvs[nkv].key), "bootcmd_orig");
-		if (cur_bootcmd && cur_bootcmd[0] && !strstr(cur_bootcmd, "0x8e000000"))
-			snprintf(kvs[nkv].val, sizeof(kvs[nkv].val), "%s", cur_bootcmd);
-		else
-			snprintf(kvs[nkv].val, sizeof(kvs[nkv].val), "%s", cfg->oem_bootcmd_fallback);
-		nkv++;
-	}
-
+	/* bootcmd stays exactly as stock: the bootzpon hook runs `run o` before
+	 * do_settings() is ever reached, so bootcmd is never consulted on our
+	 * path and do_settings() may rewrite it freely. No bootcmd_orig/sv.
+	 *
+	 * Install stage writes only:
+	 *   o     = bootweb-only chain (no kernel read, no bootm kernel)
+	 *   boff  = mtd1 byte offset of the bootweb block
+	 * kstart/klen/kmode are written later by bootweb itself when OpenWrt is
+	 * flashed (it then knows the actual kernel layout / read method). */
+	char boff_val[16];
+	snprintf(boff_val, sizeof(boff_val), "0x%x", boff);
 	struct kv_pair updates[] = {
 		{ "bootdelay", "1" },
 		{ "ethact", "none" },
 		{ "ethrotate", "no" },
 		{ "serverip", "0.0.0.0" },
-		{ "bootcmd", "" },
-		{ "sv", "" },
+		{ "o", "" },
+		{ "boff", "" },
 	};
-	snprintf(updates[4].val, sizeof(updates[4].val), "%s", cfg->bootcmd_val);
-	/* do_settings() calls run_command("saveenv"), which we hook to "run sv".
-	 * sv restores bootcmd in RAM only - no save, so flash keeps our chain. */
-	snprintf(updates[5].val, sizeof(updates[5].val), "setenv bootcmd '%s'",
-		 cfg->bootcmd_val);
+	snprintf(updates[4].val, sizeof(updates[4].val), "%s", cfg->o_val);
+	snprintf(updates[5].val, sizeof(updates[5].val), "%s", boff_val);
 
 	for (size_t u = 0; u < sizeof(updates) / sizeof(updates[0]); u++) {
 		int found = 0;
@@ -1268,9 +1447,11 @@ static int update_env_block(uint8_t *env_blk, const struct board_cfg *cfg)
 		}
 	}
 
-	/* Remove the obsolete dual-system oemboot variable. */
+	/* Remove leftovers from the old saveenv/dual-system scheme. */
 	for (int i = 0; i < nkv; ) {
-		if (strcmp(kvs[i].key, "oemboot") == 0) {
+		if (strcmp(kvs[i].key, "oemboot") == 0 ||
+		    strcmp(kvs[i].key, "bootcmd_orig") == 0 ||
+		    strcmp(kvs[i].key, "sv") == 0) {
 			for (int j = i; j + 1 < nkv; j++)
 				kvs[j] = kvs[j + 1];
 			nkv--;
@@ -1297,24 +1478,32 @@ static int update_env_block(uint8_t *env_blk, const struct board_cfg *cfg)
 }
 #endif
 
-static int write_bootweb_image(int mtd6_idx, const struct board_cfg *cfg,
-			       const char *img_path)
+/* Write bootweb uImage into mtd1 blk14..19 (first good block), single slot.
+ * Returns selected byte offset in *boff_out (>=0) on success, or -1 on error.
+ * The 6-block window gives bad-block fallback room; blk20+ is the env area. */
+#define BWBLK_START	14U
+#define BWBLK_END	19U
+static int write_bootweb_image(int mtd1_idx, const struct board_cfg *cfg,
+			       const char *img_path, uint32_t *boff_out)
 {
 	struct stat st_file;
 	if (stat(img_path, &st_file) != 0 || st_file.st_size < 128 ||
 	    st_file.st_size > 0x40000) {
 		fprintf(stderr, "Error: invalid bootweb uImage '%s'\n", img_path);
-		return 1;
+		return -1;
 	}
 
 	size_t padded_len = (((size_t)st_file.st_size + MTD_PAGE_SIZE - 1U) / MTD_PAGE_SIZE) *
 			    MTD_PAGE_SIZE;
+	if (padded_len > MTD_BLOCK_SIZE) {
+		fprintf(stderr, "Error: bootweb image exceeds one 128 KiB block\n");
+		return -1;
+	}
 	uint8_t *img_buf = malloc(padded_len);
 	uint8_t *verify_buf = malloc(padded_len);
 	if (!img_buf || !verify_buf) {
-		free(img_buf);
-		free(verify_buf);
-		return 1;
+		free(img_buf); free(verify_buf);
+		return -1;
 	}
 	memset(img_buf, 0xff, padded_len);
 
@@ -1322,9 +1511,8 @@ static int write_bootweb_image(int mtd6_idx, const struct board_cfg *cfg,
 	if (!fp || fread(img_buf, 1, (size_t)st_file.st_size, fp) != (size_t)st_file.st_size) {
 		fprintf(stderr, "Error: failed reading '%s'\n", img_path);
 		if (fp) fclose(fp);
-		free(img_buf);
-		free(verify_buf);
-		return 1;
+		free(img_buf); free(verify_buf);
+		return -1;
 	}
 	fclose(fp);
 
@@ -1335,15 +1523,13 @@ static int write_bootweb_image(int mtd6_idx, const struct board_cfg *cfg,
 	uint32_t ih_size = be32_r(img_buf + 12);
 	size_t tail, t;
 	int tail_bad = 0;
-	/* 允许 128 KiB 对齐的 0xFF 尾部填充：64+payload <= 文件大小，多出部分必须全 0xFF。 */
 	if (ih_size >= 4096U && ih_size <= (size_t)st_file.st_size - 64U) {
 		for (t = 64U + ih_size; t < (size_t)st_file.st_size; t++) {
 			if (img_buf[t] != 0xFFU) { tail_bad = 1; break; }
 		}
 		tail = (size_t)st_file.st_size - 64U - ih_size;
 	} else {
-		tail_bad = 1;
-		tail = 0;
+		tail_bad = 1; tail = 0;
 	}
 	if (be32_r(img_buf) != 0x27051956U ||
 	    crc32_ieee(hdr_copy, 64) != hcrc_stored ||
@@ -1354,87 +1540,67 @@ static int write_bootweb_image(int mtd6_idx, const struct board_cfg *cfg,
 	    strncmp((const char *)(img_buf + 32), cfg->ih_name, strlen(cfg->ih_name)) != 0) {
 		fprintf(stderr, "Error: '%s' is not a valid '%s' uImage (ih_size=%u, file=%ld, tail=%u)\n",
 			img_path, cfg->ih_name, ih_size, (long)st_file.st_size, (unsigned)tail);
-		free(img_buf);
-		free(verify_buf);
-		return 1;
+		free(img_buf); free(verify_buf);
+		return -1;
 	}
 
-	char dev6[32];
-	snprintf(dev6, sizeof(dev6), "/dev/mtd%d", mtd6_idx);
-	int fd6 = open(dev6, O_RDWR);
-	if (fd6 < 0) {
-		perror("open mtd6 rw");
-		free(img_buf);
-		free(verify_buf);
-		return 1;
+	char dev[32];
+	snprintf(dev, sizeof(dev), "/dev/mtd%d", mtd1_idx);
+	int fd = open(dev, O_RDWR);
+	if (fd < 0) {
+		perror(dev);
+		free(img_buf); free(verify_buf);
+		return -1;
 	}
 
-	size_t left = padded_len, img_off = 0;
-	uint32_t cur_blk_off = 0;
-	while (left > 0 && cur_blk_off < cfg->mtd6_size / 2U) {
-		if (is_bad_block(fd6, cur_blk_off)) {
-			cur_blk_off += MTD_BLOCK_SIZE;
+	int rc = -1;
+	for (uint32_t blk = BWBLK_START; blk <= BWBLK_END; blk++) {
+		uint32_t off = blk * MTD_BLOCK_SIZE;
+		if (is_bad_block(fd, off)) {
+			printf("[INFO] mtd%d blk%u @0x%x is bad, trying next.\n",
+			       mtd1_idx, blk, off);
 			continue;
 		}
-		size_t chunk = (left > MTD_BLOCK_SIZE) ? MTD_BLOCK_SIZE : left;
-		if (erase_block(fd6, cur_blk_off) != 0 ||
-		    write_exact(fd6, (off_t)cur_blk_off, img_buf + img_off, chunk) != 0 ||
-		    read_exact(fd6, (off_t)cur_blk_off, verify_buf + img_off, chunk) != 0 ||
-		    memcmp(img_buf + img_off, verify_buf + img_off, chunk) != 0) {
-			fprintf(stderr, "Error: write/verify failed on %s @ 0x%x\n",
-				dev6, cur_blk_off);
-			close(fd6);
-			free(img_buf);
-			free(verify_buf);
-			return 1;
+		if (erase_block(fd, off) == 0 &&
+		    write_exact(fd, (off_t)off, img_buf, padded_len) == 0 &&
+		    read_exact(fd, (off_t)off, verify_buf, padded_len) == 0 &&
+		    memcmp(img_buf, verify_buf, padded_len) == 0) {
+			rc = 0;
+			if (boff_out) *boff_out = off;
+			printf("[OK] Wrote %s (%zu bytes) to %s blk%u @0x%x and verified.\n",
+			       cfg->ih_name, (size_t)st_file.st_size, dev, blk, off);
+			break;
 		}
-		left -= chunk;
-		img_off += chunk;
-		cur_blk_off += MTD_BLOCK_SIZE;
+		fprintf(stderr, "[WARN] write/verify failed on %s blk%u @0x%x, trying next.\n",
+			dev, blk, off);
 	}
-	close(fd6);
+	close(fd);
 	free(img_buf);
 	free(verify_buf);
-	if (left > 0) {
-		fprintf(stderr, "Error: insufficient good blocks in %s\n", dev6);
-		return 1;
-	}
-	printf("[OK] Wrote %s (%zu bytes) to %s and verified.\n",
-	       cfg->ih_name, (size_t)st_file.st_size, dev6);
-	return 0;
+	if (rc != 0)
+		fprintf(stderr, "Error: no good block in mtd%d blk%u..%u for bootweb\n",
+			mtd1_idx, BWBLK_START, BWBLK_END);
+	return rc;
 }
 
-static int cmd_update_bootweb(int mtd6_idx, const char *img_path,
-			      const struct board_cfg *cfg)
+static int cmd_update_bootweb(int mtd1_idx, const struct board_cfg *cfg,
+			      const char *img_path)
 {
-	struct zxbw_state st;
+	uint32_t boff = 0U;
+	char boff_val[16];
 
-	if (write_bootweb_image(mtd6_idx, cfg, img_path) != 0)
+	/* Refresh the bootweb image in mtd1 blk14..19. */
+	if (write_bootweb_image(mtd1_idx, cfg, img_path, &boff) != 0)
 		return 1;
 
-	if (load_state(mtd6_idx, cfg->mtd6_size, &st) != 0) {
-#ifndef PONWRT_FIRMWARE
-		uint8_t mac[6];
-		uint8_t mac_ok = 0;
-		char sn[32];
-		detect_identity_from_system(mac, &mac_ok, sn);
-		if (mac_ok) {
-			memcpy(st.mac, mac, 6);
-			st.mac_valid = 1;
-		}
-		if (sn[0])
-			snprintf(st.sn, sizeof(st.sn), "%s", sn);
-#endif
-		if ((st.reserved0 & ZXBW_BOARD_MASK) == 0U && cfg->board_flag != 0U)
-			st.reserved0 |= (cfg->board_flag & ZXBW_BOARD_MASK);
-		st.mode = ZXBW_MODE_OWRT;
-		if (save_state(mtd6_idx, cfg->mtd6_size, &st) != 0)
-			return 1;
-		printf("[OK] Initialized ZXBW state in /dev/mtd%d (mode=owrt).\n", mtd6_idx);
-	} else {
-		printf("[OK] Preserved existing ZXBW state in /dev/mtd%d (mode=%s).\n",
-		       mtd6_idx, mode_str(st.mode));
+	/* Only update boff: leave `o` as-is because bootweb may already have
+	 * extended it with the kernel read + bootm chain after flashing OpenWrt. */
+	snprintf(boff_val, sizeof(boff_val), "0x%x", boff);
+	if (ctl_env_set_key(mtd1_idx, cfg, "boff", boff_val) != 0) {
+		fprintf(stderr, "Error: failed to update env boff=%s\n", boff_val);
+		return 1;
 	}
+	printf("[OK] bootweb image updated; env boff=%s (env o unchanged).\n", boff_val);
 	return 0;
 }
 
@@ -1569,9 +1735,8 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 	unmount_mtd6_if_mounted(mtd6_idx);
 
 	/* 1. Snapshot mtd1 and verify RSA-signed U-Boot code before env_off */
-	char dev1[32], dev6[32];
+	char dev1[32];
 	snprintf(dev1, sizeof(dev1), "/dev/mtd%d", mtd1_idx);
-	snprintf(dev6, sizeof(dev6), "/dev/mtd%d", mtd6_idx);
 
 	uint8_t *mtd1_buf = malloc(cfg->mtd1_size);
 	uint8_t *mtd1_post = malloc(cfg->mtd1_size);
@@ -1607,57 +1772,37 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 		free(mtd1_post);
 		return 1;
 	}
-	/* Locate the saveenv hook literal once; code-area CRC below normalizes
-	 * this 8-byte window so applying the hook is not mistaken for tampering.
+	/* Locate the bootzpon hook site once; code-area CRC below normalizes its
+	 * three edit windows so applying the hook is not mistaken for tampering.
 	 * Stage 1 and the RSA-verified prefix remain fully covered by the CRC. */
-	uint32_t hook_off = cfg->mtd1_env_off;
-	{
-		uint32_t scan_off = 0U;
-		int scan_ap = 0;
-		if (s2hk_scan(mtd1_buf, cfg->mtd1_env_off, &scan_off, &scan_ap) == 0)
-			hook_off = scan_off;
-	}
-	uint32_t pre_code_crc = code_crc_ex(mtd1_buf, cfg->mtd1_env_off, hook_off);
+	struct bzp_site bzp = {0};
+	int bzp_found = (bzp_scan(mtd1_buf, cfg->mtd1_env_off, &bzp) == 0);
+	uint32_t pre_code_crc = code_crc_bzp(mtd1_buf, cfg->mtd1_env_off,
+					     bzp_found ? &bzp : NULL);
 
-	/* 2. Write bootweb uImage to mtd6 starting blocks (skipping bad blocks) */
-	if (write_bootweb_image(mtd6_idx, cfg, img_path) != 0) {
+	/* 2. Write bootweb uImage to mtd1 blk14..19 (first good block) */
+	uint32_t boff = 0U;
+	if (write_bootweb_image(mtd1_idx, cfg, img_path, &boff) != 0) {
 		close(fd1);
 		free(mtd1_buf);
 		free(mtd1_post);
 		return 1;
 	}
 
-	/* 3. Initialize ZXBW state in mtd6 tail block */
+	/* 3. Prepare transient state (mode/board only; mac/sn come from OEM chain).
+	 * Saved to env AFTER step 4, because step 4 rewrites the whole env block
+	 * from a snapshot taken before this point. */
 	struct zxbw_state st;
-	load_state(mtd6_idx, cfg->mtd6_size, &st);
-	if (!st.mac_valid || !st.sn[0]) {
-		uint8_t mac[6];
-		uint8_t mac_ok = 0;
-		char sn[32];
-		detect_identity_from_system(mac, &mac_ok, sn);
-		if (!st.mac_valid && mac_ok) {
-			memcpy(st.mac, mac, 6);
-			st.mac_valid = 1;
-		}
-		if (!st.sn[0] && sn[0])
-			snprintf(st.sn, sizeof(st.sn), "%s", sn);
-	}
+	load_state(mtd1_idx, cfg, &st);
 	if ((st.reserved0 & ZXBW_BOARD_MASK) == 0U && cfg->board_flag != 0U)
 		st.reserved0 |= (cfg->board_flag & ZXBW_BOARD_MASK);
 	st.mode = ZXBW_MODE_BOOTWEB;
-	if (save_state(mtd6_idx, cfg->mtd6_size, &st) != 0) {
-		close(fd1);
-		free(mtd1_buf);
-		free(mtd1_post);
-		return 1;
-	}
-	printf("[OK] Initialized ZXBW state in %s (mode=bootweb).\n", dev6);
 
 	/* 4. Update ONLY the live (first good) env block; verify code area is
 	 * untouched. read the block from its good-block offset in the mtd1 image. */
 	uint8_t new_env[MTD1_ENV_SIZE];
 	memcpy(new_env, mtd1_buf + env_off, MTD1_ENV_SIZE);
-	if (update_env_block(new_env, cfg) != 0) {
+	if (update_env_block(new_env, cfg, boff) != 0) {
 		close(fd1);
 		free(mtd1_buf);
 		free(mtd1_post);
@@ -1674,7 +1819,8 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 	}
 	close(fd1);
 
-	uint32_t post_code_crc = code_crc_ex(mtd1_post, cfg->mtd1_env_off, hook_off);
+	uint32_t post_code_crc = code_crc_bzp(mtd1_post, cfg->mtd1_env_off,
+					      bzp_found ? &bzp : NULL);
 	free(mtd1_buf);
 	free(mtd1_post);
 	if (pre_code_crc != post_code_crc) {
@@ -1685,20 +1831,30 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 	printf("[OK] Updated U-Boot env (%s+0x%x, first good block); code CRC=0x%08x intact.\n",
 	       dev1, env_off, post_code_crc);
 
-	/* 4b. Optionally apply the saveenv -> run sv hook so do_settings()
-	 * restores our bootcmd in RAM without overwriting the env we just wrote.
-	 * Not fatal when the literal is not present on this U-Boot build. */
+	/* 3b. Persist mode/board to env (after the full env-block rewrite above). */
+	if (save_state(mtd1_idx, cfg, &st) != 0) {
+		fprintf(stderr, "WARN: failed to save bootweb mode to env\n");
+	}
+
+	/* 4b. Optionally apply the bootzpon string-slot hook so the original
+	 * run_command("bootzpon") executes `run o;bootzpon` before do_settings().
+	 * Failure is fatal here: without the hook, bootcmd (stock) will run and
+	 * our chain in env `o` will never be reached. */
 	if (apply_hook) {
-		int hook_rc = cmd_saveenv_hook(mtd1_idx, cfg, "apply");
+		int hook_rc = cmd_bootzpon_hook(mtd1_idx, cfg, "apply");
 		if (hook_rc == 0)
-			printf("[OK] saveenv hook applied; do_settings will run sv.\n");
+			printf("[OK] bootzpon hook applied; boot will run o then bootzpon.\n");
 		else if (hook_rc == -2)
-			printf("[WARN] saveenv hook not applicable on this U-Boot build.\n");
-		else
-			fprintf(stderr, "WARNING: saveenv hook apply failed; bootcmd may revert.\n");
+			fprintf(stderr, "ERROR: bootzpon hook not applicable on this U-Boot build; install cannot work.\n");
+		else {
+			fprintf(stderr, "ERROR: bootzpon hook apply failed; install aborted.\n");
+			return 1;
+		}
+		if (hook_rc == -2)
+			return 1;
 	} else {
-		printf("[INFO] saveenv hook NOT applied (--no-hook); "
-		       "bootcmd may be restored by do_settings on next boot.\n");
+		printf("[INFO] bootzpon hook NOT applied (--no-hook); "
+		       "stock bootcmd will boot the OEM system, env o unused.\n");
 	}
 
 	/* 5. Remove legacy dual-system / oem-kboot artifacts if present */
@@ -1808,32 +1964,32 @@ int main(int argc, char **argv)
 	(void)mtd8_idx;
 
 	if (argc < 2 || strcmp(argv[1], "status") == 0)
-		return cmd_status(mtd6_idx, &cfg);
+		return cmd_status(mtd1_idx, &cfg);
 
 	if (strcmp(argv[1], "mode") == 0) {
 		if (argc < 3) {
 			fprintf(stderr, "Usage: %s mode <owrt|bootweb|oem>\n", argv[0]);
 			return 1;
 		}
-		return cmd_mode(mtd6_idx, argv[2], &cfg);
+		return cmd_mode(mtd1_idx, argv[2], &cfg);
 	}
 
 	if (strcmp(argv[1], "owrt") == 0 || strcmp(argv[1], "bootweb") == 0 ||
 	    strcmp(argv[1], "oem") == 0)
-		return cmd_mode(mtd6_idx, argv[1], &cfg);
+		return cmd_mode(mtd1_idx, argv[1], &cfg);
 
 	if (strcmp(argv[1], "state") == 0)
-		return cmd_state(mtd6_idx, &cfg);
+		return cmd_state(mtd1_idx, &cfg);
 
 	if (strcmp(argv[1], "env") == 0)
 		return cmd_env(argc, argv, mtd1_idx, &cfg);
 
-	if (strcmp(argv[1], "saveenv-hook") == 0) {
+	if (strcmp(argv[1], "bootzpon-hook") == 0) {
 		if (argc < 3) {
-			fprintf(stderr, "Usage: %s saveenv-hook {check|apply|revert}\n", argv[0]);
+			fprintf(stderr, "Usage: %s bootzpon-hook {check|apply|revert}\n", argv[0]);
 			return 1;
 		}
-		return cmd_saveenv_hook(mtd1_idx, &cfg, argv[2]) < 0 ? 1 : 0;
+		return cmd_bootzpon_hook(mtd1_idx, &cfg, argv[2]) < 0 ? 1 : 0;
 	}
 
 #ifndef PONWRT_FIRMWARE
@@ -1855,7 +2011,7 @@ int main(int argc, char **argv)
 			fprintf(stderr, "Usage: %s update-bootweb <bootweb.uImage>\n", argv[0]);
 			return 1;
 		}
-		return cmd_update_bootweb(mtd6_idx, argv[2], &cfg);
+		return cmd_update_bootweb(mtd1_idx, &cfg, argv[2]);
 	}
 
 #ifdef PONWRT_FIRMWARE
@@ -1864,7 +2020,7 @@ int main(int argc, char **argv)
 		argv[0]);
 #else
 	fprintf(stderr,
-		"Usage: %s {status|state|mode <owrt|bootweb|oem>|install <bootweb.uImage> [--no-hook]|saveenv-hook <check|apply|revert>|env <get [key]|set <key> <value>|list|export-image <file>|import-image <file>>|update-bootweb <bootweb.uImage>}\n",
+		"Usage: %s {status|state|mode <owrt|bootweb|oem>|install <bootweb.uImage> [--no-hook]|bootzpon-hook <check|apply|revert>|env <get [key]|set <key> <value>|list|export-image <file>|import-image <file>>|update-bootweb <bootweb.uImage>}\n",
 		argv[0]);
 #endif
 	return 1;

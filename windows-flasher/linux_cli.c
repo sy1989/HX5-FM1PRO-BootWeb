@@ -29,10 +29,10 @@ int main(int argc, char **argv)
 	if (argc < 2) {
 		fprintf(stderr, "Usage: %s <status|verify-upload|install|bootweb|check-hook|apply-hook|revert-hook> [host] [port] [--no-reboot] [--no-hook]\n", argv[0]);
 		fprintf(stderr, "  --no-reboot  install only: write BootWeb but leave the device running.\n");
-		fprintf(stderr, "  --no-hook    install only: do NOT apply the saveenv->run sv patch.\n");
-		fprintf(stderr, "  check-hook   report whether the saveenv patch is applied (read only).\n");
-		fprintf(stderr, "  apply-hook   apply only the saveenv->run sv patch (no env/partition/reboot).\n");
-		fprintf(stderr, "  revert-hook  undo only the saveenv->run sv patch (no env/partition/reboot).\n");
+		fprintf(stderr, "  --no-hook    install only: do NOT apply the bootzpon hook.\n");
+		fprintf(stderr, "  check-hook   report whether the bootzpon hook is applied (read only).\n");
+		fprintf(stderr, "  apply-hook   apply only the bootzpon hook (no env/partition/reboot).\n");
+		fprintf(stderr, "  revert-hook  undo only the bootzpon hook (no env/partition/reboot).\n");
 		return 2;
 	}
 
@@ -78,11 +78,11 @@ int main(int argc, char **argv)
 	} else if (strcmp(argv[1], "bootweb") == 0) {
 		rc = flasher_enter_bootweb(&cfg, &cb);
 	} else if (strcmp(argv[1], "check-hook") == 0) {
-		rc = flasher_saveenv_hook(&cfg, &cb, FLASHER_HOOK_CHECK);
+		rc = flasher_bootzpon_hook(&cfg, &cb, FLASHER_HOOK_CHECK);
 	} else if (strcmp(argv[1], "apply-hook") == 0) {
-		rc = flasher_saveenv_hook(&cfg, &cb, FLASHER_HOOK_APPLY);
+		rc = flasher_bootzpon_hook(&cfg, &cb, FLASHER_HOOK_APPLY);
 	} else if (strcmp(argv[1], "revert-hook") == 0) {
-		rc = flasher_saveenv_hook(&cfg, &cb, FLASHER_HOOK_REVERT);
+		rc = flasher_bootzpon_hook(&cfg, &cb, FLASHER_HOOK_REVERT);
 	} else {
 		fprintf(stderr, "Invalid arguments.\n");
 		rc = 2;

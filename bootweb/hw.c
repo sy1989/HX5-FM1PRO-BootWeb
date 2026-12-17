@@ -617,10 +617,16 @@ void nand_set_restore_unlock(int allow)
 	g_allow_mtd_restore_write = allow ? 1 : 0;
 }
 
-/* Single-block write permit for the saveenv-hook literal in Stage 2. Set by
- * bk_saveenv_hook() only for the one exact block it is about to rewrite, and
- * cleared immediately afterwards. 0xffffffff = no block permitted. */
+/* Single-block write permits for the two red-line writers. Each is set only
+ * for the one exact block about to be rewritten and cleared immediately after.
+ * 0xffffffff = no block permitted.
+ *  - g_s2hk_allow_blk: bootzpon-hook Stage 2 edits (blk3/blk4 data blocks).
+ *  - g_bwimg_allow_blk: BootWeb self-update into mtd1 blk14..19 (the image
+ *    window below the env area, inside U-Boot's reserved mtd1). Both stay
+ *    strictly single-block exact matches; is_writable_block() still refuses
+ *    every other block below MTD1_ENV_START_BLK. */
 static uint32_t g_s2hk_allow_blk = 0xffffffffU;
+static uint32_t g_bwimg_allow_blk = 0xffffffffU;
 
 /* ---------- 运行时写入布局 ----------
  * 红线: 任何写入目标不得低于 KERNEL1_START_BLK (mtd6 及之前永不写)。
@@ -863,11 +869,13 @@ int bw_bootdelegate_get(void)
 
 static int is_writable_block(uint32_t block)
 {
-	/* Narrow exception: the saveenv-hook owner temporarily permits exactly
-	 * one block (the Stage 2 literal block) for its read-modify-write. This
-	 * is the ONLY way a block below MTD1_ENV_START_BLK can become writable,
-	 * and it must match the permit byte-for-byte. */
+	/* Narrow exceptions: the bootzpon-hook owner and the BootWeb self-updater
+	 * each temporarily permit exactly one block for their read-modify-write.
+	 * These are the ONLY ways a block below MTD1_ENV_START_BLK can become
+	 * writable, and each must match its permit byte-for-byte. */
 	if (block == g_s2hk_allow_blk)
+		return 1;
+	if (block == g_bwimg_allow_blk)
 		return 1;
 	/* Bootrom + RSA-signed U-Boot code blocks (< MTD1_ENV_START_BLK) are NEVER writable */
 	if (block < MTD1_ENV_START_BLK || block >= NAND_TOTAL_BLOCKS)
@@ -894,6 +902,25 @@ static int is_writable_block(uint32_t block)
 		return 1;
 #endif
 	return 0;
+}
+
+/* Open a single-block permit for BootWeb self-update. The caller (the
+ * runtime updater) runs inside the U-Boot-reserved mtd1 and must rewrite the
+ * image window blk14..19, which is below MTD1_ENV_START_BLK and otherwise
+ * refused by is_writable_block(). The permit is strictly one exact block and
+ * is accepted ONLY if blk is inside [BOOTWEB_IMG_START_BLK,
+ * BOOTWEB_IMG_END_BLK]; any other block is silently ignored and stays
+ * protected. Caller MUST clear it with hw_bootweb_img_disallow() right after
+ * finishing the block (normally in the same read-modify-write sequence). */
+void hw_bootweb_img_allow(uint32_t blk)
+{
+	if (blk >= BOOTWEB_IMG_START_BLK && blk <= BOOTWEB_IMG_END_BLK)
+		g_bwimg_allow_blk = blk;
+}
+
+void hw_bootweb_img_disallow(void)
+{
+	g_bwimg_allow_blk = 0xffffffffU;
 }
 
 static uint8_t g_nand_mfr;
@@ -1069,201 +1096,204 @@ int nand_write_page(uint32_t block, uint32_t page, const uint8_t *buf)
 	return 0;
 }
 
-/* ---- Stage 2 "saveenv" -> "run sv" hook (bare-metal side) ----------------
- * Mirrors the installer's literal patch so the hook can be applied/reverted
- * from the BootWeb console too. do_settings() calls run_command("saveenv")
- * via the 8-byte literal at mtd1 0x69e78; swapping it to "run sv\0\0" makes
- * that call restore bootcmd from the sv env script in RAM, no flash write.
- *
- * The literal sits in mtd1 block 3 (0x60000), below the env area and below
- * MTD1_ENV_START_BLK, i.e. inside the code region BootWeb normally refuses
- * to write. We open a single-block, exact-match permit (g_s2hk_allow_blk)
- * only for the block we are about to rewrite, locate the literal by strict
- * context (never a hardcoded offset), require a unique match, and verify
- * every other byte of the block is unchanged after the write.
- */
-#define S2HK_LITERAL_LEN	8U
-#define S2HK_MIN_OFF		0x60000U
-#define S2HK_ENV_OFF		((uint32_t)MTD1_ENV_START_BLK * NAND_BLOCK_SIZE)
-static const uint8_t s2hk_orig[8] = {
-	's', 'a', 'v', 'e', 'e', 'n', 'v', 0x00
+/* ---- Stage 2 "bootzpon" string-slot hook (bare-metal side) ---------------
+ * Mirrors the installer patch so the hook can be applied/reverted from the
+ * BootWeb console too. Three edits, all in the two writable data blocks
+ * blk3/blk4 (mtd1 0x60000..0x9ffff), outside the RSA-verified prefix:
+ *   1. 16-byte name slot: "bootzpon\0"+7*00 -> "run o;bootzpon\0\0"
+ *   2. cmd_tbl.name u64:  slotVA -> slotVA+6
+ *   3. Rela entry u64:    slotVA -> slotVA+6
+ * +6 points at the embedded "bootzpon\0" copy inside the new slot, so the
+ * fall-back command name still resolves. slotVA = file_off + 0x87fdf800.
+ * Locate slot by strict context, require exactly two u64 pointers, and open
+ * a single-block exact-match permit (g_s2hk_allow_blk) per edited block only
+ * while rewriting it. */
+#define BZP_SLOT_LEN	16U
+#define BZP_MIN_OFF	0x60000U
+#define BZP_SCAN_END	0xa0000U
+#define BZP_VA_DELTA	0x87fdf800U
+static const uint8_t bzp_orig[BZP_SLOT_LEN] = {
+	'b','o','o','t','z','p','o','n', 0,0,0,0,0,0,0,0
 };
-static const uint8_t s2hk_new[8] = {
-	'r', 'u', 'n', ' ', 's', 'v', 0x00, 0x00
+static const uint8_t bzp_new[BZP_SLOT_LEN] = {
+	'r','u','n',' ','o',';','b','o','o','t','z','p','o','n', 0,0
 };
-/* "lseek=0x%lx\n\0\0\0\0U-Boot" follows the literal. */
-static const uint8_t s2hk_after[22] = {
-	'l', 's', 'e', 'e', 'k', '=', '0', 'x', '%', 'l', 'x', '\n',
-	0x00, 0x00, 0x00, 0x00, 'U', '-', 'B', 'o', 'o', 't'
-};
-static uint8_t s2hk_blk_buf[NAND_BLOCK_SIZE];
-static uint8_t s2hk_patch_buf[NAND_BLOCK_SIZE];
+static const uint8_t bzp_after[8] = { 'B','o','o','t',' ','z','t','e' };
+static uint8_t bzp_blk_buf[NAND_BLOCK_SIZE];
+static uint8_t bzp_patch_buf[NAND_BLOCK_SIZE];
 
-/* Check literal + trailing context at an absolute mtd1 offset. buf covers
- * [base, base+len). Sets *applied: 0=original, 1=hooked. */
-static int s2hk_context_ok(const uint8_t *buf, uint32_t base, uint32_t len,
-			   uint32_t abs_off, int *applied)
+struct bzp_site {
+	uint32_t slot_off;
+	uint32_t ptr_off[2];
+	int      applied;
+};
+
+static uint64_t bzp_rd64(const uint8_t *p)
 {
-	const uint8_t *p;
-	uint32_t rel;
-
-	if (abs_off < S2HK_MIN_OFF || abs_off < base)
-		return -1;
-	rel = abs_off - base;
-	if (rel == 0U || rel + S2HK_LITERAL_LEN + sizeof(s2hk_after) > len)
-		return -1;
-	if (buf[rel - 1U] != 0U)
-		return -1;
-	p = buf + rel;
-	if (bw_memcmp(p, s2hk_orig, sizeof(s2hk_orig)) == 0)
-		*applied = 0;
-	else if (bw_memcmp(p, s2hk_new, sizeof(s2hk_new)) == 0)
-		*applied = 1;
-	else
-		return -1;
-	if (bw_memcmp(p + S2HK_LITERAL_LEN, s2hk_after, sizeof(s2hk_after)) != 0)
-		return -1;
-	return 0;
+	uint64_t v = 0U;
+	int i;
+	for (i = 7; i >= 0; i--)
+		v = (v << 8) | (uint64_t)p[i];
+	return v;
+}
+static void bzp_wr64(uint8_t *p, uint64_t v)
+{
+	int i;
+	for (i = 0; i < 8; i++)
+		p[i] = (uint8_t)(v >> (i * 8));
 }
 
-/* Locate the single literal in [S2HK_MIN_OFF, S2HK_ENV_OFF). Reads one NAND
- * page at a time and scans within it (the context never crosses a page for
- * the known builds), so this stays fast enough for the BootWeb console. */
-static int s2hk_scan(uint32_t *off_out, int *applied_out)
+/* Scan blk3/blk4 page by page: unique 16-byte slot + exactly two aligned
+ * u64 pointers to it. The slot context never crosses a page for known builds. */
+static int bzp_scan_bm(struct bzp_site *site)
 {
 	uint32_t blk, pg, inpg, abs, base;
-	int n = 0, ap = 0;
-	uint32_t found = 0;
+	int nslot = 0, nptr = 0, ap = 0;
+	uint64_t want;
+	uint32_t ptrs[2] = {0U, 0U};
 
-	for (blk = S2HK_MIN_OFF / NAND_BLOCK_SIZE;
-	     blk * NAND_BLOCK_SIZE + NAND_BLOCK_SIZE <= S2HK_ENV_OFF; blk++) {
+	bw_memset(site, 0, sizeof(*site));
+	for (blk = BZP_MIN_OFF / NAND_BLOCK_SIZE;
+	     (blk + 1U) * NAND_BLOCK_SIZE <= BZP_SCAN_END; blk++) {
 		if (nand_block_is_bad(blk))
 			continue;
 		for (pg = 0; pg < NAND_PAGES_PER_BLK; pg++) {
-			if (nand_read_page(blk, pg, s2hk_blk_buf) != 0)
+			if (nand_read_page(blk, pg, bzp_blk_buf) != 0)
 				continue;
 			base = blk * NAND_BLOCK_SIZE + pg * NAND_PAGE_SIZE;
 			for (inpg = 1U;
-			     inpg + S2HK_LITERAL_LEN + sizeof(s2hk_after) <= NAND_PAGE_SIZE;
+			     inpg + BZP_SLOT_LEN + sizeof(bzp_after) <= NAND_PAGE_SIZE;
 			     inpg++) {
 				abs = base + inpg;
-				if (abs < S2HK_MIN_OFF)
+				if (abs < BZP_MIN_OFF || abs >= BZP_SCAN_END)
 					continue;
-				if (s2hk_context_ok(s2hk_blk_buf, base, NAND_PAGE_SIZE,
-						    abs, &ap) == 0) {
-					if (n == 0) {
-						found = abs;
-						*applied_out = ap;
+				if (bzp_blk_buf[inpg - 1U] != 0U)
+					continue;
+				if (bw_memcmp(bzp_blk_buf + inpg, bzp_orig, BZP_SLOT_LEN) == 0 ||
+				    bw_memcmp(bzp_blk_buf + inpg, bzp_new, BZP_SLOT_LEN) == 0) {
+					if (bw_memcmp(bzp_blk_buf + inpg + BZP_SLOT_LEN,
+						      bzp_after, sizeof(bzp_after)) != 0)
+						continue;
+					ap = (bw_memcmp(bzp_blk_buf + inpg, bzp_new,
+							BZP_SLOT_LEN) == 0) ? 1 : 0;
+					if (nslot == 0) {
+						site->slot_off = abs;
+						site->applied = ap;
 					}
-					n++;
+					nslot++;
+				}
+			}
+			if (nslot > 0) { /* scan aligned u64 pointers in this page */
+				want = (uint64_t)site->slot_off + BZP_VA_DELTA +
+				       (site->applied ? 6U : 0U);
+				for (inpg = 0U; inpg + 8U <= NAND_PAGE_SIZE; inpg += 8U) {
+					if (bzp_rd64(bzp_blk_buf + inpg) == want) {
+						if (nptr < 2)
+							ptrs[nptr] = base + inpg;
+						nptr++;
+					}
 				}
 			}
 		}
 	}
-	if (n != 1)
+	if (nslot != 1 || nptr != 2)
 		return -1;
-	*off_out = found;
+	site->ptr_off[0] = ptrs[0];
+	site->ptr_off[1] = ptrs[1];
 	return 0;
 }
 
-/* action: 0=check (no write), 1=apply (original->hooked), 2=revert.
- * Returns 0 on success (check: sets *state), -1 on error. */
-int bk_saveenv_hook(int action, int *state_out)
+/* Rewrite one block applying the edits that fall in it. Verify no other byte
+ * changed, else roll back. */
+static int bzp_write_block_bm(uint32_t blk, uint32_t slot_off,
+			      uint32_t p0, uint32_t p1, uint64_t pval, int apply)
 {
-	uint32_t off, block, page, rel;
-	int applied = 0, expect, ok = 0;
+	uint32_t page, base = blk * NAND_BLOCK_SIZE;
+	uint32_t rels[3], lens[3];
+	int n = 0, ok = 0, j;
+	uint8_t vals[3][16];
 
-	if (s2hk_scan(&off, &applied) != 0) {
-		bprintf("[S2HK] literal not found or not unique in Stage 2; nothing done.\n");
+	if ((slot_off & ~(NAND_BLOCK_SIZE - 1U)) == blk) {
+		rels[n] = slot_off - base; lens[n] = BZP_SLOT_LEN;
+		bw_memcpy(vals[n], apply ? bzp_new : bzp_orig, BZP_SLOT_LEN); n++;
+	}
+	if ((p0 & ~(NAND_BLOCK_SIZE - 1U)) == blk) {
+		rels[n] = p0 - base; lens[n] = 8U; bzp_wr64(vals[n], pval); n++;
+	}
+	if ((p1 & ~(NAND_BLOCK_SIZE - 1U)) == blk) {
+		rels[n] = p1 - base; lens[n] = 8U; bzp_wr64(vals[n], pval); n++;
+	}
+	if (n == 0 || nand_block_is_bad(blk))
 		return -1;
-	}
-	block = off & ~(NAND_BLOCK_SIZE - 1U);
-	rel = off - block;
-	if ((off & 7U) != 0U || block < S2HK_MIN_OFF ||
-	    block + NAND_BLOCK_SIZE > S2HK_ENV_OFF ||
-	    off + S2HK_LITERAL_LEN > block + NAND_BLOCK_SIZE) {
-		bprintf("[S2HK] refuse unsafe offset 0x%x\n", off);
-		return -1;
-	}
-	if (nand_block_is_bad(block)) {
-		bprintf("[S2HK] block %u is bad; refusing.\n", block);
-		return -1;
-	}
-
-	if (action == 0) { /* check only */
-		if (state_out)
-			*state_out = applied;
-		bprintf("[S2HK] state: %s @0x%x (blk=%u)\n",
-			applied ? "hooked(run sv)" : "original(saveenv)", off, block);
-		return 0;
-	}
-
-	expect = (action == 1) ? 0 : 1;
-	if (applied != expect) {
-		if (state_out)
-			*state_out = applied;
-		bprintf("[S2HK] already in target state; no write.\n");
-		return 0;
-	}
-
-	/* Read the whole block into s2hk_blk_buf. */
-	for (page = 0; page < NAND_PAGES_PER_BLK; page++) {
-		if (nand_read_page(block, page,
-				   s2hk_blk_buf + page * NAND_PAGE_SIZE) != 0) {
-			bprintf("[S2HK] read block %u page %u failed.\n", block, page);
+	for (page = 0; page < NAND_PAGES_PER_BLK; page++)
+		if (nand_read_page(blk, page, bzp_blk_buf + page * NAND_PAGE_SIZE) != 0)
 			return -1;
-		}
-	}
-	/* Re-verify context on the freshly read block. */
-	if (s2hk_context_ok(s2hk_blk_buf, block, NAND_BLOCK_SIZE, off, &applied) != 0 ||
-	    applied != expect) {
-		bprintf("[S2HK] literal state changed between scan and read.\n");
-		return -1;
-	}
-	bw_memcpy(s2hk_patch_buf, s2hk_blk_buf, NAND_BLOCK_SIZE);
-	bw_memcpy(s2hk_patch_buf + rel,
-		  (action == 1) ? s2hk_new : s2hk_orig, S2HK_LITERAL_LEN);
-
-	/* Open the single-block permit, erase/write, then close it immediately. */
-	g_s2hk_allow_blk = block;
-	ok = (nand_erase_block(block) == 0);
-	for (page = 0; ok && page < NAND_PAGES_PER_BLK; page++) {
-		if (nand_write_page(block, page,
-				    s2hk_patch_buf + page * NAND_PAGE_SIZE) != 0)
+	bw_memcpy(bzp_patch_buf, bzp_blk_buf, NAND_BLOCK_SIZE);
+	for (j = 0; j < n; j++)
+		bw_memcpy(bzp_patch_buf + rels[j], vals[j], lens[j]);
+	g_s2hk_allow_blk = blk;
+	ok = (nand_erase_block(blk) == 0);
+	for (page = 0; ok && page < NAND_PAGES_PER_BLK; page++)
+		if (nand_write_page(blk, page, bzp_patch_buf + page * NAND_PAGE_SIZE) != 0)
 			ok = 0;
+	if (ok) {
+		for (page = 0; page < NAND_PAGES_PER_BLK; page++)
+			if (nand_read_page(blk, page,
+					   bzp_patch_buf + page * NAND_PAGE_SIZE) != 0) { ok = 0; break; }
 	}
 	if (ok) {
-		for (page = 0; page < NAND_PAGES_PER_BLK; page++) {
-			if (nand_read_page(block, page,
-					   s2hk_patch_buf + page * NAND_PAGE_SIZE) != 0) {
-				ok = 0;
-				break;
-			}
-		}
-	}
-	/* Verify: new literal present and no other byte changed. */
-	if (ok) {
-		uint8_t save[8];
-		bw_memcpy(save, s2hk_patch_buf + rel, 8);
-		bw_memcpy(s2hk_patch_buf + rel, s2hk_blk_buf + rel, 8);
-		if (bw_memcmp(s2hk_blk_buf, s2hk_patch_buf, NAND_BLOCK_SIZE) != 0 ||
-		    bw_memcmp(save,
-			      (action == 1) ? s2hk_new : s2hk_orig, 8) != 0)
+		for (j = 0; j < n; j++)
+			bw_memcpy(bzp_patch_buf + rels[j], bzp_blk_buf + rels[j], lens[j]);
+		if (bw_memcmp(bzp_blk_buf, bzp_patch_buf, NAND_BLOCK_SIZE) != 0)
 			ok = 0;
 	}
 	if (!ok) {
-		/* Roll back to the original block contents. */
 		for (page = 0; page < NAND_PAGES_PER_BLK; page++)
-			nand_write_page(block, page, s2hk_blk_buf + page * NAND_PAGE_SIZE);
+			nand_write_page(blk, page, bzp_blk_buf + page * NAND_PAGE_SIZE);
 		g_s2hk_allow_blk = 0xffffffffU;
-		bprintf("[S2HK] write/verify failed; rolled back block %u.\n", block);
+		bprintf("[BZP] write/verify failed @blk%u; rolled back.\n", blk);
 		return -1;
 	}
 	g_s2hk_allow_blk = 0xffffffffU;
-	if (state_out)
-		*state_out = (action == 1) ? 1 : 0;
-	bprintf("[S2HK] %s OK @0x%x (blk=%u).\n",
-		(action == 1) ? "applied" : "reverted", off, block);
+	return 0;
+}
+
+/* action: 0=check, 1=apply, 2=revert. Returns 0 ok (check sets *state_out), -1 err. */
+int bk_bootzpon_hook(int action, int *state_out)
+{
+	struct bzp_site site;
+	uint32_t b0, b1, pval;
+	int apply = (action == 1);
+
+	if (bzp_scan_bm(&site) != 0) {
+		bprintf("[BZP] bootzpon slot/pointers not found or not unique.\n");
+		return -1;
+	}
+	if (action == 0) {
+		if (state_out) *state_out = site.applied;
+		bprintf("[BZP] state: %s (slot=0x%x)\n",
+			site.applied ? "applied" : "original", site.slot_off);
+		return 0;
+	}
+	if (site.applied == apply) {
+		if (state_out) *state_out = site.applied;
+		bprintf("[BZP] already in target state; no write.\n");
+		return 0;
+	}
+	pval = site.slot_off + BZP_VA_DELTA + (apply ? 6U : 0U);
+	b0 = site.slot_off & ~(NAND_BLOCK_SIZE - 1U);
+	b1 = site.ptr_off[0] & ~(NAND_BLOCK_SIZE - 1U);
+	if (bzp_write_block_bm(b0, site.slot_off, site.ptr_off[0], site.ptr_off[1],
+			       pval, apply) != 0)
+		return -1;
+	if (b1 != b0 &&
+	    bzp_write_block_bm(b1, site.slot_off, site.ptr_off[0], site.ptr_off[1],
+			       pval, apply) != 0) {
+		bprintf("[BZP] WARNING: blk%u rewritten, blk%u failed -> partial hook!\n", b0, b1);
+		return -1;
+	}
+	if (state_out) *state_out = apply ? 1 : 0;
+	bprintf("[BZP] %s OK (slot=0x%x).\n", apply ? "applied" : "reverted", site.slot_off);
 	return 0;
 }
 

@@ -821,11 +821,11 @@ int flasher_install_bootweb(const struct flasher_config *cfg,
 		return 0;
 	}
 
-	emit_prog(cb, 65, "正在将 BootWeb 写入 mtd6 并配置 U-Boot 引导项...");
-	emit_log(cb, "正在将 BootWeb 安装到 mtd6 并配置 U-Boot 引导保护（切勿断电）...");
+	emit_prog(cb, 65, "正在将 BootWeb 写入 mtd1 并配置 U-Boot 引导项...");
+	emit_log(cb, "正在将 BootWeb 安装到 mtd1 并配置 U-Boot 引导（切勿断电）...");
 	emit_log(cb, cfg->no_hook
-		 ? "补丁选项：本次不打 saveenv 钩子（bootcmd 可能下次启动被原厂恢复）。"
-		 : "补丁选项：本次将打入 saveenv 钩子（保持 BootWeb 引导跨重启有效）。");
+		 ? "补丁选项：本次不劫持 bootzpon（下次启动将走原厂流程，BootWeb 引导失效）。"
+		 : "补丁选项：本次将劫持 bootzpon（保持 BootWeb 引导跨重启有效）。");
 	snprintf(cmd, sizeof(cmd),
 		 "chmod 755 /tmp/zx_bootweb_ctl && /tmp/zx_bootweb_ctl install /tmp/%s%s",
 		 bw_name, cfg->no_hook ? " --no-hook" : "");
@@ -853,7 +853,7 @@ int flasher_install_bootweb(const struct flasher_config *cfg,
 	/* Optional: leave the device running the current system after install. */
 	if (cfg->no_reboot) {
 		emit_prog(cb, 100, "BootWeb 已安装完成（按选项未重启）。");
-		emit_log(cb, "[3/3] BootWeb 已写入 mtd6 并校验通过；按选项未重启设备。");
+		emit_log(cb, "[3/3] BootWeb 已写入 mtd1 并校验通过；按选项未重启设备。");
 		emit_log(cb, "如需进入 BootWeb 网页台：在设备上执行 zte-boot bootweb && reboot；"
 			     "或按住 WiFi/LED 键插电；或稍后用本工具选择「原厂重启进 BootWeb」。");
 		tn_close(&tn);
@@ -872,7 +872,7 @@ int flasher_install_bootweb(const struct flasher_config *cfg,
 #define FLASHER_CLEAN_TMP_CMD \
 	"rm -f /tmp/zx_recv /tmp/zx_bootweb_ctl /upgtempfile/zx_recv"
 
-int flasher_saveenv_hook(const struct flasher_config *cfg,
+int flasher_bootzpon_hook(const struct flasher_config *cfg,
 			 const struct flasher_callbacks *cb, int action)
 {
 	const struct embedded_asset *a = find_asset("zx_bootweb_ctl");
@@ -888,7 +888,7 @@ int flasher_saveenv_hook(const struct flasher_config *cfg,
 	int is_check = (action == FLASHER_HOOK_CHECK);
 
 	if (probe_http_bootweb(cfg->host)) {
-		emit_log(cb, "%s钩子需要设备运行在原厂系统 / OpenWrt 下（当前处于 BootWeb 控制台）。", label);
+		emit_log(cb, "bootzpon %s操作需要设备运行在原厂系统 / OpenWrt 下（当前处于 BootWeb 控制台）。", label);
 		emit_log(cb, "请先重启进入原厂系统或 OpenWrt，再执行%s。", label);
 		return -1;
 	}
@@ -920,8 +920,8 @@ int flasher_saveenv_hook(const struct flasher_config *cfg,
 		return -1;
 	}
 
-	emit_prog(cb, 70, "正在读取当前 saveenv 钩子状态...");
-	if (tn_exec(&tn, "chmod 755 /tmp/zx_bootweb_ctl && /tmp/zx_bootweb_ctl saveenv-hook check",
+	emit_prog(cb, 70, "正在读取当前 bootzpon 劫持状态...");
+	if (tn_exec(&tn, "chmod 755 /tmp/zx_bootweb_ctl && /tmp/zx_bootweb_ctl bootzpon-hook check",
 		    8000, out, sizeof(out), &rc, NULL, NULL) != 0) {
 		emit_log(cb, "读取钩子状态失败:\n%s", out);
 		tn_exec(&tn, FLASHER_CLEAN_TMP_CMD, 5000, out, sizeof(out), &rc, NULL, NULL);
@@ -936,8 +936,8 @@ int flasher_saveenv_hook(const struct flasher_config *cfg,
 
 	if (is_check) {
 		emit_log(cb, applicable
-			 ? (state_applied ? "结论：saveenv 钩子已打入（run sv）。" :
-					    "结论：saveenv 钩子未打入（原厂 saveenv）。")
+			 ? (state_applied ? "结论：bootzpon 劫持已应用（run o）。" :
+					    "结论：bootzpon 劫持未应用（原厂流程）。")
 			 : "结论：本机 U-Boot 构建不含该字符串，钩子不适用。");
 		tn_exec(&tn, FLASHER_CLEAN_TMP_CMD, 5000, out, sizeof(out), &rc, NULL, NULL);
 		tn_close(&tn);
@@ -945,7 +945,7 @@ int flasher_saveenv_hook(const struct flasher_config *cfg,
 		return 0;
 	}
 	if (!applicable) {
-		emit_log(cb, "该机型 / 固件未包含 saveenv 字符串钩子，无需%s。", label);
+		emit_log(cb, "该机型 / 固件未包含 bootzpon 字符串槽，无需%s。", label);
 		tn_exec(&tn, FLASHER_CLEAN_TMP_CMD, 5000, out, sizeof(out), &rc, NULL, NULL);
 		tn_close(&tn);
 		return 0;
@@ -960,7 +960,7 @@ int flasher_saveenv_hook(const struct flasher_config *cfg,
 	}
 
 	emit_prog(cb, 80, "正在%s（仅改 8 字节）...", label);
-	snprintf(cmd, sizeof(cmd), "/tmp/zx_bootweb_ctl saveenv-hook %s", verb);
+	snprintf(cmd, sizeof(cmd), "/tmp/zx_bootweb_ctl bootzpon-hook %s", verb);
 	if (tn_exec(&tn, cmd, 20000, out, sizeof(out), &rc, NULL, NULL) != 0 || rc != 0) {
 		emit_log(cb, "%s失败 (rc=%d):\n%s", label, rc, out);
 		tn_exec(&tn, FLASHER_CLEAN_TMP_CMD, 5000, out, sizeof(out), &rc, NULL, NULL);
@@ -970,7 +970,7 @@ int flasher_saveenv_hook(const struct flasher_config *cfg,
 	emit_log(cb, "%s", out);
 
 	emit_prog(cb, 95, "正在回读验证...");
-	if (tn_exec(&tn, "/tmp/zx_bootweb_ctl saveenv-hook check",
+	if (tn_exec(&tn, "/tmp/zx_bootweb_ctl bootzpon-hook check",
 		    8000, out, sizeof(out), &rc, NULL, NULL) != 0 ||
 	    strstr(out, want) == NULL) {
 		emit_log(cb, "%s后回读校验异常:\n%s", label, out);
@@ -979,11 +979,11 @@ int flasher_saveenv_hook(const struct flasher_config *cfg,
 		return -1;
 	}
 	emit_log(cb, "回读验证通过:\n%s", out);
-	emit_log(cb, "注意：本次仅改动 saveenv 字符串；bootcmd / sv 环境变量与分区均未改动。");
+	emit_log(cb, "注意：本次仅改动 bootzpon 字符串槽与指针；bootcmd 保持原厂，env 与分区均未改动。");
 
 	tn_exec(&tn, FLASHER_CLEAN_TMP_CMD, 5000, out, sizeof(out), &rc, NULL, NULL);
 	tn_close(&tn);
-	emit_prog(cb, 100, "saveenv 钩子%s完成，设备未重启。", label);
+	emit_prog(cb, 100, "bootzpon 劫持%s完成，设备未重启。", label);
 	return 0;
 }
 

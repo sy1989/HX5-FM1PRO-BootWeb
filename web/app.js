@@ -361,14 +361,27 @@ function doBootInstalled(){
     .catch(function(e){busy(false);notice('请求失败');});
 }
 function doRestoreOem(){
-  var rs=$('restoreSaveenv'),restore=rs?rs.checked:true;
+  /* 卸载选项在两个视图都能操作：分区刷写页 restoreSaveenvParts 与 bootweb/env 页 restoreSaveenv。
+   * 取被勾选的那个（两者由 wireRestoreChk 联动，正常一致）；分区刷写页现在可见时以它为准。 */
+  var rp=$('restoreSaveenvParts'),rs=$('restoreSaveenv');
+  var partsVisible=$('restoreSel')&&!$('restoreSel').hidden;
+  var restore=(partsVisible&&rp)?rp.checked:((rs?rs.checked:(rp?rp.checked:true)));
   if(!confirm('确认卸载 BootWeb 并恢复原厂引导？\n\n'
     +'注意：卸载后 BootWeb 将无法使用，也无法再启动第三方系统（OpenWrt 等）！\n'
     +'请先确认已把原厂其他分区（如 mtd8 ~ mtd11）刷回原厂备份；若曾「重建 UBI」，请先在「分区刷写」还原。\n\n'
-    +'将执行：'+(restore?'恢复原厂 saveenv（撤销 run sv 钩子）→ ':'保留 saveenv 补丁（不撤销 run sv）→ ')
+    +'将执行：'+(restore?'还原 bootzpon 劫持（改回原厂 bootzpon）→ ':'保留 bootzpon 劫持（不撤销）→ ')
     +'还原原厂 U-Boot env（不擦除 mtd6；原厂 bootcmd 恢复后不会再从 mtd6 启动），完成后自动重启进入原厂系统。'))return;
-  busy(true);notice(restore?'正在恢复原厂 saveenv 并卸载 BootWeb...':'正在卸载 BootWeb（保留 saveenv 补丁）...');
+  busy(true);notice(restore?'正在还原 bootzpon 劫持并卸载 BootWeb...':'正在卸载 BootWeb（保留 bootzpon 劫持）...');
   postJSON('/api/restore_oem_boot?restore_saveenv='+(restore?1:0)).then(function(j){busy(false);notice(j.ok?(j.msg||'正在重启回原厂系统'):('失败: '+j.msg));})
+    .catch(function(e){busy(false);notice('请求失败');});
+}
+function doRestoreBootOem(){
+  if(!confirm('确认恢复原厂引导？\n\n'
+    +'将把 env 的 o 引导链复位为「安装 BootWeb 时」的初始状态：只启动 BootWeb，不再读取/引导第三方内核（OpenWrt）。\n'
+    +'用途：在「分区刷写」把原厂分区（kernel1 / mtd8 等）刷回后，恢复引导以便下次重启进原厂系统。\n\n'
+    +'保留项：BootWeb 本体、bootzpon 劫持、boff 均不改动；不会自动重启，请稍后手动点左侧「重启」。'
+    +'重启后 BootWeb 会检测到原厂内核有效并自动进入原厂系统。'))return;
+  busy(true);postJSON('/api/restore_boot_oem').then(function(j){busy(false);notice(j.ok?(j.msg||'引导已恢复，请点左侧「重启」'):('失败: '+j.msg));})
     .catch(function(e){busy(false);notice('请求失败');});
 }
 function doReboot(){
@@ -377,9 +390,16 @@ function doReboot(){
 }
 /* 绑定 bootcmd / env / state 面板 */
 function wireEnvTools(){
+  /* 卸载劫持勾选框在两个视图联动：分区刷写页 restoreSaveenvParts <-> bootweb/env 页 restoreSaveenv */
+  var rp=$('restoreSaveenvParts'),rs=$('restoreSaveenv');
+  if(rp&&rs){
+    rp.checked=rs.checked;
+    rp.onchange=function(){rs.checked=rp.checked;};
+    rs.onchange=function(){rp.checked=rs.checked;};
+  }
   var s=$('stateRead');if(s)s.onclick=stateLoad;
-  var b=$('bootcmdRead');if(b)b.onclick=function(){bootcmdLoad(false);};
-  b=$('bootcmdWrite');if(b)b.onclick=doBootcmdWrite;
+  var b=$('oChainRead');if(b)b.onclick=function(){oChainLoad(false);};
+  b=$('oChainWrite');if(b)b.onclick=doOChainWrite;
   b=$('envRead');if(b)b.onclick=envLoad;
   b=$('envExport');if(b)b.onclick=doEnvExport;
   b=$('envTextWrite');if(b)b.onclick=doEnvTextWrite;
@@ -387,22 +407,22 @@ function wireEnvTools(){
   b=$('envImgFile');if(b)b.onchange=chkEnvImgFile;
   b=$('envImgWrite');if(b)b.onclick=doEnvImgWrite;
 }
-/* ---- bootcmd / env / state 面板 ---- */
-function bootcmdLoad(quiet){
-  getJSON('/api/bootcmd').then(function(j){
-    var t=$('bootcmd');if(t)t.value=j.bootcmd||'';
-    var n=$('bootcmdNote');if(n)n.textContent=(j.env_crc_ok?'env CRC 正常':'env CRC 异常！写入会被拒绝')+(quiet?'（已重新读取）':'');
-    var w=$('bootcmdWrite');if(w)w.disabled=!j.env_crc_ok;
-  }).catch(function(e){var n=$('bootcmdNote');if(n)n.textContent='读取失败: '+e.message;});
+/* ---- o 链 / env / state 面板 ---- */
+function oChainLoad(quiet){
+  getJSON('/api/o').then(function(j){
+    var t=$('oChain');if(t)t.value=j.o||'';
+    var n=$('oChainNote');if(n)n.textContent=(j.env_crc_ok?'env CRC 正常':'env CRC 异常！写入会被拒绝')+(quiet?'（已重新读取）':'');
+    var w=$('oChainWrite');if(w)w.disabled=!j.env_crc_ok;
+  }).catch(function(e){var n=$('oChainNote');if(n)n.textContent='读取失败: '+e.message;});
 }
-function doBootcmdWrite(){
-  var t=$('bootcmd');if(!t)return;
+function doOChainWrite(){
+  var t=$('oChain');if(!t)return;
   var v=t.value;
-  if(!confirm('确认写入 bootcmd？\n\n'+v+'\n\n只改 bootcmd，其余 env 变量保留。写错可能无法启动。'))return;
-  var n=$('bootcmdNote');if(n)n.textContent='写入中…';
-  postText('/api/bootcmd',v).then(function(j){
+  if(!confirm('确认写入自定义运行链（env 的 o 变量）？\n\n'+v+'\n\n只改 o，其余 env 变量（含原厂 bootcmd）保留。\n开机 bootzpon 会执行 run o，写错可能无法启动。'))return;
+  var n=$('oChainNote');if(n)n.textContent='写入中…';
+  postText('/api/o',v).then(function(j){
     if(n)n.textContent=j.msg||(j.ok?'已写入':'失败');
-    bootcmdLoad(true);
+    oChainLoad(true);
   }).catch(function(){if(n)n.textContent='请求失败';});
 }
 function envLoad(){
@@ -415,7 +435,7 @@ function envLoad(){
 function doEnvTextWrite(){
   var t=$('envText');if(!t)return;
   if(!t.value.trim()){notice('env 文本为空，拒绝写入');return;}
-  if(!confirm('确认整块替换 env 变量？\n\n不在文本里的变量会消失（MAC 自动保留）。\n写入前校验 CRC，写错可能无法启动。\n\n注意：整区导入不会自动同步 sv。若依赖 saveenv→run sv 保持 bootcmd，请在文本里写上 sv=setenv bootcmd \'<与 bootcmd 相同的值>\'，否则下次启动会被旧 sv 覆盖。只改 bootcmd 请用上面的 bootcmd 编辑器（会自动同步 sv）。'))return;
+  if(!confirm('确认整块替换 env 变量？\n\n不在文本里的变量会消失（MAC 自动保留）。\n写入前校验 CRC，写错可能无法启动。\n\n注意：引导链位于 env 的 o 变量，不在 bootcmd；整区导入会按文本原样写入 o。bootcmd 保持原厂值，不要在这里塞引导链。'))return;
   var n=$('envTextNote');if(n)n.textContent='写入中…';
   postText('/api/env/text',t.value).then(function(j){
     if(n)n.textContent=j.msg||(j.ok?'已写入':'失败');
@@ -448,7 +468,7 @@ function doEnvImgWrite(){
       if(n)n.textContent=j.msg||(j.ok?'刷写完成':'失败');
       if(pnote)pnote.textContent=j.ok?'完成':(j.msg||'失败');
       if(j.ok&&bar)bar.value=100;
-      bootcmdLoad(true);envLoad();
+      oChainLoad(true);envLoad();
     }).catch(function(e){if(n)n.textContent='请求失败: '+(e.msg||'');});
 }
 function stateLoad(){
@@ -508,7 +528,7 @@ function loadInfo(){
   }).catch(function(e){notice('读取设备信息失败: '+e.message);});
 }
 function init(){
-  var unsupported=['vWhole','vRam','vDiag','sideTable','upgAdvBox','upgAddrLine','autoFix','bootcmdBuilder','upgFine','sysClrCard','sysForceLine','sysForceNote','advBox','bootcmdWarn','partInfo','pkg1','pkg2'];
+  var unsupported=['vWhole','vRam','vDiag','sideTable','upgAdvBox','bootcmdBuilder','sysClrCard','sysForceLine','sysForceNote','advBox','bootcmdWarn','partInfo','pkg1','pkg2'];
   unsupported.forEach(function(id){setHidden(id,true);});
   for(var k in VIEW_MAP){var b=$(k);if(b)b.onclick=function(){switchView(this.id);};}
   var t=$('theme');if(t)t.onclick=function(){var dark=document.documentElement.dataset.theme==='dark';document.documentElement.dataset.theme=dark?'light':'dark';this.textContent=dark?'亮色':'暗色';};
@@ -528,8 +548,10 @@ function init(){
   e=$('upgrade');if(e)e.onclick=doBwUpdate;
   e=$('upgfile');if(e)e.onchange=probeBwImg;
   e=$('restoreOem');if(e)e.onclick=doRestoreOem;
+  e=$('restoreBootOem');if(e)e.onclick=doRestoreBootOem;
+  e=$('uninstallBw');if(e)e.onclick=doRestoreOem;
   var desc=$('sysFullDesc');if(desc)desc.textContent='刷写分两步：先「上传并检测」（识别包类型、内核是否有独立分区、DTB 声明布局并提示写入涉及哪些原厂 mtd 分区），确认后再「确认写入」。写入位置按包内 DTB 声明，无声明自动探测；保护区 mtd1–6 永不写入。内核有独立分区时默认委托 bootcmd 引导（可切换）；内核在 UBI 卷内则固定 bootweb 读内存。检测到可利用的 UBI 卷时默认就地更新（只擦已用块），否则全量建区。';
-  var upgNote=$('upgNote');if(upgNote)upgNote.textContent='上传 bootweb-g7615.uImage（4 KiB ~ 256 KiB），仅替换 mtd6 中的恢复引导块。';
+  var upgNote=$('upgNote');if(upgNote)upgNote.textContent='上传 bootweb-g7615.uImage（4 KiB ~ 256 KiB），仅替换 mtd1 blk14–19 的 bootweb 镜像，不改 bootcmd/引导链。';
   var cardHint=$('cardHint');if(cardHint)cardHint.innerHTML='每分区一张卡片：点「下载备份」保存原厂分区。<b>mtd2–mtd7</b>（others…kernel1）默认锁定，点「解锁刷写」后可上传原厂备份写回，用于恢复原厂；<b>mtd8–mtd11</b> 可直接上传还原。<b>mtd1 u-boot</b>（含 BTL 与 U-Boot 代码）始终只读，仅可备份。擦除块 128 KiB，起始/大小逐行对应原厂 <code>/proc/mtd</code>。mtd12 rootfs1 / mtd13 rootfs2 是内核从 UBI 卷虚拟的块设备，无独立 Flash 区域，不备份。U-Boot env 位于 <b>mtd1 u-boot</b> 尾部 <code>0x280000</code>（块 20–23，每块 128 KiB）；读写 env 请用「bootweb 与 env」面板。';
   wireEnvTools();
   renderPartNav();renderCards();switchView('vSys');loadInfo();

@@ -1,6 +1,6 @@
 # HX5-FM1Pro mtd1 Stage 补丁分析记录
 
-> ✅ **当前生效方案**：不 NOP 验签区代码，而是把 Stage 2 的 `saveenv` 字符串改成 `run sv`，详见 `docs/SAVEENV-HOOK.md`。本文保留的 NOP 分析仅作研究背景。
+> ✅ **当前生效方案**：不 NOP 验签区代码，而是劫持 Stage 2 的 `bootzpon` 字符串槽（`run o;bootzpon`），引导链放 env `o`，详见 `docs/BOOTZPON-HOOK-PLAN.md`。旧的 `saveenv`→`run sv` 方案已废弃（见 `docs/SAVEENV-HOOK.md`）。本文保留的 NOP 与字符串分析仅作研究背景。
 
 > ⚠️ **警示（2026-12-16 更新）**：本文的 Stage 2 NOP 补丁方案经真机证实**会触发 `uE14` 验签失败并变砖**（Stage 2 也在 RSA 验签覆盖范围内）。该方案**已从代码中彻底撤销，禁止实施**。救砖过程与根因见 `docs/BRICK-RECOVERY.md`。本文仅保留作为静态分析研究记录。
 

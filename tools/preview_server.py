@@ -44,12 +44,15 @@ STATE = {
     "ubi_blocks": 1544,
     "bootcmd": "nand read 0x8c000000 0x1700000 0x2800000; bootm 0x8c000000",
     "bootcmd_orig": "nand read 0x8c000000 0x1700000 0x2800000; bootm 0x8c000000",
+    "o": "nand read 0x8e000000 $(boff) 0x40000; bootm 0x8e000000",
 }
 
 ENV_TEXT = (
     "baudrate=115200\n"
     "bootcmd=" + STATE["bootcmd"] + "\n"
     "bootcmd_orig=" + STATE["bootcmd_orig"] + "\n"
+    "o=" + STATE["o"] + "\n"
+    "boff=0x1c0000\n"
     "ethaddr=00:29:47:12:34:56\n"
     "mtdparts=spi-nand0:3M(u-boot),2M(others),2M(parameter),2M(wlan),8M(usercfg),6M(middle),40M(kernel1),-(ubi)\n"
     "bootargs=console=ttyS0,115200 root=ubi0:rootfs rw"
@@ -145,8 +148,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, layout_payload())
         if path == "/api/state":
             return self._send(200, state_payload())
-        if path == "/api/bootcmd":
-            return self._send(200, {"ok": True, "bootcmd": STATE["bootcmd"], "env_crc_ok": STATE["env_crc_ok"]})
+        if path == "/api/o":
+            return self._send(200, {"ok": True, "o": STATE["o"], "env_crc_ok": STATE["env_crc_ok"]})
         if path == "/api/env":
             return self._send(200, {"ok": True, "items": env_pairs(), "env_crc_ok": STATE["env_crc_ok"]})
         if path == "/api/env/text":
@@ -174,16 +177,14 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0") or 0)
         body = self.rfile.read(n).decode("utf-8", "replace").strip() if n else ""
 
-        if path == "/api/bootcmd":
+        if path == "/api/o":
             if body:
-                STATE["bootcmd"] = body
-                STATE["bootcmd_orig"] = body
+                STATE["o"] = body
                 lines = ENV_TEXT.split("\n")
                 ENV_TEXT = "\n".join(
-                    ("bootcmd=" + body if l.startswith("bootcmd=") else
-                     "bootcmd_orig=" + body if l.startswith("bootcmd_orig=") else l)
+                    ("o=" + body if l.startswith("o=") else l)
                     for l in lines)
-            return self._send(200, {"ok": True, "msg": "bootcmd 已写入（仅内存预览）"})
+            return self._send(200, {"ok": True, "msg": "o 链已写入（仅内存预览）"})
         if path == "/api/env/text":
             if body:
                 ENV_TEXT = body

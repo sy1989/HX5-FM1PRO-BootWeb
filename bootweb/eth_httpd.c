@@ -1305,18 +1305,18 @@ static void dispatch_http_request(struct tcp_conn *c)
 		return;
 	}
 
-	/* ---- bootcmd: read single variable as JSON ---- */
-	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/api/bootcmd") == 0) {
-		char bc[ZXBW_ENV_VALUE_MAX + 1];
+	/* ---- o chain: read single env variable as JSON (bootzpon runs `run o`) ---- */
+	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/api/o") == 0) {
+		char ov[ZXBW_ENV_VALUE_MAX + 1];
 		int pos;
-		bc[0] = '\0';
-		if (zxbw_env_get("bootcmd", bc, sizeof(bc)) != 0)
-			bc[0] = '\0';
+		ov[0] = '\0';
+		if (zxbw_env_get("o", ov, sizeof(ov)) != 0)
+			ov[0] = '\0';
 		pos = bsnprintf(json_buf, sizeof(json_buf),
-				"{\"ok\":%s,\"env_crc_ok\":%s,\"bootcmd\":",
+				"{\"ok\":%s,\"env_crc_ok\":%s,\"o\":",
 				zxbw_env_crc_ok() ? "true" : "false",
 				zxbw_env_crc_ok() ? "true" : "false");
-		pos = json_esc_append(json_buf, sizeof(json_buf), pos, bc);
+		pos = json_esc_append(json_buf, sizeof(json_buf), pos, ov);
 		if (pos >= 0 && (size_t)(pos + 2) < sizeof(json_buf)) {
 			json_buf[pos++] = '}';
 			json_buf[pos] = '\0';
@@ -1530,9 +1530,9 @@ static void dispatch_http_request(struct tcp_conn *c)
 		g_bkp_cached_mtd = -1;
 	}
 
-	/* ---- POST /api/bootcmd: body is the raw bootcmd value; single-variable
-	 * set keeps every other env pair intact. ---- */
-	if (bw_strcmp(method, "POST") == 0 && bw_strcmp(path, "/api/bootcmd") == 0) {
+	/* ---- POST /api/o: body is the raw `o` chain value; single-variable
+	 * set keeps every other env pair intact. bootcmd stays factory-stock. ---- */
+	if (bw_strcmp(method, "POST") == 0 && bw_strcmp(path, "/api/o") == 0) {
 		static char msg[160];
 		char *body = (char *)UPLOAD_BUF_ADDR;
 		uint32_t len = c->rx_content_len;
@@ -1542,10 +1542,10 @@ static void dispatch_http_request(struct tcp_conn *c)
 		body[len] = '\0';
 		if (len == 0 || len > ZXBW_ENV_VALUE_MAX) {
 			bsnprintf(json_buf, sizeof(json_buf),
-				  "{\"ok\":false,\"msg\":\"bootcmd 为空或超过 %u 字节\"}",
+				  "{\"ok\":false,\"msg\":\"o 链为空或超过 %u 字节\"}",
 				  ZXBW_ENV_VALUE_MAX);
 		} else {
-			rc = zxbw_env_set("bootcmd", body, msg, sizeof(msg));
+			rc = zxbw_env_set("o", body, msg, sizeof(msg));
 			bsnprintf(json_buf, sizeof(json_buf),
 				  "{\"ok\":%s,\"msg\":\"%s\"}",
 				  rc == 0 ? "true" : "false", msg);
@@ -1922,6 +1922,20 @@ static void dispatch_http_request(struct tcp_conn *c)
 		return;
 	}
 
+	/* Reset env `o` back to the install-time bootweb-only chain (used after
+	 * restoring OEM partitions). Keeps BootWeb + bootzpon hook; no reboot. */
+	if (bw_strcmp(method, "POST") == 0 &&
+	    bw_strcmp(path, "/api/restore_boot_oem") == 0) {
+		static char msg[256];
+		int rc = bootweb_restore_boot_oem(msg, sizeof(msg));
+		bsnprintf(json_buf, sizeof(json_buf),
+			  "{\"ok\":%s,\"msg\":\"%s\"}",
+			  rc == 0 ? "true" : "false", msg);
+		start_http_resp(c, 200, "application/json", NULL,
+				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		return;
+	}
+
 	if (bw_strcmp(method, "POST") == 0 &&
 	    (bw_strcmp(path, "/api/restore_oem_boot") == 0 ||
 	     bw_strcmp(path, "/api/restore_oem_boot?restore_saveenv=1") == 0 ||
@@ -1987,7 +2001,7 @@ static void parse_http_headers(struct tcp_conn *c)
 					max_upload = FIT_MAX_SIZE;
 				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/restore_mtd?mtd=", 26) == 0)
 					max_upload = RESTORE_MAX_SIZE;
-				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/bootcmd ", 18) == 0)
+				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/o ", 12) == 0)
 					max_upload = ZXBW_ENV_VALUE_MAX + 16U;
 				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/env/text ", 19) == 0)
 					max_upload = 0x20000U; /* 128 KiB env block */

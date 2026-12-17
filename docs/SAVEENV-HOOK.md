@@ -1,8 +1,14 @@
-# saveenv → run sv 钩子（当前生效方案）
+# saveenv → run sv 钩子（❌ 已废弃，请勿实施）
+
+> **本方案已废弃，被 `docs/BOOTZPON-HOOK-PLAN.md` 的 bootzpon 字符串槽劫持取代。**
+> 废弃原因：`saveenv` 改写字符串在部分真机（uE14）上导致变砖；且 `do_settings()` 是 `bootzpon` 的下游，
+> 劫持更上游的 `bootzpon`（`run o;bootzpon`）更彻底——引导链放进 env `o`，`do_settings()` 永远碰不到，
+> `bootcmd` 保持原厂，卸载也不再需要恢复 `saveenv`。
+> 本文仅作历史记录保留。当前代码中的 `bootzpon-hook` 命令、`o`/`kstart`/`klen`/`kmode` env 变量均属于新方案。
 
 > 日期：2026-12-16
-> 状态：已实现于 `bootweb/ctl/zx_bootweb_ctl.c`，待真机验证。
-> 替代方案：废弃的 Stage 2 NOP 见 `docs/STAGE2-PATCH-NOTES.md`，砖化复盘见 `docs/BRICK-RECOVERY.md`。
+> 状态：**已废弃**（原实现已从 `bootweb/ctl/zx_bootweb_ctl.c` 与 `bootweb/hw.c` 移除）。
+> 当前生效方案见 `docs/BOOTZPON-HOOK-PLAN.md`；废弃的 Stage 2 NOP 见 `docs/STAGE2-PATCH-NOTES.md`，砖化复盘见 `docs/BRICK-RECOVERY.md`。
 > 原厂 Stage 2 `bootzpon` 预读 `kernel1` 的启动流程与本方案适用边界见 `docs/BOOT-FLOW-AND-SCOPE.md`。
 
 ## 1. 问题

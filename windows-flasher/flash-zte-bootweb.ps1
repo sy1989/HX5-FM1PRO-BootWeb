@@ -267,9 +267,9 @@ Write-Host "`n请选择操作:"
 Write-Host "  [1] 一键刷入网页版 U-Boot (BootWeb)（可选是否自动重启 / 是否打补丁）"
 Write-Host "  [2] 检测当前设备状态"
 Write-Host "  [3] 从原厂系统重启进入 BootWeb 网页控制台"
-Write-Host "  [4] 检测 saveenv 补丁状态（只读，不改设备）"
-Write-Host "  [5] 单独打入 saveenv 补丁（saveenv -> run sv，不改 env/分区、不重启）"
-Write-Host "  [6] 撤销 saveenv 补丁（run sv -> saveenv，不改 env/分区、不重启）"
+Write-Host "  [4] 检测 bootzpon 劫持状态（只读，不改设备）"
+Write-Host "  [5] 单独打入 bootzpon 劫持（bootzpon -> run o，不改 env/分区、不重启）"
+Write-Host "  [6] 撤销 bootzpon 劫持（run o -> bootzpon，不改 env/分区、不重启）"
 $Choice = Read-Host "输入数字 (默认 1)"
 if ([string]::IsNullOrWhiteSpace($Choice)) { $Choice = "1" }
 
@@ -335,13 +335,13 @@ if ($Choice -eq "4" -or $Choice -eq "5" -or $Choice -eq "6") {
     $HookAction = switch ($Choice) { "4" { "check" } "5" { "apply" } "6" { "revert" } }
     $HookLabel  = switch ($Choice) { "4" { "检测" } "5" { "打入" } "6" { "撤销" } }
     if (Test-BootWebUp $HostIp) {
-        Write-Host "`n[提示] 设备当前处于 BootWeb 控制台，saveenv 钩子操作需在原厂系统 / OpenWrt 下进行。" -ForegroundColor Yellow
+        Write-Host "`n[提示] 设备当前处于 BootWeb 控制台，bootzpon 劫持操作需在原厂系统 / OpenWrt 下进行。" -ForegroundColor Yellow
         Write-Host "请先重启进入原厂系统或 OpenWrt，再重新运行本脚本。" -ForegroundColor Yellow
         exit 1
     }
     $RecvB64 = ([System.IO.File]::ReadAllText((Join-Path $SupportDir "zx_recv.b64"))).Trim()
     $RecvBytes = [System.Convert]::FromBase64String($RecvB64)
-    Write-Host "`n[$HookLabel] 连接原厂 Telnet 并读取 saveenv 钩子状态..."
+    Write-Host "`n[$HookLabel] 连接原厂 Telnet 并读取 bootzpon 劫持状态..."
     $tn = [TelnetClient]::new($HostIp, 23)
     $tn.Login($User, $Pass)
     $mtd = $tn.Exec("cat /proc/mtd", 8000)
@@ -368,15 +368,15 @@ if ($Choice -eq "4" -or $Choice -eq "5" -or $Choice -eq "6") {
     $ctlBytes = [System.IO.File]::ReadAllBytes((Join-Path $SupportDir "zx_bootweb_ctl"))
     Push-FileOut $tn $HostIp "zx_bootweb_ctl" $ctlBytes
     Write-Host "[3/4] 检查当前钩子状态..."
-    $chk = $tn.Exec("chmod 755 /tmp/zx_bootweb_ctl && /tmp/zx_bootweb_ctl saveenv-hook check", 8000)
+    $chk = $tn.Exec("chmod 755 /tmp/zx_bootweb_ctl && /tmp/zx_bootweb_ctl bootzpon-hook check", 8000)
     Write-Host $chk.Output
     $applicable = ($chk.Output -notmatch 'not-applicable')
     $applied = ($chk.Output -match 'applied')
 
     if ($HookAction -eq "check") {
         if (-not $applicable) { Write-Host "`n[结论] 本机 U-Boot 不含该字符串，钩子不适用。" -ForegroundColor Cyan }
-        elseif ($applied) { Write-Host "`n[结论] saveenv 钩子已打入（run sv）。" -ForegroundColor Green }
-        else { Write-Host "`n[结论] saveenv 钩子未打入（原厂 saveenv）。" -ForegroundColor Yellow }
+        elseif ($applied) { Write-Host "`n[结论] bootzpon 劫持已应用（run o）。" -ForegroundColor Green }
+        else { Write-Host "`n[结论] bootzpon 劫持未应用（原厂流程）。" -ForegroundColor Yellow }
         $null = $tn.Exec("rm -f /tmp/zx_recv /tmp/zx_bootweb_ctl /upgtempfile/zx_recv", 5000)
         $tn.Close(); exit 0
     }
@@ -391,18 +391,18 @@ if ($Choice -eq "4" -or $Choice -eq "5" -or $Choice -eq "6") {
         $tn.Close(); exit 0
     }
     $want = if ($HookAction -eq "apply") { "applied" } else { "original" }
-    Write-Host "[4/4] $HookLabel 钩子（仅改 8 字节）并回读验证..."
-    $act = $tn.Exec("/tmp/zx_bootweb_ctl saveenv-hook $HookAction", 20000)
+    Write-Host "[4/4] $HookLabel bootzpon 劫持（16 字节槽 + 2 个指针）并回读验证..."
+    $act = $tn.Exec("/tmp/zx_bootweb_ctl bootzpon-hook $HookAction", 20000)
     if ($act.Code -ne 0) { $tn.Close(); throw "$HookLabel 失败:`n$($act.Output)" }
     Write-Host $act.Output
-    $chk2 = $tn.Exec("/tmp/zx_bootweb_ctl saveenv-hook check", 8000)
+    $chk2 = $tn.Exec("/tmp/zx_bootweb_ctl bootzpon-hook check", 8000)
     if ($chk2.Output -notmatch $want) {
         $tn.Close(); throw "$HookLabel 后回读校验失败:`n$($chk2.Output)"
     }
     Write-Host $chk2.Output
     $null = $tn.Exec("rm -f /tmp/zx_recv /tmp/zx_bootweb_ctl /upgtempfile/zx_recv", 5000)
     $tn.Close()
-    Write-Host "`n[成功] saveenv 钩子已$HookLabel；env/分区未改，设备未重启。" -ForegroundColor Green
+    Write-Host "`n[成功] bootzpon 劫持已$HookLabel；env/分区未改，设备未重启。" -ForegroundColor Green
     exit 0
 }
 
@@ -417,7 +417,7 @@ $NoReboot = $true
 $RebootAns = Read-Host "刷入完成后是否自动重启进入 BootWeb？(y/N，默认 N)"
 if ($RebootAns -match '^[yY]') { $NoReboot = $false }
 $NoHook = $false
-$HookAns = Read-Host "是否打入 saveenv 补丁以保持引导跨重启？(Y/n，默认 Y)"
+$HookAns = Read-Host "是否劫持 bootzpon 以保持引导跨重启？(Y/n，默认 Y)"
 if ($HookAns -match '^[nN]') { $NoHook = $true }
 
 $RecvB64 = ([System.IO.File]::ReadAllText((Join-Path $SupportDir "zx_recv.b64"))).Trim()
@@ -450,14 +450,14 @@ for ($off = 0; $off -lt $RecvBytes.Length; $off += 96) {
 }
 $null = $tn.Exec("chmod 755 /tmp/zx_recv && iptables -I INPUT -p tcp --dport $RecvPort -j ACCEPT 2>/dev/null || true", 8000)
 
-Write-Host "[2/3] 推送 BootWeb 引导组件（带 CRC32 校验）并安装到 mtd6..."
+Write-Host "[2/3] 推送 BootWeb 引导组件（带 CRC32 校验）并安装到 mtd1 blk14-19..."
 foreach ($name in @($bwName, "zx_bootweb_ctl")) {
     $bytes = [System.IO.File]::ReadAllBytes((Join-Path $SupportDir $name))
     Push-FileOut $tn $HostIp $name $bytes
 }
 
 $HookArg = if ($NoHook) { " --no-hook" } else { "" }
-Write-Host "补丁选项：$(if ($NoHook) { '不打 saveenv 补丁' } else { '打入 saveenv 补丁' })"
+Write-Host "补丁选项：$(if ($NoHook) { '不劫持 bootzpon' } else { '劫持 bootzpon' })"
 $inst = $tn.Exec("chmod 755 /tmp/zx_bootweb_ctl && /tmp/zx_bootweb_ctl install /tmp/$bwName$HookArg", 30000)
 if ($inst.Code -ne 0) { $tn.Close(); throw "安装 BootWeb 失败:`n$($inst.Output)" }
 $st = $tn.Exec("/tmp/zx_bootweb_ctl status", 8000)

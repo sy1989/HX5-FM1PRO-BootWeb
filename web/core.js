@@ -19,7 +19,7 @@ function postFile(path,file,onProgress){
 }
 function setProgress(bar,ratio){if(bar)bar.value=Math.round(ratio*100);}
 function busy(on){
-  var ids=['boot','reboot','sysFullGo','sysClrGo','upgrade','restoreOem'];
+  var ids=['boot','reboot','sysFullGo','sysClrGo','upgrade','restoreOem','restoreBootOem','uninstallBw'];
   for(var i=0;i<ids.length;i++){var e=$(ids[i]);if(e)e.disabled=on;}
   for(var el of document.querySelectorAll('.hx-restore-btn'))el.disabled=on;
 }

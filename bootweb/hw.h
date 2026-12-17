@@ -117,6 +117,12 @@
 #define BOOTWEB_IH_NAME		"F7610U BootWeb"
 #define BOOTWEB_IH_NAME_LEN	14U
 
+/* BootWeb self-update window (see ZX279132 branch for rationale). */
+#define BOOTWEB_IMG_START_BLK	14U
+#define BOOTWEB_IMG_END_BLK	19U
+#define BOOTWEB_IMG_NR_BLKS	6U
+#define BOOTWEB_MAX_UIMAGE_SIZE	0x40000U /* 256 KiB now; window holds 768 KiB */
+
 #define MTD1_UBOOT_START_BLK	1U
 #define MTD1_UBOOT_NR_BLKS	7U
 #define MTD1_ENV_START_BLK	6U	/* 0x0c0000 = mtd1 + 0xa0000 */
@@ -154,7 +160,19 @@
 #define UBI_DEFAULT_SEQ		0x5a584257U
 
 #define BOOTWEB_VERSION		"v2.0"
-#define BOOTWEB_MAX_UIMAGE_SIZE	0x40000U /* 256 KiB (matches U-Boot nand read 0x40000) */
+/* BootWeb uImage window = mtd1 blk14..19 (6 blocks = 768 KiB), the contiguous
+ * all-FF run immediately before env (blk20..23, 512 KiB) confirmed on all 5
+ * stock mtd1 dumps. blk5..9 is also free but separated by the OEM parameter
+ * blocks blk10..13 (ZTE magic) and is not used. Current image limit stays
+ * 0x40000 (256 KiB, 2 blocks) so the `o` chain reads 0x40000; the 6-block
+ * window is bad-block/expansion headroom (grow the limit AND the `o` read
+ * length together later — no boff change needed). Images are written
+ * skipnand-style (compacted over good blocks) starting at boff; U-Boot's
+ * nand_read_skip_bad() mirrors that order. */
+#define BOOTWEB_IMG_START_BLK	14U
+#define BOOTWEB_IMG_END_BLK	19U
+#define BOOTWEB_IMG_NR_BLKS	6U
+#define BOOTWEB_MAX_UIMAGE_SIZE	0x40000U /* 256 KiB now; window holds 768 KiB */
 
 /* Boot state in mtd6 */
 #define ZXBW_STATE_MAGIC	0x5742585aU /* "ZXBW" LE */
@@ -315,10 +333,15 @@ int nand_erase_block(uint32_t block);
 int nand_write_page(uint32_t block, uint32_t page, const uint8_t *buf);
 int nand_read_mtd_range(uint32_t mtd_idx, uint32_t offset, uint8_t *out, uint32_t len);
 void nand_set_restore_unlock(int allow);
-/* Stage 2 saveenv->run sv literal hook (single mtd1 block 0x60000, exact-match
- * permit only). action: 0=check (no write), 1=apply, 2=revert. On check,
+/* Single-block write permit for BootWeb self-update into mtd1 blk14..19.
+ * allow() ignores any blk outside that window; disallow() clears it. */
+void hw_bootweb_img_allow(uint32_t blk);
+void hw_bootweb_img_disallow(void);
+/* Stage 2 bootzpon string-slot hook (mtd1 blk3+blk4, exact-match permit only).
+ * Rewrites the name slot to "run o;bootzpon" and its two u64 name pointers
+ * (+6). action: 0=check (no write), 1=apply, 2=revert. On check,
  * *state_out=0 original / 1 hooked. Returns 0 ok, -1 error/not-found. */
-int bk_saveenv_hook(int action, int *state_out);
+int bk_bootzpon_hook(int action, int *state_out);
 const struct mtd_info_entry *get_mtd_table(uint32_t *count);
 int hw_is_f7610m0(void);
 int hw_is_hx5_fm1pro(void);
@@ -329,8 +352,8 @@ const char *hw_get_model_name(void);
  * env block lives at mtd1 blk MTD1_ENV_START_BLK (0x280000), 128 KiB/block,
  * CRC32 LE at byte[0] over bytes[4..127], NUL-separated "key=value" pairs.
  * Every write refuses a CRC-invalid live block and reads back before reporting
- * success. bootcmd persistence is handled by the saveenv->"run sv" hook:
- * do_settings() restores bootcmd from the sv script in RAM without saving. */
+ * success. The boot chain lives in env `o` (not bootcmd); bootcmd stays OEM.
+ * Kernel read facts are persisted as kstart/klen/kmode, also in env. */
 #define ZXBW_ENV_VALUE_MAX	1024U
 /* Read one variable. Returns 0=found, 1=absent, -1=read/CRC error. */
 int zxbw_env_get(const char *key, char *out, size_t out_sz);
@@ -435,6 +458,7 @@ int bootweb_self_update(const uint8_t *img, size_t img_len, char *msg_buf, size_
 int mtd_restore_partition(uint32_t mtd_idx, const uint8_t *img, size_t img_len,
 			  int mode, char *msg_buf, size_t msg_sz);
 int oem_k1_is_valid(void);
+int bootweb_restore_boot_oem(char *msg_buf, size_t msg_sz);
 int bootweb_restore_oem_boot(char *msg_buf, size_t msg_sz, int restore_saveenv);
 
 /* Ethernet & HTTP recovery server (eth_httpd.c) */

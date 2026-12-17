@@ -36,8 +36,8 @@
 6. **安装后默认不重启**：图形工具复选框默认不勾选、PowerShell 询问默认 N，安装完成先停在原系统便于检查验证；需要重启进 BootWeb 时勾选/回答 Y 即可（CLI 对应去掉 `--no-reboot`）。不重启时工具会给出手动进入 BootWeb 的指引。
 7. **卸载与初装链收敛**：
    - 网页移除「引导进入原厂系统（保留 BootWeb）」按钮及 `/api/boot_oem` 路由，侧栏「启动已安装系统」改走 `/api/reboot`；
-   - 卸载「卸载 BootWeb 并恢复原厂引导」新增勾选框选择是否同时恢复原厂 `saveenv`（默认勾选，失败不阻塞卸载），只还原原厂 env（删除 `sv`）、**不擦除 mtd6**；
-   - 初装链改为保留 `bootm 0x8e000000`、去掉 `bootm 0x8c000000`（原厂系统由末尾 `run bootcmd_orig` 使用 Stage 2 `bootzpon` 预读的 `0x88000240` FIT 引导）；原厂 Stage 2 启动链与方案边界详见 [`docs/BOOT-FLOW-AND-SCOPE.md`](docs/BOOT-FLOW-AND-SCOPE.md)。
+   - 卸载「卸载 BootWeb 并恢复原厂引导」新增勾选框选择是否同时还原 bootzpon 劫持（默认勾选，失败不阻塞卸载）；还原原厂 env 时删除 `o`/`boff`/`kstart`/`klen`/`kmode`/`zmode`/`zflags`，**不擦除 mtd6**；
+   - 引导链位于 env `o`，`bootcmd` 全程保持原厂值：安装时 `o` 只启 bootweb，刷入第三方系统后由 bootweb 按内核类型补全读 kernel + bootm kernel；原厂 Stage 2 的 `bootzpon` 被劫持为 `run o;bootzpon`。方案详见 [`docs/BOOTZPON-HOOK-PLAN.md`](docs/BOOTZPON-HOOK-PLAN.md)。
 
 ---
 
@@ -56,7 +56,7 @@
 ## 核心特性
 
 1. **免拆安装、零变砖写保护**：
-   - 不替换原厂 RSA 校验链中的引导主体，仅将约 `50 KiB` 的裸机 `bootweb.uImage` / `bootweb-g7615.uImage` 写入空闲 `middleware` / `middle`（`mtd6`）分区，并在原厂 U-Boot 环境变量区配置引导指令；`bootcmd` 跨重启保持由 Stage 2 的 `saveenv` → `run sv` 字符串钩子保证（把原厂回写动作改成在 RAM 中恢复 bootcmd，不写 flash），不修改验签区、不使用 `.flags` 护栏。
+   - 不替换原厂 RSA 校验链中的引导主体，仅将约 `50 KiB` 的裸机 `bootweb.uImage` / `bootweb-g7615.uImage` 写入 `mtd1` 空闲块 blk14–19（首个好块），引导链放 env `o` 变量；劫持 Stage 2 的 `bootzpon` 字符串槽执行 `run o;bootzpon`，`bootcmd` 保持原厂值不受 `do_settings()` 影响。不修改验签区、不使用 `.flags` 护栏。
    - 内核与闪存驱动内置物理块写保护白名单，严格禁止擦写引导主体、`others`、`parameter-tags`/`parameter_tags`（设备参数）、`wlan`（Wi-Fi 校准）、`usercfg`（原厂配置）与 `kernel1`（原厂主系统）。
 2. **开箱即用网页恢复台（`http://192.168.1.1/`）**：
    - 裸机直接驱动 **`ZX279131` / `ZX279132`（含 G7615 2.5G + 3×1G LAN）** 交换机 / PP DMA / MDIO（自动清除原厂 U-Boot 对 PHY 设置的掉电标志），网线插入任意 LAN 口即可连接。
@@ -124,8 +124,8 @@ ZTE-BootWeb/
 #### 方式 A：Windows 一键刷机工具（推荐）
 
 从源码编出的发布压缩包 `dist/ZTE-BootWeb-Windows刷机工具.zip` 解压后：
-- **图形界面**：双击 `ZTE-BootWeb刷机工具.exe`，确认 IP/账号后按需勾选 **「刷入后自动重启进入 BootWeb 网页台」**（默认**不勾选**，刷完先不重启，便于验证）与 **「刷入时打入 saveenv 补丁」**（默认勾选），再点击 **「一键刷入 BootWeb 引导」**。工具还提供独立的 **「检测补丁状态 / 单独打补丁 / 撤销补丁」** 三个按钮（详见 `docs/SAVEENV-HOOK.md`）。
-- **脚本备选**（若安全软件拦截未签名 `.exe`）：双击 **`一键刷机.bat`** 按提示回车执行（询问刷入后是否自动重启，默认 **N**；是否打入 saveenv 补丁，默认 Y）；主菜单另有 `[4]` 检测补丁 / `[5]` 单独打补丁 / `[6]` 撤销补丁。
+- **图形界面**：双击 `ZTE-BootWeb刷机工具.exe`，确认 IP/账号后按需勾选 **「刷入后自动重启进入 BootWeb 网页台」**（默认**不勾选**，刷完先不重启，便于验证）与 **「刷入时劫持 bootzpon」**（默认勾选），再点击 **「一键刷入 BootWeb 引导」**。工具还提供独立的 **「检测劫持状态 / 单独打入 / 撤销」** 三个按钮（详见 `docs/BOOTZPON-HOOK-PLAN.md`）。
+- **脚本备选**（若安全软件拦截未签名 `.exe`）：双击 **`一键刷机.bat`** 按提示回车执行（询问刷入后是否自动重启，默认 **N**；是否劫持 bootzpon，默认 Y）；主菜单另有 `[4]` 检测劫持 / `[5]` 单独打入 / `[6]` 撤销。
 
 安装完成后设备**默认不重启**，停留在当前系统便于验证；确认无误后再按「第三步」手动进入 BootWeb（执行 `zte-boot bootweb && reboot`，或回到工具点击「原厂重启进 BootWeb」），约 **20~25 秒**后进入 `http://192.168.1.1/`。若希望刷完自动重启，勾选/回答 Y 即可。
 
@@ -274,7 +274,7 @@ make dist
 
 因此本方案是“保留原厂 Stage 2 + 原厂 `kernel1` 格式”的共存/最小改动路线：
 
-- **需要**：`mtd1` 原厂 Stage 2 保留（仅改 block3 中 `saveenv -> run sv` 8 字节）；`mtd7 kernel1` 保持原厂 ZTE 容器头（`0x99999999/44444444/55555555/AAAAAAAA`、扩展头、`+0x240` FIT）；原厂 mtd 分区布局不变（BootWeb 在 mtd6、OpenWrt UBI 从 mtd8 起）。
+- **需要**：`mtd1` 原厂 Stage 2 保留（仅改 blk3 的 `bootzpon` 16 字节字符串槽 + blk4 的两处 u64 指针）；`mtd7 kernel1` 保持原厂 ZTE 容器头（`0x99999999/44444444/55555555/AAAAAAAA`、扩展头、`+0x240` FIT）；原厂 mtd 分区布局不变（BootWeb 在 mtd1 blk14–19、OpenWrt UBI 从 mtd8 起）。
 - **不支持**：替换 `mtd1` 的第三方 U-Boot（如 Syzygy 的 `bootmeta`/双槽/自建 `kernel@0xd00000` 布局）；擦除/覆盖 `kernel1` 或把裸 FIT/第三方内核直接写入 `kernel1`；任意重分区；卸载时自动恢复已被覆盖的原厂后端分区。
 - **可以**：原厂后端分区（如 mtd9 ~ mtd11）被 UBI 覆盖时，BootWeb 仍能自己从 mtd8+ UBI kernel 卷读 OpenWrt 内核并启动（原厂系统此时不完整，回原厂需先刷回原厂分区备份）。
 
