@@ -1317,8 +1317,20 @@ static void dispatch_http_request(struct tcp_conn *c)
 		}
 
 		/* Accepted: run do_bootm only after this response is fully ACKed.
-		 * No flash write and no env/bootcmd change on this path. */
-		g_ramboot_fit = (const uint8_t *)UPLOAD_BUF_ADDR;
+		 * No flash write and no env/bootcmd change on this path.
+		 *
+		 * The FIT was received into UPLOAD_BUF_ADDR (0x90000000). ZTE's
+		 * U-Boot 2016.01-rc3 must bootm from FIT_LOAD_ADDR (0x88000000):
+		 * parsing/relocating a 64-bit FIT in place at 0x90000000 corrupts
+		 * the ramdisk/recovery region and hits do_sync exception. Mirror it
+		 * to the canonical load point first; dcache is cleaned in
+		 * uboot_bootm_fit_common() against the new address. Space
+		 * 0x88000000..+FIT_MAX_SIZE stays clear of force-web magic and the
+		 * BootWeb image itself. */
+		bw_memcpy((void *)FIT_LOAD_ADDR, (const void *)UPLOAD_BUF_ADDR,
+			  c->rx_content_len);
+		__asm__ volatile("dsb sy; isb" ::: "memory");
+		g_ramboot_fit = (const uint8_t *)FIT_LOAD_ADDR;
 		g_ramboot_len = c->rx_content_len;
 		c->pending_ramboot = 1;
 		bsnprintf(json_buf, sizeof(json_buf),
