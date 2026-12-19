@@ -85,9 +85,11 @@ static void zxbw_state_load_recipe(struct zxbw_state *st)
 	if (zxbw_env_get("klen", val, sizeof(val)) != 0 ||
 	    parse_hex_u32(val, &len) != 0)
 		return;
+	/* kstart 下限与写保护一致: 只禁 mtd1 U-Boot 段, 允许从 0xd00000
+	 * (Syzygy prod-single-104 布局, 块104)等分区加载内核。 */
 	if (start % NAND_BLOCK_SIZE != 0U || len == 0U ||
 	    len % NAND_BLOCK_SIZE != 0U ||
-	    start < (uint32_t)KERNEL1_START_BLK * NAND_BLOCK_SIZE ||
+	    start < FLASH_WRITE_FLOOR_OFF ||
 	    (uint64_t)start + (uint64_t)len >
 	        (uint64_t)NAND_TOTAL_BLOCKS * NAND_BLOCK_SIZE)
 		return;
@@ -2601,10 +2603,14 @@ static int probe_dts_layout(const uint8_t *kern, size_t kern_len,
 		return 1;
 	if (dtb_flash_layout(dtb, dtb_len, &ko, &ks, &uo, &us) != 0)
 		return 1;
+	/* 写入下限与 apply_dts_layout / hw.c 写保护保持一致: 只禁 mtd1 U-Boot
+	 * 段 (< FLASH_WRITE_FLOOR_OFF=0x300000), 其余分区按固件 DTB 声明可写。
+	 * 旧实现误用 KERNEL1_START_BLK(184=0x1700000) 作下限, 会拒绝 Syzygy
+	 * prod-single-104 布局(kernel@0xd00000,块104)等合法第三方分区表。 */
 	if ((ko % NAND_BLOCK_SIZE) != 0U || (uo % NAND_BLOCK_SIZE) != 0U ||
 	    (ks % NAND_BLOCK_SIZE) != 0U || (us % NAND_BLOCK_SIZE) != 0U ||
-	    ko < (uint32_t)KERNEL1_START_BLK * NAND_BLOCK_SIZE ||
-	    uo < (uint32_t)KERNEL1_START_BLK * NAND_BLOCK_SIZE ||
+	    ko < FLASH_WRITE_FLOOR_OFF ||
+	    uo < FLASH_WRITE_FLOOR_OFF ||
 	    ks == 0U || us == 0U ||
 	    ko > flash_bytes - NAND_BLOCK_SIZE ||
 	    uo > flash_bytes - NAND_BLOCK_SIZE ||
