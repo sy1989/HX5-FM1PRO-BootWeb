@@ -26,7 +26,7 @@
  * are (de)serialized to env keys:
  *   kstart/klen/kmode  kernel read recipe (byte address/length + mode)
  *   zmode              one-shot boot mode: owrt|oem|web
- *   zflags             hex bitmask (layout/delegate/UBI_REBUILT/board)
+ *   zflags             hex bitmask (layout/ochain/UBI_REBUILT/board)
  * mac/sn are NOT persisted: zxbw_get_identity() reads them from the OEM
  * paramtag / ethaddr chain. Env already carries a whole-block CRC32, so no
  * separate state CRC/magic is needed. A missing env var is treated as "not
@@ -155,12 +155,41 @@ int zxbw_save_state(const struct zxbw_state *st_in)
 	return rc;
 }
 
+/* 自定义 o 链模板 (env `o`; bootzpon 劫持 `run o;bootzpon` 最先执行它):
+ *   先按固定 0x1c0000 读入 256KiB BootWeb 到 0x8e000000 并 bootm 启动;
+ *   BootWeb 交回后 `setenv bootargs; bootm 0x88000000` 引导已装入 0x88000000
+ *   的内核 (bootm 按 FIT 头 totalsize 解析)。
+ * preload_kernel=1 (自定义 o 链引导, 内核独立分区裸 FIT): 启动 BootWeb 前
+ *   `mw.l 0x88000000 0; nand read 0x88000000 $(kstart) $(klen)` 整区预读;
+ * preload_kernel=0 (BootWeb 读内存引导): 不预读, 内核由 BootWeb 从 UBI 卷或
+ *   内核分区按 recipe 读入 0x88000000 后再交回。
+ * bootcmd 始终不动(保持原厂值)。 */
+static int build_ochain(char *buf, size_t sz, int preload_kernel)
+{
+	int n;
+
+	if (preload_kernel) {
+		n = bsnprintf(buf, sz,
+			"mw.l 0x88000000 0; "
+			"nand read 0x88000000 $(kstart) $(klen); "
+			"nand read 0x8e000000 0x1c0000 0x40000; "
+			"bootm 0x8e000000; setenv bootargs; bootm 0x88000000");
+	} else {
+		n = bsnprintf(buf, sz,
+			"nand read 0x8e000000 0x1c0000 0x40000; "
+			"bootm 0x8e000000; setenv bootargs; bootm 0x88000000");
+	}
+	if (n < 0 || (size_t)n >= sz)
+		return -1;
+	return 0;
+}
+
 /* 刷写成功后: 把内核读法写进 env (kstart/klen/kmode), 并按内核类型更新 env o 链。
  *
- *   rawfit: U-Boot 在启动 bootweb 之前整区 nand read 内核到 0x88000000;
- *   ubi:    内核在统一 UBI 卷里, U-Boot 无法直接 nand read, 由 bootweb 自己
- *           读入 0x88000000 后交回 —— o 链只做 bootweb + 交回后的 bootm。
- * 两条链末尾都是 `bootm 0x88000000`: bootweb 交回后引导已装 OpenWrt。
+ *   rawfit: 自定义 o 链在启动 BootWeb 前整区 nand read 内核到 0x88000000;
+ *   ubi:    内核在统一 UBI 卷里, U-Boot 无法直接 nand read, 由 BootWeb 自己
+ *           读入 0x88000000 后交回 —— o 链只做 BootWeb + 交回后的 bootm。
+ * 两条链末尾都是 `setenv bootargs; bootm 0x88000000`: BootWeb 交回后引导已装 OpenWrt。
  * 安装阶段 o 链不含读内核/bootm 内核(由 zx_bootweb_ctl 写入); 刷机成功后
  * 才由这里按实际情况补全 —— 这正是「后续刷写时 bootweb 更新读和 kernel 的 env」。
  * 失败仅告警, 不阻断刷写。 */
@@ -168,10 +197,16 @@ static void zxbw_record_kernel_recipe(uint8_t mode, uint32_t start, uint32_t len
 {
 	struct zxbw_state st;
 	char o_val[320];
+	char val[32];
+	uint32_t ustart = (uint32_t)(g_ubi_start_blk * NAND_BLOCK_SIZE);
+	uint32_t ulen = (uint32_t)(g_ubi_nr_blks * NAND_BLOCK_SIZE);
+	uint32_t rsize = g_rdata_nr_blks
+		? (uint32_t)(g_rootfs_nr_blks * NAND_BLOCK_SIZE) : 0U;
 	int rc;
 
 	if (start % NAND_BLOCK_SIZE != 0U || len == 0U ||
-	    len % NAND_BLOCK_SIZE != 0U)
+	    len % NAND_BLOCK_SIZE != 0U ||
+	    (ulen % NAND_BLOCK_SIZE) != 0U || ulen == 0U)
 		return;
 
 	/* 1. 内核读法 -> env (经由 state 缓存的 env 后端) */
@@ -183,19 +218,19 @@ static void zxbw_record_kernel_recipe(uint8_t mode, uint32_t start, uint32_t len
 	st.recipe_reserved[0] = st.recipe_reserved[1] = st.recipe_reserved[2] = 0U;
 	rc = zxbw_save_state(&st);
 
-	/* 2. 按内核类型重建 o 链 (bootweb 读段写死 0x1c0000, 不碰 bootcmd 原厂值) */
-	if (mode == ZXBW_KREAD_RAW_FIT) {
-		bsnprintf(o_val, sizeof(o_val),
-			"mw.l 0x88000000 0; "
-			"nand read 0x88000000 $(kstart) $(klen); "
-			"nand read 0x8e000000 0x1c0000 0x40000; "
-			"bootm 0x8e000000; setenv bootargs; bootm 0x88000000");
-	} else {
-		bsnprintf(o_val, sizeof(o_val),
-			"nand read 0x8e000000 0x1c0000 0x40000; "
-			"bootm 0x8e000000; setenv bootargs; bootm 0x88000000");
-	}
-	if (zxbw_env_set("o", o_val, NULL, 0U) != 0)
+	/* 1b. 完整分区布局 -> env: ustart/ulen = 统一 UBI 写区(rootfs +
+	 * rootfs_data); rsize = rootfs 分区大小(用于分列显示). */
+	bsnprintf(val, sizeof(val), "0x%08x", (unsigned)ustart);
+	if (zxbw_env_set("ustart", val, NULL, 0U) != 0) rc = -1;
+	bsnprintf(val, sizeof(val), "0x%08x", (unsigned)ulen);
+	if (zxbw_env_set("ulen", val, NULL, 0U) != 0) rc = -1;
+	bsnprintf(val, sizeof(val), "0x%08x", (unsigned)rsize);
+	if (zxbw_env_set("rsize", val, NULL, 0U) != 0) rc = -1;
+
+	/* 2. 按内核类型重建自定义 o 链 (不碰 bootcmd 原厂值) */
+	if (build_ochain(o_val, sizeof(o_val),
+			 mode == ZXBW_KREAD_RAW_FIT) != 0 ||
+	    zxbw_env_set("o", o_val, NULL, 0U) != 0)
 		rc = -1;
 
 	if (rc == 0)
@@ -453,6 +488,7 @@ static int is_part_block_bad(uint32_t idx)
 void ubi_invalidate_cache(void)
 {
 	s_ubi_cache.valid = 0;
+	s_bad_inited = 0;	/* 布局变化后按新 g_ubi_* 重读坏块表 */
 }
 
 static int scan_ubi_kernel_fast(uint32_t *k_vol_out, uint32_t *k_lebs_out)
@@ -1773,14 +1809,14 @@ int ubi_rebuild_partition(char *msg_buf, size_t msg_sz)
 
 	{
 		struct zxbw_state st;
-		int was_deleg;
+		int was_ochain;
 		zxbw_load_state(&st);
 		st.mode = ZXBW_MODE_OWRT;
-		was_deleg = (st.reserved0 & ZXBW_DELEGATE_MASK) ? 1 : 0;
+		was_ochain = (st.reserved0 & ZXBW_OCHAIN_MASK) ? 1 : 0;
 		st.reserved0 |= ZXBW_FLAG_UBI_REBUILT;
 		zxbw_save_state(&st);
-		if (was_deleg)
-			uboot_env_apply_boot_mode(0); /* UBI 成为主引导源, 委托关闭并恢复标准 bootcmd */
+		if (was_ochain)
+			uboot_env_apply_boot_mode(0); /* UBI 成为主引导源, 关自定义 o 链预读, 由 BootWeb 读内核 */
 	}
 
 	ubi_invalidate_cache();
@@ -2260,14 +2296,14 @@ static int flash_raw_ubi_to_part(const uint8_t *ubi, size_t ubi_len,
 
 	{
 		struct zxbw_state st;
-		int was_deleg;
+		int was_ochain;
 		zxbw_load_state(&st);
 		st.mode = ZXBW_MODE_OWRT;
-		was_deleg = (st.reserved0 & ZXBW_DELEGATE_MASK) ? 1 : 0;
+		was_ochain = (st.reserved0 & ZXBW_OCHAIN_MASK) ? 1 : 0;
 		st.reserved0 |= ZXBW_FLAG_UBI_REBUILT;
 		zxbw_save_state(&st);
-		if (was_deleg)
-			uboot_env_apply_boot_mode(0); /* UBI 成为主引导源, 委托关闭并恢复标准 bootcmd */
+		if (was_ochain)
+			uboot_env_apply_boot_mode(0); /* UBI 成为主引导源, 关自定义 o 链预读, 由 BootWeb 读内核 */
 	}
 
 	ubi_invalidate_cache();
@@ -2288,9 +2324,37 @@ static int write_verified_good_blocks(uint32_t start_blk, uint32_t nr_blks,
  * blocks. Requires the restore unlock window; re-locks on exit. */
 
 /* ---- 固件包 DTB 布局解析 ----
- * 从 FIT 内核里提取 DTB(flat_dt 数据)，解析 fixed-partitions 分区表，
- * 按包自己的声明确定内核/UBI 写入位置(红线内)，替代按 bootweb 布局落盘。
- * 返回: 0=已应用布局  1=包里没有可用的分区声明(走默认布局)  -1=声明违规拒绝 */
+ * 固件作者可以按自己的想法给分区表起名/排布; 这里从 FIT 内核的 DTB 里
+ * 解析 fixed-partitions, 按角色自动识别可写目标, 写入时直接采用包内声明:
+ *   - kernel 槽: label "kernel" > "kernel1" > "oem_kernel1"
+ *   - UBI/数据区: rootfs+rootfs_data 拆分合并 > rootfs > ubi
+ *                  > kernel2 > oem_kernel2 (老 OEM 双槽布局)
+ * 其余分区(u-boot/others/parameter tags/wlan/usercfg/middle/bootmeta/
+ * bbt_reserved 等) 一律不写; 写入区与任何非目标分区重叠即拒绝。
+ * 写入范围严格按 DTS 目标分区声明(不自行截断/扩展; 有的布局没有 bbt 区).
+ * 返回: 0=解析到可用布局  1=包里没有可识别的 fixed-partitions
+ *       (走运行时布局: env recipe / flash 探测 / 老 OEM 默认) */
+#define DTB_MAX_PARTS	24U
+struct dtb_part {
+	const char *label;
+	uint32_t off;
+	uint32_t sz;
+	uint8_t ro;
+};
+struct dtb_layout {
+	struct dtb_part parts[DTB_MAX_PARTS];
+	uint32_t nparts;
+	uint32_t kern_off, kern_sz;
+	uint32_t rootfs_off, rootfs_sz;
+	uint32_t rdata_off, rdata_sz;
+	uint32_t ubi_off, ubi_sz;	/* 统一 UBI 写区: rootfs..rootfs_data 末 */
+	const char *kern_label;
+	const char *ubi_label;
+	uint8_t has_kern, has_rootfs, has_rdata;
+	uint8_t has_split;	/* rootfs + rootfs_data 两分区拆分 */
+	uint8_t bad_contig;
+};
+
 static int fit_find_dtb(const uint8_t *fit, size_t fit_len,
 			const uint8_t **dtb_out, uint32_t *dtb_len_out)
 {
@@ -2371,30 +2435,18 @@ static int fit_find_dtb(const uint8_t *fit, size_t fit_len,
 	return 1;
 }
 
-static int label_is(const char *label, const char *prefix)
-{
-	uint32_t n = 0;
-
-	while (prefix[n] != '\0') {
-		if (label[n] != prefix[n])
-			return 0;
-		n++;
-	}
-	return 1;
-}
-
-/* 解析 DTB 的 fixed-partitions: 找 compatible="fixed-partitions" 节点，
- * 遍历子节点取 label + reg(偏移/大小, 支持两种 cells)。找到 kernel 与
- * ubi/rootfs 两个分区返回 0；没有分区表返回 1。 */
 static int dtb_flash_layout(const uint8_t *dtb, uint32_t dtb_len,
-			    uint32_t *kern_off, uint32_t *kern_sz,
-			    uint32_t *ubi_off, uint32_t *ubi_sz)
+			    struct dtb_layout *dl)
 {
 	uint32_t totalsize, struct_off, strings_off, strings_sz, struct_sz;
 	uint32_t struct_end, pos;
 	int depth = 0, in_parts = 0, parts_depth = -1, in_child = 0;
 	uint32_t c_off = 0, c_sz = 0;
 	const char *c_label = NULL;
+	uint8_t c_ro = 0;
+	uint32_t i;
+
+	bw_memset(dl, 0, sizeof(*dl));
 
 	if (dtb_len < 40U || be32_r(dtb) != FDT_MAGIC)
 		return 1;
@@ -2428,27 +2480,26 @@ static int dtb_flash_layout(const uint8_t *dtb, uint32_t dtb_len,
 				c_off = 0;
 				c_sz = 0;
 				c_label = NULL;
+				c_ro = 0;
 			}
 		} else if (tok == FDT_END_NODE) {
 			if (in_child && depth == parts_depth + 1) {
-				if (c_label && c_sz != 0U) {
-					if (label_is(c_label, "kernel") &&
-					    *kern_sz == 0U) {
-						*kern_off = c_off;
-						*kern_sz = c_sz;
-					} else if ((label_is(c_label, "ubi") ||
-						    label_is(c_label, "rootfs")) &&
-						   *ubi_sz == 0U) {
-						*ubi_off = c_off;
-						*ubi_sz = c_sz;
-					}
+				if (c_label && c_sz != 0U &&
+				    dl->nparts < DTB_MAX_PARTS) {
+					struct dtb_part *pt = &dl->parts[dl->nparts++];
+					pt->label = c_label;
+					pt->off = c_off;
+					pt->sz = c_sz;
+					pt->ro = c_ro;
 				}
 				in_child = 0;
 			} else if (in_parts && depth == parts_depth) {
 				in_parts = 0;
 			}
-			depth--;
-		} else if (tok == FDT_PROP && in_child) {
+			if (depth > 0)
+				depth--;
+		} else if (tok == FDT_PROP && in_child &&
+			   depth == parts_depth + 1) {
 			if (s && bw_strcmp(s, "reg") == 0) {
 				/* reg=<off size> (cells 1/1 或 2/2 取低字) */
 				if (plen == 8U) {
@@ -2458,12 +2509,191 @@ static int dtb_flash_layout(const uint8_t *dtb, uint32_t dtb_len,
 					c_off = be32_r(dtb + voff + 4U);
 					c_sz = be32_r(dtb + voff + 12U);
 				}
-			} else if (s && bw_strcmp(s, "label") == 0) {
+			} else if (s && bw_strcmp(s, "label") == 0 && plen != 0U) {
 				c_label = (const char *)(dtb + voff);
+			} else if (s && bw_strcmp(s, "read-only") == 0) {
+				c_ro = 1;
 			}
 		}
 	}
-	return (*kern_sz != 0U && *ubi_sz != 0U) ? 0 : 1;
+
+	{
+		const struct dtb_part *pk = NULL, *pk1 = NULL, *pk0 = NULL;
+		const struct dtb_part *p_rfs = NULL, *p_rdt = NULL;
+		const struct dtb_part *p_ubi = NULL, *p_k2 = NULL, *p_k20 = NULL;
+
+		for (i = 0; i < dl->nparts; i++) {
+			const struct dtb_part *pt = &dl->parts[i];
+
+			if (!pt->label)
+				continue;
+			if (bw_strcmp(pt->label, "kernel") == 0 && !pk)
+				pk = pt;
+			else if (bw_strcmp(pt->label, "kernel1") == 0 && !pk1)
+				pk1 = pt;
+			else if (bw_strcmp(pt->label, "oem_kernel1") == 0 && !pk0)
+				pk0 = pt;
+			else if (bw_strcmp(pt->label, "rootfs") == 0 && !p_rfs)
+				p_rfs = pt;
+			else if (bw_strcmp(pt->label, "rootfs_data") == 0 && !p_rdt)
+				p_rdt = pt;
+			else if (bw_strcmp(pt->label, "ubi") == 0 && !p_ubi)
+				p_ubi = pt;
+			else if (bw_strcmp(pt->label, "kernel2") == 0 && !p_k2)
+				p_k2 = pt;
+			else if (bw_strcmp(pt->label, "oem_kernel2") == 0 && !p_k20)
+				p_k20 = pt;
+		}
+
+		if (!pk)
+			pk = pk1 ? pk1 : pk0;
+		if (pk) {
+			dl->has_kern = 1;
+			dl->kern_off = pk->off;
+			dl->kern_sz = pk->sz;
+			dl->kern_label = pk->label;
+		}
+
+		if (p_rfs && p_rdt) {
+			dl->has_rootfs = 1;
+			dl->has_rdata = 1;
+			dl->has_split = 1;
+			dl->rootfs_off = p_rfs->off;
+			dl->rootfs_sz = p_rfs->sz;
+			dl->rdata_off = p_rdt->off;
+			dl->rdata_sz = p_rdt->sz;
+			if (dl->rootfs_off + dl->rootfs_sz != dl->rdata_off)
+				dl->bad_contig = 1;
+			dl->ubi_off = dl->rootfs_off;
+			dl->ubi_sz = dl->rootfs_sz + dl->rdata_sz;
+			dl->ubi_label = "rootfs+rootfs_data";
+		} else if (p_rfs) {
+			/* rootfs 自身即 linux,ubi 分区, 内部含 rootfs_data 卷 */
+			dl->has_rootfs = 1;
+			dl->ubi_off = p_rfs->off;
+			dl->ubi_sz = p_rfs->sz;
+			dl->ubi_label = p_rfs->label;
+		} else if (p_ubi) {
+			dl->ubi_off = p_ubi->off;
+			dl->ubi_sz = p_ubi->sz;
+			dl->ubi_label = p_ubi->label;
+		} else if (p_k2 || p_k20) {
+			/* 老 OEM 双槽: kernel1 放 FIT, kernel2 起为 UBI 区 */
+			const struct dtb_part *k2 = p_k2 ? p_k2 : p_k20;
+
+			dl->ubi_off = k2->off;
+			dl->ubi_sz = k2->sz;
+			dl->ubi_label = k2->label;
+		}
+
+		if (!dl->has_kern || dl->ubi_sz == 0U)
+			return 1;
+	}
+	return 0;
+}
+
+static int range_overlap(uint32_t a_off, uint32_t a_sz,
+			 uint32_t b_off, uint32_t b_sz)
+{
+	return (uint64_t)a_off < (uint64_t)b_off + (uint64_t)b_sz &&
+	       (uint64_t)b_off < (uint64_t)a_off + (uint64_t)a_sz;
+}
+
+/* 校验 DTB 自动识别出的写区: 只写 kernel 槽 + 统一 UBI 区; 不得越界、
+ * 不得进入 U-Boot 区(floor) 或与任何其他声明分区重叠。 */
+static int dtb_layout_validate(const struct dtb_layout *dl,
+			       char *msg_buf, size_t msg_sz)
+{
+	uint32_t floor_off = FLASH_WRITE_FLOOR_OFF;
+	uint32_t flash_bytes = NAND_TOTAL_BLOCKS * NAND_BLOCK_SIZE;
+	uint32_t i;
+
+	if (dl->bad_contig) {
+		bsnprintf(msg_buf, msg_sz,
+			  "固件 DTB 的 rootfs 与 rootfs_data 不连续（0x%x+0x%x vs 0x%x），"
+			  "无法合并为统一 UBI 写区",
+			  dl->rootfs_off, dl->rootfs_sz, dl->rdata_off);
+		return -1;
+	}
+	if ((dl->kern_off % NAND_BLOCK_SIZE) != 0U ||
+	    (dl->kern_sz % NAND_BLOCK_SIZE) != 0U ||
+	    (dl->ubi_off % NAND_BLOCK_SIZE) != 0U ||
+	    (dl->ubi_sz % NAND_BLOCK_SIZE) != 0U ||
+	    dl->kern_sz == 0U || dl->ubi_sz == 0U) {
+		bsnprintf(msg_buf, msg_sz,
+			  "固件 DTB 分区未按 128KiB 块对齐或大小为零"
+			  "（kernel@0x%x+0x%x, UBI@0x%x+0x%x）",
+			  dl->kern_off, dl->kern_sz, dl->ubi_off, dl->ubi_sz);
+		return -1;
+	}
+	if (dl->kern_off < floor_off || dl->ubi_off < floor_off) {
+		bsnprintf(msg_buf, msg_sz,
+			  "固件 DTB 写入分区进入 U-Boot 保留区（kernel@0x%x, UBI@0x%x；"
+			  "红线：0x%x 之前永不写入）",
+			  dl->kern_off, dl->ubi_off, (unsigned)floor_off);
+		return -1;
+	}
+	if ((uint64_t)dl->kern_off + dl->kern_sz > dl->ubi_off) {
+		bsnprintf(msg_buf, msg_sz,
+			  "固件 DTB 的 kernel(0x%x+0x%x) 与 UBI(0x%x+0x%x) 重叠或越序",
+			  dl->kern_off, dl->kern_sz, dl->ubi_off, dl->ubi_sz);
+		return -1;
+	}
+	if ((uint64_t)dl->ubi_off + dl->ubi_sz > flash_bytes ||
+	    (uint64_t)dl->kern_off + dl->kern_sz > flash_bytes) {
+		bsnprintf(msg_buf, msg_sz,
+			  "固件 DTB 的写入区超出 flash 末尾 0x%x（kernel@0x%x+0x%x, UBI@0x%x+0x%x）",
+			  (unsigned)flash_bytes,
+			  dl->kern_off, dl->kern_sz, dl->ubi_off, dl->ubi_sz);
+		return -1;
+	}
+	if (dl->ubi_sz / NAND_BLOCK_SIZE > UBI_PART_MAX_BLKS) {
+		bsnprintf(msg_buf, msg_sz,
+			  "固件 DTB 的 UBI 写区 %u 块超出引擎上限 %u 块",
+			  (unsigned)(dl->ubi_sz / NAND_BLOCK_SIZE),
+			  (unsigned)UBI_PART_MAX_BLKS);
+		return -1;
+	}
+	if ((uint64_t)dl->rootfs_sz > dl->ubi_sz ||
+	    (dl->has_rdata &&
+	     (dl->rootfs_sz + dl->rdata_sz > dl->ubi_sz ||
+	      dl->rdata_off != dl->rootfs_off + dl->rootfs_sz))) {
+		bsnprintf(msg_buf, msg_sz,
+			  "固件 DTB 的 rootfs/rootfs_data 声明不一致");
+		return -1;
+	}
+	/* 写入区不得与任何其他 DTS 分区重叠: 只允许写自动识别出的
+	 * kernel 槽与 UBI 区(单分区/拆分 rootfs+rootfs_data/老 OEM kernel2);
+	 * bootmeta/bbt/只读分区及其他分区一律不碰。 */
+	for (i = 0; i < dl->nparts; i++) {
+		const struct dtb_part *pt = &dl->parts[i];
+		int is_kern, is_ubi_part;
+
+		if (!pt->label || pt->sz == 0U)
+			continue;
+		is_kern = (dl->kern_label && pt->label == dl->kern_label);
+		if (dl->has_split)
+			is_ubi_part = (bw_strcmp(pt->label, "rootfs") == 0 ||
+				       bw_strcmp(pt->label, "rootfs_data") == 0);
+		else
+			is_ubi_part = (dl->ubi_label && pt->label == dl->ubi_label);
+		if (!is_kern &&
+		    range_overlap(dl->kern_off, dl->kern_sz, pt->off, pt->sz)) {
+			bsnprintf(msg_buf, msg_sz,
+				  "固件 DTB 的 kernel 区与分区 %s@0x%x 重叠，拒绝写入",
+				  pt->label, pt->off);
+			return -1;
+		}
+		if (!is_ubi_part &&
+		    range_overlap(dl->ubi_off, dl->ubi_sz, pt->off, pt->sz)) {
+			bsnprintf(msg_buf, msg_sz,
+				  "固件 DTB 的 UBI 区与分区 %s@0x%x 重叠（只写 kernel 槽与 "
+				  "UBI 目标分区），拒绝写入",
+				  pt->label, pt->off);
+			return -1;
+		}
+	}
+	return 0;
 }
 
 static int apply_dts_layout(const uint8_t *kern, size_t kern_len,
@@ -2471,56 +2701,53 @@ static int apply_dts_layout(const uint8_t *kern, size_t kern_len,
 			    char *msg_buf, size_t msg_sz)
 {
 	const uint8_t *dtb = NULL;
-	uint32_t dtb_len = 0, ko = 0, ks = 0, uo = 0, us = 0;
-	uint32_t flash_bytes = NAND_TOTAL_BLOCKS * NAND_BLOCK_SIZE;
+	uint32_t dtb_len = 0;
+	struct dtb_layout dl;
+	uint32_t rootfs_nr = 0U;
 
 	(void)ubi;		/* dry-run 解析: 镜像参数仅供调用方使用 */
 	(void)ubi_len;
 
-	if (fit_find_dtb(kern, kern_len, &dtb, &dtb_len) != 0)
-		return 1;
-	if (dtb_flash_layout(dtb, dtb_len, &ko, &ks, &uo, &us) != 0) {
-		bprintf("[BootWeb] firmware DTB has no fixed-partitions, "
-			"using current layout\n");
-		return 1;
-	}
-
-	/* 红线与健全性: 任何写入目标不得进入 mtd1 (U-Boot 区) */
-	if ((ko % NAND_BLOCK_SIZE) != 0U || (uo % NAND_BLOCK_SIZE) != 0U ||
-	    (ks % NAND_BLOCK_SIZE) != 0U || (us % NAND_BLOCK_SIZE) != 0U ||
-	    ko < FLASH_WRITE_FLOOR_OFF ||
-	    uo < FLASH_WRITE_FLOOR_OFF ||
-	    ks == 0U || us == 0U ||
-	    ko > flash_bytes - NAND_BLOCK_SIZE ||
-	    uo > flash_bytes - NAND_BLOCK_SIZE ||
-	    ks > flash_bytes - ko || us > flash_bytes - uo) {
+	if (fit_find_dtb(kern, kern_len, &dtb, &dtb_len) != 0) {
 		bsnprintf(msg_buf, msg_sz,
-			  "固件 DTB 声明的分区布局越界或进入 U-Boot 区（kernel@0x%x+%u, ubi@0x%x+%u）；"
-			  "红线：0x%08x 之前（mtd1 U-Boot 区）永不写入",
-			  ko, ks, uo, us,
-			  (unsigned)FLASH_WRITE_FLOOR_OFF);
+			  "固件内核 FIT 中未找到 DTB，无法识别分区布局，拒绝写入");
 		return -1;
 	}
-	if (ks < kern_len || us < ubi_len || ko + ks > uo) {
+	if (dtb_flash_layout(dtb, dtb_len, &dl) != 0) {
 		bsnprintf(msg_buf, msg_sz,
-			  "固件内容与 DTB 分区表不匹配：内核 %u 字节需 ≤ kernel 分区 %u 字节，"
-			  "UBI %u 字节需 ≤ ubi 分区 %u 字节，且两分区不得重叠",
-			  (unsigned)kern_len, ks, (unsigned)ubi_len, us);
+			  "固件 DTB 中未找到可识别的 fixed-partitions 分区表"
+			  "（需 kernel 槽与 rootfs/rootfs_data/ubi 目标），拒绝写入");
 		return -1;
 	}
-	if (uo < (NAND_TOTAL_BLOCKS - UBI_PART_MAX_BLKS) * NAND_BLOCK_SIZE) {
+	if (dtb_layout_validate(&dl, msg_buf, msg_sz) != 0)
+		return -1;
+	if (dl.kern_sz < kern_len || dl.ubi_sz < ubi_len) {
 		bsnprintf(msg_buf, msg_sz,
-			  "固件 DTB 声明的 UBI 分区起点 0x%x 过早：UBI 区超过引擎上限 %u 块（内核区需至少 %u 块）",
-			  uo, UBI_PART_MAX_BLKS,
-			  (unsigned)(uo / NAND_BLOCK_SIZE - KERNEL1_START_BLK));
+			  "固件内容与 DTB 分区表不匹配：内核 %u 字节需 ≤ %s 分区 %u 字节，"
+			  "UBI %u 字节需 ≤ %s 写区 %u 字节",
+			  (unsigned)kern_len, dl.kern_label ? dl.kern_label : "kernel",
+			  dl.kern_sz,
+			  (unsigned)ubi_len, dl.ubi_label ? dl.ubi_label : "UBI",
+			  dl.ubi_sz);
 		return -1;
 	}
-
-	bw_layout_set(ko / NAND_BLOCK_SIZE, uo / NAND_BLOCK_SIZE);
+	rootfs_nr = dl.has_split ? (dl.rootfs_sz / NAND_BLOCK_SIZE) : 0U;
+	bprintf("[BootWeb] DTB layout: kern=%s@%u+%u blk, ubi=%s@%u+%u blk\n",
+		dl.kern_label ? dl.kern_label : "kernel",
+		(unsigned)(dl.kern_off / NAND_BLOCK_SIZE),
+		(unsigned)(dl.kern_sz / NAND_BLOCK_SIZE),
+		dl.ubi_label ? dl.ubi_label : "UBI",
+		(unsigned)(dl.ubi_off / NAND_BLOCK_SIZE),
+		(unsigned)(dl.ubi_sz / NAND_BLOCK_SIZE));
+	bw_layout_set(dl.kern_off / NAND_BLOCK_SIZE,
+		      dl.kern_sz / NAND_BLOCK_SIZE,
+		      dl.ubi_off / NAND_BLOCK_SIZE,
+		      dl.ubi_sz / NAND_BLOCK_SIZE,
+		      rootfs_nr);
 	return 0;
 }
 
-/* 轻量探测: 内核区起点页 0 是否为合法 FIT 头。委托引导开机路径用,
+/* 轻量探测: 内核区起点页 0 是否为合法 FIT 头。自定义 o 链开机路径用,
  * 只读一页 —— FDT 魔数 + totalsize 合理即认为 kernel1 裸 FIT 在位。 */
 int kernel1_fit_header_ok(void)
 {
@@ -2590,43 +2817,92 @@ static int flash_kernel1_plus_ubi(const uint8_t *img, size_t img_len,
 	return 0;
 }
 
-/* DTB 声明布局 dry-run: 只解析与红线校验, 不应用 (应用在写入时
- * apply_dts_layout 做)。0=有合法声明 -1=声明违规 1=无声明走当前布局 */
+/* 将运行时布局镜像进 fw_probe (无 DTB 声明/预览时显示当前板级或已应用布局). */
+static void probe_copy_label(char *dst, size_t dst_sz, const char *src)
+{
+	size_t i = 0;
+
+	if (!dst || dst_sz == 0U)
+		return;
+	if (src) {
+		while (src[i] != '\0' && i + 1 < dst_sz) {
+			dst[i] = src[i];
+			i++;
+		}
+	}
+	dst[i] = '\0';
+}
+
+static void probe_fill_layout(struct fw_probe *pr)
+{
+	pr->kern_start_blk = g_kern_start_blk;
+	pr->kern_blks = g_kern_nr_blks;
+	pr->ubi_start_blk = g_ubi_start_blk;
+	pr->ubi_blks = g_ubi_nr_blks;
+	pr->rootfs_start_blk = g_rootfs_start_blk;
+	pr->rootfs_blks = g_rootfs_nr_blks;
+	pr->rdata_start_blk = g_rdata_start_blk;
+	pr->rdata_blks = g_rdata_nr_blks;
+	pr->kern_part_mb = (uint32_t)((uint64_t)g_kern_nr_blks * NAND_BLOCK_SIZE / 1024U / 1024U);
+	pr->ubi_part_mb = (uint32_t)((uint64_t)g_ubi_nr_blks * NAND_BLOCK_SIZE / 1024U / 1024U);
+	pr->rootfs_part_mb = (uint32_t)((uint64_t)g_rootfs_nr_blks * NAND_BLOCK_SIZE / 1024U / 1024U);
+	pr->rdata_part_mb = (uint32_t)((uint64_t)g_rdata_nr_blks * NAND_BLOCK_SIZE / 1024U / 1024U);
+	probe_copy_label(pr->kern_label, sizeof(pr->kern_label), "kernel");
+	probe_copy_label(pr->ubi_label, sizeof(pr->ubi_label),
+			 g_rdata_nr_blks ? "rootfs+rootfs_data" : "UBI");
+}
+
+/* DTB 声明布局 dry-run: 只解析与严格校验, 不应用 (应用在写入时
+ * apply_dts_layout 做)。0=有合法声明 -1=声明违规/识别不了分区(拒绝)。
+ * 严格按包内 DTB fixed-partitions: 没有 DTB 或认不出 kernel/UBI 目标
+ * 分区一律拒绝, 不再退回运行时布局。 */
 static int probe_dts_layout(const uint8_t *kern, size_t kern_len,
-			    struct fw_probe *pr)
+			    struct fw_probe *pr, char *msg_buf, size_t msg_sz)
 {
 	const uint8_t *dtb = NULL;
-	uint32_t dtb_len = 0, ko = 0, ks = 0, uo = 0, us = 0;
-	uint32_t flash_bytes = NAND_TOTAL_BLOCKS * NAND_BLOCK_SIZE;
+	uint32_t dtb_len = 0;
+	struct dtb_layout dl;
 
-	if (fit_find_dtb(kern, kern_len, &dtb, &dtb_len) != 0)
-		return 1;
-	if (dtb_flash_layout(dtb, dtb_len, &ko, &ks, &uo, &us) != 0)
-		return 1;
-	/* 写入下限与 apply_dts_layout / hw.c 写保护保持一致: 只禁 mtd1 U-Boot
-	 * 段 (< FLASH_WRITE_FLOOR_OFF=0x300000), 其余分区按固件 DTB 声明可写。
-	 * 旧实现误用 KERNEL1_START_BLK(184=0x1700000) 作下限, 会拒绝 Syzygy
-	 * prod-single-104 布局(kernel@0xd00000,块104)等合法第三方分区表。 */
-	if ((ko % NAND_BLOCK_SIZE) != 0U || (uo % NAND_BLOCK_SIZE) != 0U ||
-	    (ks % NAND_BLOCK_SIZE) != 0U || (us % NAND_BLOCK_SIZE) != 0U ||
-	    ko < FLASH_WRITE_FLOOR_OFF ||
-	    uo < FLASH_WRITE_FLOOR_OFF ||
-	    ks == 0U || us == 0U ||
-	    ko > flash_bytes - NAND_BLOCK_SIZE ||
-	    uo > flash_bytes - NAND_BLOCK_SIZE ||
-	    ks > flash_bytes - ko || us > flash_bytes - uo)
+	if (fit_find_dtb(kern, kern_len, &dtb, &dtb_len) != 0) {
+		pr->dts = -1;
+		bsnprintf(msg_buf, msg_sz,
+			  "固件内核 FIT 中未找到 DTB，无法识别分区布局，拒绝写入");
 		return -1;
+	}
+	if (dtb_flash_layout(dtb, dtb_len, &dl) != 0) {
+		pr->dts = -1;
+		bsnprintf(msg_buf, msg_sz,
+			  "固件 DTB 中未找到可识别的 fixed-partitions 分区表"
+			  "（需 kernel 槽与 rootfs/rootfs_data/ubi 目标），拒绝写入");
+		return -1;
+	}
+	if (dtb_layout_validate(&dl, msg_buf, msg_sz) != 0) {
+		pr->dts = -1;
+		return -1;
+	}
 	pr->dts = 0;
-	pr->kern_start_blk = ko / NAND_BLOCK_SIZE;
-	pr->kern_blks = ks / NAND_BLOCK_SIZE;
-	pr->ubi_start_blk = uo / NAND_BLOCK_SIZE;
-	/* 显示落点按实际写入区: 内核区 = kernel 起点到 UBI 起点(含 bootmeta 空隙),
-	 * 统一 UBI 区 = UBI 起点到 flash 尾(涵盖 rootfs+rootfs_data+bbt)。
-	 * 与 apply_dts_layout -> bw_layout_set -> layout_apply 的 g_*_nr_blks 一致;
-	 * DTB 声明的单个 rootfs 分区大小另存 ubi_part_mb 供显示, 不再当作写入区。 */
-	pr->ubi_blks = (flash_bytes - uo) / NAND_BLOCK_SIZE;
-	pr->kern_part_mb = ks / 1024U / 1024U;
-	pr->ubi_part_mb = us / 1024U / 1024U;
+	probe_copy_label(pr->kern_label, sizeof(pr->kern_label),
+			 dl.kern_label ? dl.kern_label : "kernel");
+	probe_copy_label(pr->ubi_label, sizeof(pr->ubi_label),
+			 dl.ubi_label ? dl.ubi_label : "UBI");
+	pr->kern_start_blk = dl.kern_off / NAND_BLOCK_SIZE;
+	pr->kern_blks = dl.kern_sz / NAND_BLOCK_SIZE;
+	pr->ubi_start_blk = dl.ubi_off / NAND_BLOCK_SIZE;
+	pr->ubi_blks = dl.ubi_sz / NAND_BLOCK_SIZE;
+	pr->rootfs_start_blk = dl.ubi_off / NAND_BLOCK_SIZE;
+	if (dl.has_rdata) {
+		pr->rootfs_blks = dl.rootfs_sz / NAND_BLOCK_SIZE;
+		pr->rdata_start_blk = dl.rdata_off / NAND_BLOCK_SIZE;
+		pr->rdata_blks = dl.rdata_sz / NAND_BLOCK_SIZE;
+	} else {
+		pr->rootfs_blks = dl.ubi_sz / NAND_BLOCK_SIZE;
+		pr->rdata_start_blk = 0U;
+		pr->rdata_blks = 0U;
+	}
+	pr->kern_part_mb = dl.kern_sz / 1024U / 1024U;
+	pr->ubi_part_mb = dl.ubi_sz / 1024U / 1024U;
+	pr->rootfs_part_mb = (uint32_t)((uint64_t)pr->rootfs_blks * NAND_BLOCK_SIZE / 1024U / 1024U);
+	pr->rdata_part_mb = (uint32_t)((uint64_t)pr->rdata_blks * NAND_BLOCK_SIZE / 1024U / 1024U);
 	return 0;
 }
 
@@ -2639,14 +2915,13 @@ int fw_probe_image(const uint8_t *img, size_t img_len,
 	bw_memset(pr, 0, sizeof(*pr));
 	pr->kind = FWPROBE_UBI;
 	pr->dts = 1;
-	pr->kern_start_blk = g_kern_start_blk;
-	pr->kern_blks = g_kern_nr_blks;
-	pr->ubi_start_blk = g_ubi_start_blk;
-	pr->ubi_blks = g_ubi_nr_blks;
+	probe_fill_layout(pr);
 
 	if (img_len >= 512 && be32_r(img) == UBI_EC_MAGIC) {
-		pr->ubi_mb = (uint32_t)(img_len / 1024U / 1024U);
-		return 0;
+		bsnprintf(msg_buf, msg_sz,
+			  "纯 UBI 镜像不含内核 FIT/DTB，无法识别分区布局，拒绝写入"
+			  "（请上传含 FIT 内核的 sysupgrade.tar 或 kernel+UBI 组合包）");
+		return -1;
 	}
 	if (img_len >= 1024 && bw_memcmp(img + 257, "ustar", 5) == 0) {
 		struct sysupgrade_parts pt;
@@ -2659,23 +2934,27 @@ int fw_probe_image(const uint8_t *img, size_t img_len,
 			pr->has_kernel_part = 1;
 			pr->kern_mb = (uint32_t)(pt.kern_len / 1024U / 1024U);
 			pr->ubi_mb = (uint32_t)(pt.ubi_len / 1024U / 1024U);
-			rc = probe_dts_layout(pt.kern, pt.kern_len, pr);
-			if (rc < 0) {
-				bsnprintf(msg_buf, msg_sz,
-					  "固件 DTB 声明的分区布局违规（越界或进入 mtd1 U-Boot 区），拒绝刷写");
+			rc = probe_dts_layout(pt.kern, pt.kern_len, pr,
+					      msg_buf, msg_sz);
+			if (rc != 0)
 				return -1;
-			}
 			return 0;
 		}
 		if (pt.kern && pt.root_squash) {
-			/* FIT 内核 + SquashFS: 写入时合成 UBI 卷, 内核进 UBI 无独立分区 */
+			/* FIT 内核 + SquashFS: 写入时合成 UBI 卷, 内核进 UBI */
 			pr->kern_mb = (uint32_t)(pt.kern_len / 1024U / 1024U);
 			pr->ubi_mb = (uint32_t)(pt.squash_len / 1024U / 1024U);
+			rc = probe_dts_layout(pt.kern, pt.kern_len, pr,
+					      msg_buf, msg_sz);
+			if (rc != 0)
+				return -1;
 			return 0;
 		}
 		if (!pt.kern && pt.root_ubi) {
-			pr->ubi_mb = (uint32_t)(pt.ubi_len / 1024U / 1024U);
-			return 0;
+			bsnprintf(msg_buf, msg_sz,
+				  "固件包只有 UBI 镜像、没有 FIT 内核与 DTB，无法识别分区布局，拒绝写入"
+				  "（需要 FIT 内核 + UBI 镜像或 FIT 内核 + SquashFS）");
+			return -1;
 		}
 		if (pt.root_squash && !pt.kern) {
 			bsnprintf(msg_buf, msg_sz,
@@ -2710,12 +2989,9 @@ int fw_probe_image(const uint8_t *img, size_t img_len,
 		pr->has_kernel_part = 1;
 		pr->kern_mb = kern_len / 1024U / 1024U;
 		pr->ubi_mb = (uint32_t)((img_len - (size_t)ubi_off) / 1024U / 1024U);
-		rc = probe_dts_layout(img, kern_len, pr);
-		if (rc < 0) {
-			bsnprintf(msg_buf, msg_sz,
-				  "固件 DTB 声明的分区布局违规（越界或进入 mtd1 U-Boot 区），拒绝刷写");
+		rc = probe_dts_layout(img, kern_len, pr, msg_buf, msg_sz);
+		if (rc != 0)
 			return -1;
-		}
 		return 0;
 	}
 	if (img_len >= 4096 && be32_r(img) == 0x27051956U) {
@@ -2724,7 +3000,7 @@ int fw_probe_image(const uint8_t *img, size_t img_len,
 		return -1;
 	}
 	bsnprintf(msg_buf, msg_sz,
-		  "不支持的固件格式：可识别 factory-ubi.bin（UBI#）、sysupgrade.tar、kernel+UBI 组合包（FIT + UBI#）");
+		  "不支持的固件格式：需要含 FIT 内核（包内 DTB 声明分区表）的 sysupgrade.tar 或 kernel+UBI 组合包（FIT 在前、UBI# 紧跟）；识别不了分区布局的一律拒绝");
 	return -1;
 }
 
@@ -2741,7 +3017,10 @@ static int mtd8_flash_image_inner(const uint8_t *img, size_t img_len, int reuse,
 	}
 
 	if (img_len >= 512 && be32_r(img) == UBI_EC_MAGIC) {
-		return flash_raw_ubi_to_part(img, img_len, msg_buf, msg_sz);
+		bsnprintf(msg_buf, msg_sz,
+			  "纯 UBI 镜像不含内核 FIT/DTB，无法识别分区布局，拒绝写入"
+			  "（请上传含 FIT 内核的 sysupgrade.tar 或 kernel+UBI 组合包）");
+		return -1;
 	}
 	if (img_len >= 1024 && bw_memcmp(img + 257, "ustar", 5) == 0) {
 		struct sysupgrade_parts pt;
@@ -2767,6 +3046,11 @@ static int mtd8_flash_image_inner(const uint8_t *img, size_t img_len, int reuse,
 					       msg_buf, msg_sz);
 			if (dts < 0)
 				return -1;
+		} else {
+			bsnprintf(msg_buf, msg_sz,
+				  "sysupgrade 包内没有 FIT 内核，无法按包内 DTB 识别分区布局，拒绝写入"
+				  "（需要 FIT 内核 + SquashFS 或 FIT 内核 + UBI 镜像）");
+			return -1;
 		}
 		if (pt.kern && (pt.kern_len < 64 ||
 				pt.kern_len > FIT_MAX_SIZE ||
@@ -2803,15 +3087,15 @@ static int mtd8_flash_image_inner(const uint8_t *img, size_t img_len, int reuse,
 					/* 与全量刷写相同的成功簿记 */
 					{
 						struct zxbw_state st;
-						int was_deleg;
+						int was_ochain;
 
 						zxbw_load_state(&st);
 						st.mode = ZXBW_MODE_OWRT;
-						was_deleg =
-							(st.reserved0 & ZXBW_DELEGATE_MASK) ? 1 : 0;
+						was_ochain =
+							(st.reserved0 & ZXBW_OCHAIN_MASK) ? 1 : 0;
 						st.reserved0 |= ZXBW_FLAG_UBI_REBUILT;
 						zxbw_save_state(&st);
-						if (was_deleg)
+						if (was_ochain)
 							uboot_env_apply_boot_mode(0);
 					}
 					ubi_invalidate_cache();
@@ -2862,22 +3146,8 @@ static int mtd8_flash_image_inner(const uint8_t *img, size_t img_len, int reuse,
 				  dts == 0 ? "（按固件 DTB 声明）" : "");
 			return 0;
 		}
-		if (!pt.kern && pt.root_ubi) {
-			rc = flash_raw_ubi_to_part(pt.root_ubi, pt.ubi_len,
-						   msg_buf, msg_sz);
-			if (rc == 0)
-				bsnprintf(msg_buf, msg_sz,
-					  "UBI 镜像 %u MiB 写入统一区完成",
-					  (unsigned)(pt.ubi_len / 1024U / 1024U));
-			return rc;
-		}
-		if (pt.root_squash && !pt.kern) {
-			bsnprintf(msg_buf, msg_sz,
-				  "固件包只有 SquashFS rootfs、没有内核，无法刷写（需要 FIT 内核 + rootfs）");
-			return -1;
-		}
 		bsnprintf(msg_buf, msg_sz,
-			  "sysupgrade 包内未识别出可用内容：需要 FIT 内核 + SquashFS rootfs，或 FIT 内核 + UBI 镜像，或单独 UBI 镜像");
+			  "sysupgrade 包内未识别出可用内容：需要 FIT 内核 + SquashFS rootfs，或 FIT 内核 + UBI 镜像（按包内 DTB 识别分区布局）");
 		return -1;
 	}
 	if (img_len >= 4096 && be32_r(img) == FDT_MAGIC) {
@@ -2930,7 +3200,7 @@ static int mtd8_flash_image_inner(const uint8_t *img, size_t img_len, int reuse,
 		return -1;
 	}
 	bsnprintf(msg_buf, msg_sz,
-		  "不支持的固件格式：可识别 factory-ubi.bin（UBI#）、sysupgrade.tar、kernel+UBI 组合包（FIT + UBI#）");
+		  "不支持的固件格式：需要含 FIT 内核（包内 DTB 声明分区表）的 sysupgrade.tar 或 kernel+UBI 组合包（FIT 在前、UBI# 紧跟）；识别不了分区布局的一律拒绝");
 	return -1;
 }
 
@@ -2950,14 +3220,12 @@ int mtd8_flash_image(const uint8_t *img, size_t img_len, int reuse,
 	if (rc != 0)
 		return rc;
 
-	if (has_kpart)
-		zxbw_record_kernel_recipe(ZXBW_KREAD_RAW_FIT,
-			(uint32_t)(g_kern_start_blk * NAND_BLOCK_SIZE),
-			(uint32_t)(g_kern_nr_blks * NAND_BLOCK_SIZE));
-	else
-		zxbw_record_kernel_recipe(ZXBW_KREAD_UBI_VOL,
-			(uint32_t)(g_ubi_start_blk * NAND_BLOCK_SIZE),
-			(uint32_t)(g_ubi_nr_blks * NAND_BLOCK_SIZE));
+	/* kstart/klen 始终记录 kernel 分区几何 (严格分区大小, 不含 bootmeta);
+	 * ustart/ulen/rsize 由 record 函数从当前布局另行写入 env. */
+	zxbw_record_kernel_recipe(has_kpart ? ZXBW_KREAD_RAW_FIT
+					    : ZXBW_KREAD_UBI_VOL,
+		(uint32_t)(g_kern_start_blk * NAND_BLOCK_SIZE),
+		(uint32_t)(g_kern_nr_blks * NAND_BLOCK_SIZE));
 	return 0;
 }
 
@@ -3118,10 +3386,6 @@ int bootweb_self_update(const uint8_t *img, size_t img_len, char *msg_buf, size_
 
 static uint8_t s_env_buf[NAND_BLOCK_SIZE];
 static uint8_t s_env_new[NAND_BLOCK_SIZE];
-
-static const char BOOTWEB_BOOTCMD_KV[] =
-	"bootcmd=mw.l 0x88000000 0; nand read 0x8e000000 0x1100000 0x40000; "
-	"bootm 0x8e000000; setenv bootargs; bootm 0x88000000; run bootcmd_orig";
 
 static const char *get_oem_bootcmd_fallback(void)
 {
@@ -3383,7 +3647,10 @@ int zxbw_env_clear_recipe(void)
 
 		if ((kl == 6 && bw_memcmp(kv, "kstart", 6) == 0) ||
 		    (kl == 4 && bw_memcmp(kv, "klen", 4) == 0) ||
-		    (kl == 5 && bw_memcmp(kv, "kmode", 5) == 0)) {
+		    (kl == 5 && bw_memcmp(kv, "kmode", 5) == 0) ||
+		    (kl == 6 && bw_memcmp(kv, "ustart", 6) == 0) ||
+		    (kl == 4 && bw_memcmp(kv, "ulen", 4) == 0) ||
+		    (kl == 5 && bw_memcmp(kv, "rsize", 5) == 0)) {
 			removed = 1;
 			continue;
 		}
@@ -3692,7 +3959,8 @@ int syzygy_restore_boot(const uint8_t *img, uint32_t img_len,
 {
 	static uint8_t slot_buf[SYZYGY_SLOT_BYTES];
 	static const char *const drop_keys[] = {
-		"o", "kstart", "klen", "kmode", "zmode", "zflags",
+		"o", "kstart", "klen", "kmode", "ustart", "ulen", "rsize",
+		"zmode", "zflags",
 	};
 	uint32_t ent_off[ENV_MAX_ENTRIES], ent_len[ENV_MAX_ENTRIES];
 	uint32_t d;
@@ -4036,147 +4304,59 @@ static const char *maybe_normalize_g7615_orig(const char *orig_val, uint32_t ori
 	return scratch;
 }
 
-/* In the bootzpon scheme bootcmd stays at its OEM value and do_settings() is
- * never reached before `run o`. The live chain is env `o`, written by
- * zx_bootweb_ctl at install and refreshed by zxbw_record_kernel_recipe() after
- * each flash. No bootcmd/bootcmd_orig/sv rewriting is needed here. Kept as a
- * no-op (0 = "already in order") for API compatibility. */
-static int env_ensure_order_kv(const char *bcmd_kv, uint32_t bcmd_kv_len)
+/* 只读检查: env `o` 是否等于自定义 o 链模板 (preload=1 预读内核分区,
+ * preload=0 不预读)。U-Boot 本次开机已读走旧 env, 刚写入的 o 链下次开机
+ * 才生效 —— 自定义 o 链位开着但此函数返回 0 时(刚写入未生效/写入失败/
+ * 被外部改回), 开机不得直接交回, 须由 BootWeb 本次自己读内核后再交回。 */
+int uboot_env_ochain_ok(int preload)
 {
-	(void)bcmd_kv;
-	(void)bcmd_kv_len;
-	return 0;
+	static char cur[ZXBW_ENV_VALUE_MAX];
+	char expect[320];
+
+	if (build_ochain(expect, sizeof(expect), preload) != 0)
+		return 0;
+	if (zxbw_env_get("o", cur, sizeof(cur)) != 0)
+		return 0;
+	return (bw_strcmp(cur, expect) == 0) ? 1 : 0;
 }
 
-/* 委托式 bootcmd: bootweb 仍在最前面运行。整区读内核放在启动 bootweb
- * **之前** —— U-Boot 先把内核分区固定长度整区读入 0x88000000(bootm 按
- * FIT 头 totalsize 解析, 换内核/重刷后每次开机都重新读取, 免改 env),
- * 再启动 bootweb; bootweb 交回后直接 bootm 0x88000000。若放在 bootweb
- * 之后, 刷写后读取方式变化时(bootweb 按新固件从别处读入内核), 交回后
- * 的无条件 nand read 会把 bootweb 读好的内容覆盖掉。读入/bootm 失败
- * 仍落 run bootcmd_orig 兜底。 */
-static int build_delegate_bootcmd(char *buf, size_t sz)
-{
-	static const char BW_READ[] =
-		"nand read 0x8e000000 0x1100000 0x40000; ";
-
-	if (bsnprintf(buf, sz,
-		      "bootcmd=mw.l 0x88000000 0; "
-		      "nand read 0x88000000 0x%08x 0x%08x; %s"
-		      "bootm 0x8e000000; setenv bootargs; "
-		      "bootm 0x88000000; run bootcmd_orig",
-		      (unsigned)(g_kern_start_blk * NAND_BLOCK_SIZE),
-		      (unsigned)((uint32_t)g_kern_nr_blks * NAND_BLOCK_SIZE),
-		      BW_READ) < 0)
-		return -1;
-	return 0;
-}
-
-/* 每次开机/self-update 的 env 校验: 按委托位选择期望形态的 bootcmd。
- * 委托位开着但 env 被外部改回标准形态时, 会按当前布局重建委托式并写回。 */
-int uboot_env_ensure_order(void)
-{
-	char kv[288];
-
-	if (bw_bootdelegate_get() && build_delegate_bootcmd(kv, sizeof(kv)) == 0)
-		return env_ensure_order_kv(kv, (uint32_t)bw_strlen(kv));
-	return env_ensure_order_kv(BOOTWEB_BOOTCMD_KV,
-				   (uint32_t)(sizeof(BOOTWEB_BOOTCMD_KV) - 1U));
-}
-
-/* 只读检查: env 里的 bootcmd 是否已经是委托链(bootm 0x88000000 前含
- * 内核分区整区 nand read)。U-Boot 本次开机已把 env 读进 RAM, bootweb
- * 此刻补写 env 只对下次开机生效 —— 委托位开着而这里返回 0 时(委托链
- * 刚写入未生效/env 写入失败/被外部改回), 开机链不得交回, 须由 bootweb
- * 本次自己整区读内核引导, 否则已安装系统启动不正常。 */
-int uboot_env_delegate_chain_ok(void)
-{
-	char kv[288];
-	uint32_t env_blk, p, off, stored_crc, calc_crc;
-	uint32_t ent_off[128], ent_len[128];
-	uint32_t kv_len;
-	int n = 0, bootcmd_idx = -1;
-
-	if (build_delegate_bootcmd(kv, sizeof(kv)) != 0)
-		return 0;
-	kv_len = (uint32_t)bw_strlen(kv);
-
-	for (env_blk = MTD1_ENV_START_BLK;
-	     env_blk < MTD1_ENV_START_BLK + MTD1_ENV_NR_BLKS; env_blk++) {
-		if (!nand_block_is_bad(env_blk))
-			break;
-	}
-	if (env_blk >= MTD1_ENV_START_BLK + MTD1_ENV_NR_BLKS)
-		return 0;
-
-	for (p = 0; p < NAND_PAGES_PER_BLK; p++) {
-		if (nand_read_page(env_blk, p, s_env_buf + p * NAND_PAGE_SIZE) != 0)
-			return 0;
-	}
-	stored_crc = le32_r(s_env_buf);
-	calc_crc = crc32_ieee(s_env_buf + 4, NAND_BLOCK_SIZE - 4U);
-	if (stored_crc != calc_crc)
-		return 0;
-
-	off = 4;
-	while (off < NAND_BLOCK_SIZE && s_env_buf[off] != 0U &&
-	       s_env_buf[off] != 0xffU && n < 128) {
-		uint32_t end = off;
-		while (end < NAND_BLOCK_SIZE && s_env_buf[end] != 0U)
-			end++;
-		if (end >= NAND_BLOCK_SIZE)
-			return 0;
-		ent_off[n] = off;
-		ent_len[n] = end - off;
-		if (ent_len[n] >= 8U &&
-		    bw_strncmp((const char *)&s_env_buf[off], "bootcmd=", 8) == 0)
-			bootcmd_idx = n;
-		n++;
-		off = end + 1U;
-	}
-
-	if (bootcmd_idx < 0)
-		return 0;
-	return (ent_len[bootcmd_idx] == kv_len &&
-		bw_memcmp(&s_env_buf[ent_off[bootcmd_idx]], kv, kv_len) == 0) ? 1 : 0;
-}
-
-/* 设置引导方式(持久化 zxbw bit3 + 同步 env bootcmd 形态)。
- * delegate=1: env 切为委托式(启动 bootweb 前整区读内核);
- * delegate=0: env 切回标准 bootweb 内存引导链。
- * 刷 UBI 固件/重建 UBI 成功后调 0 —— UBI 成为主引导源, 委托自动关闭。 */
-int uboot_env_apply_boot_mode(int delegate)
+/* 设置引导方式(持久化 reserved0 bit3 + 同步 env `o` 自定义引导链)。
+ * ochain=1: 自定义 o 链引导 —— env o 启动 BootWeb 前 `nand read 0x88000000
+ *           $(kstart) $(klen)` 整区预读内核分区, 末尾 bootm 0x88000000;
+ * ochain=0: BootWeb 读内存引导 —— o 链只启动 BootWeb, 内核由 BootWeb 从
+ *           UBI 卷/内核分区读入 0x88000000 后交回。
+ * bootcmd 始终不动(保持原厂值)。刷 UBI 固件/重建 UBI 成功后调 0。 */
+int uboot_env_apply_boot_mode(int ochain)
 {
 	struct zxbw_state st;
-	char kv[288];
+	char o_val[320];
+	char emsg[128];
 	int rc;
+
+	if (build_ochain(o_val, sizeof(o_val), ochain ? 1 : 0) != 0)
+		return -1;
 
 	if (zxbw_load_state(&st) == 0) {
 		uint8_t old = st.reserved0;
-		if (delegate)
-			st.reserved0 |= ZXBW_DELEGATE_MASK;
+		if (ochain)
+			st.reserved0 |= ZXBW_OCHAIN_MASK;
 		else
-			st.reserved0 &= (uint8_t)~ZXBW_DELEGATE_MASK;
+			st.reserved0 &= (uint8_t)~ZXBW_OCHAIN_MASK;
 		if (st.reserved0 != old)
 			zxbw_save_state(&st);
 	}
 
-	if (delegate) {
-		if (build_delegate_bootcmd(kv, sizeof(kv)) != 0)
-			return -1;
-		rc = env_ensure_order_kv(kv, (uint32_t)bw_strlen(kv));
-	} else {
-		rc = env_ensure_order_kv(BOOTWEB_BOOTCMD_KV,
-					 (uint32_t)(sizeof(BOOTWEB_BOOTCMD_KV) - 1U));
-	}
-	if (rc < 0)
+	emsg[0] = '\0';
+	rc = zxbw_env_set("o", o_val, emsg, sizeof(emsg));
+	if (rc != 0) {
+		bprintf("[BootWeb] boot mode: env o write failed: %s\n", emsg);
 		return -1;
+	}
 
 	ubi_invalidate_cache();
-	bprintf("[BootWeb] boot mode: %s%s\n",
-		delegate ? "delegate (bootcmd nand-reads kernel part before bootm)"
-			 : "bootweb ram-load",
-		rc > 0 ? " (env updated)" : "");
+	bprintf("[BootWeb] boot mode: %s (env o updated)\n",
+		ochain ? "custom o chain (preload kernel partition before bootweb)"
+		       : "bootweb ram-load");
 	return 0;
 }
 
@@ -4424,6 +4604,9 @@ static int uboot_env_restore_oem(char *msg_buf, size_t msg_sz)
 		    (len >= 7U && bw_strncmp(kv, "kstart=", 7) == 0) ||
 		    (len >= 5U && bw_strncmp(kv, "klen=", 5) == 0) ||
 		    (len >= 6U && bw_strncmp(kv, "kmode=", 6) == 0) ||
+		    (len >= 7U && bw_strncmp(kv, "ustart=", 7) == 0) ||
+		    (len >= 5U && bw_strncmp(kv, "ulen=", 5) == 0) ||
+		    (len >= 6U && bw_strncmp(kv, "rsize=", 6) == 0) ||
 		    (len >= 6U && bw_strncmp(kv, "zmode=", 6) == 0) ||
 		    (len >= 7U && bw_strncmp(kv, "zflags=", 7) == 0) ||
 		    (len >= 3U && bw_strncmp(kv, "sv=", 3) == 0) ||
@@ -4656,7 +4839,7 @@ int mtd_restore_partition(uint32_t mtd_idx, const uint8_t *img, size_t img_len,
 }
 
 /* 恢复引导为「安装 BootWeb 时的原厂引导」——用于「分区刷写」把原厂分区
- * (mtd7 kernel1 / mtd8 等) 刷回后, 把之前刷 OpenWrt 时补全的委托 o 链复位。
+ * (mtd7 kernel1 / mtd8 等) 刷回后, 把之前刷 OpenWrt 时补全的自定义 o 链复位。
  *
  * 只把 env `o` 写回安装时初始值 (bootweb-only, 不读/不 bootm 内核):
  *   nand read 0x8e000000 0x1c0000 0x40000; bootm 0x8e000000

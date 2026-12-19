@@ -11,9 +11,11 @@ endif
 OBJCOPY := $(CROSS_COMPILE)objcopy
 LINUX_CC ?= $(CC)
 
+# 单一通用镜像: 不按机型固化分区布局, 写入时按固件包 DTB 自动识别
 CFLAGS := -Os -ffreestanding -fno-builtin -fno-stack-protector -fno-pic \
-	-mstrict-align -mgeneral-regs-only -ffixed-x18 -Wall -Wextra -Werror
-LD_BASE := -nostdlib -static -Wl,--no-warn-rwx-segments
+	-mstrict-align -mgeneral-regs-only -ffixed-x18 -Wall -Wextra -Werror \
+	-fno-asynchronous-unwind-tables -fno-unwind-tables
+LD_BASE := -nostdlib -static -Wl,--no-warn-rwx-segments -Wl,--build-id=none
 
 SRCS_C := hw.c ubi_flash.c eth_httpd.c main.c
 OBJS := start.o $(SRCS_C:.c=.o)

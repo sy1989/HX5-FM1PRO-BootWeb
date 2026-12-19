@@ -56,9 +56,10 @@ int bootweb_main(int argc, char *const argv[])
 		}
 
 	/* 解析写入布局 (持久锁 → flash 探测 → OEM 默认)，引导链与刷写引擎都依赖它。
-	 * env 的 bootcmd 不在开机时对账: 刷写/切换引导方式/自升级/启动已安装
-	 * 系统这些「改变状态的操作」各自负责写入; 开机只做只读校验
-	 * (uboot_env_delegate_chain_ok), env 未生效时由读内存兜底保证本次能启动。 */
+	 * bootcmd 全程保持原厂值, 引导链只在 env `o` (自定义 o 链):
+	 * 刷写/切换引导方式/自升级/启动已安装系统这些「改变状态的操作」各自
+	 * 负责同步 env; 开机只做只读校验 (uboot_env_ochain_ok), env 未生效时
+	 * 由 BootWeb 读内存兜底保证本次能启动。 */
 	bw_layout_init();
 
 	if (syzygy_wps) {
@@ -201,10 +202,10 @@ handover:
 		}
 	}
 
-	/* 委托链在启动 bootweb **之前**已把 kernel1 整区 nand read 到
-	 * FIT_LOAD_ADDR(每次开机重新读, 刷写后的新内核自然被读到):
-	 * RAM 里已是有效 FIT 时保留(交回后 bootm 直接用), 无预读
-	 * (标准链/旧版委托链启动)时清零, 由 bootweb 自己读。 */
+	/* 自定义 o 链(预读形态)在启动 bootweb **之前**已把 kernel1 整区
+	 * nand read 到 FIT_LOAD_ADDR(每次开机重新读, 刷写后的新内核自然
+	 * 被读到): RAM 里已是有效 FIT 时保留(交回后 bootm 直接用), 无预读
+	 * 时清零, 由 bootweb 自己读。 */
 	if (from_web || mmio_r32(FIT_LOAD_ADDR) != FDT_MAGIC) {
 		/* 恢复台退出(可能刚刷写过)一律重新加载当前内核, 避免用旧 RAM
 		 * 内容; 正常路径非 FIT 时清零后由下面重新读取。 */
@@ -213,18 +214,16 @@ handover:
 	}
 
 	if (!from_web && st.mode == ZXBW_MODE_OEM_ONCE) {
-		/* 「启动已安装系统」+ 委托模式: env 委托链若还没生效(刚写入
-		 * 未生效/env 写入失败), 本次开机 U-Boot 的 bootcmd 形态未知:
-		 * 旧委托链已在 bootweb 前整区预读过 kernel1(RAM 已是有效
-		 * FIT, 直接交回即可); 其他形态没有预读, bootweb 先把
-		 * kernel1 已装内核读入 FIT_LOAD_ADDR (0x88000000) 再交回,
-		 * bootm 正好接到它。 */
-		if (bw_bootdelegate_get() && kernel1_fit_header_ok() &&
-		    !uboot_env_delegate_chain_ok() &&
+		/* zmode=oem 一次性标志: 本次交回 U-Boot 走原厂引导。
+		 * 若当前开启自定义 o 链引导(env o 末尾仍有 `setenv bootargs;
+		 * bootm 0x88000000`) 且本次开机 o 链预读的 RAM 为空(env 刚写入
+		 * 未生效/写入失败), BootWeb 先把 kernel1 裸 FIT 读入 0x88000000
+		 * 再交回, 保证 bootm 有内核可接; 读不到就清空交回原厂。 */
+		if (bw_bootochain_get() && kernel1_fit_header_ok() &&
 		    mmio_r32(FIT_LOAD_ADDR) != FDT_MAGIC) {
 			uint32_t fit_sz = 0;
 			if (kernel1_load_fit_to_ram(FIT_LOAD_ADDR, &fit_sz) == 0) {
-				bprintf("[BootWeb] delegate env 未生效 -> bootweb 先读内核 %u 字节交回\n",
+				bprintf("[BootWeb] custom o-chain: bootweb preloaded kernel %u bytes before handover\n",
 					fit_sz);
 			} else {
 				mmio_w32(FIT_LOAD_ADDR, 0U);
@@ -242,38 +241,20 @@ handover:
 		uint64_t t_start = get_time_ms();
 		int tp;
 
-		/* 委托引导: 委托位 + kernel1 裸 FIT 在位 + env 确实已是委托链
-		 * (启动 bootweb 前含整区 nand read) 三者齐备才交回。内核已由
-		 * U-Boot 本次开机预读到 RAM(重刷后的新内核随重启重新读取),
-		 * bootweb 不读不碰, 交回后 bootm 直接用它。U-Boot 本次开机
-		 * 已把 env 读进 RAM —— 委托链刚写入还没生效(env 写入失败/
-		 * 被外部改回/首次设置)时, 本次 bootcmd 形态未知: bootweb
-		 * 自己整区读内核到 0x88000000 再交回 —— 新委托链交回后只
-		 * bootm 不再二次 nand read, 旧标准链也不依赖预读, 都能正确
-		 * 引导。env 的补写由刷写等操作完成, 下次开机起才纯委托。 */
-		if (!from_web && bw_bootdelegate_get() && kernel1_fit_header_ok() &&
-		    uboot_env_delegate_chain_ok()) {
-			int ok;
-
-			if (mmio_r32(FIT_LOAD_ADDR) == FDT_MAGIC) {
-				bprintf("[BootWeb] delegate: kernel1 pre-read in RAM -> hand over to bootcmd\n");
-				ok = 1;
-			} else if (kernel1_load_fit_to_ram(FIT_LOAD_ADDR,
-							   &fit_sz) == 0) {
-				bprintf("[BootWeb] delegate: pre-read missing -> bootweb loaded %u bytes, hand over\n",
-					fit_sz);
-				ok = 1;
-			} else {
-				ok = 0;
-			}
-			if (ok) {
-				led_set(GPIO_LED_POWER, 1);
-				led_set(GPIO_LED_PON, 1);
-				return 0;
-			}
-			mmio_w32(FIT_LOAD_ADDR, 0U);
-			dcache_clean_range((void *)FIT_LOAD_ADDR, 64U);
-			bprintf("[BootWeb] delegate: kernel read failed -> fallback to normal boot path\n");
+		/* 自定义 o 链快速交回: 独立 kernel 分区裸 FIT + env `o` 已是
+		 * 预读链(启动 BootWeb 前 `nand read 0x88000000 $(kstart) $(klen)`)
+		 * + 本次开机 RAM 里确实是 o 链预读的 FIT 三者齐备才直接交回,
+		 * 由 o 链末尾 `setenv bootargs; bootm 0x88000000` 引导, 不再
+		 * 重复读 Flash。env 未生效(刚写入/被外部改回)或 RAM 非 FIT 时
+		 * 不走直通, 落到下面 recipe 分支由 BootWeb 读内核后再交回。 */
+		if (!from_web && st.recipe_magic == ZXBW_RECIPE_MAGIC &&
+		    bw_bootochain_get() && kernel1_fit_header_ok() &&
+		    uboot_env_ochain_ok(1) &&
+		    mmio_r32(FIT_LOAD_ADDR) == FDT_MAGIC) {
+			bprintf("[BootWeb] custom o-chain: kernel pre-read in RAM -> hand over to o chain\n");
+			led_set(GPIO_LED_POWER, 1);
+			led_set(GPIO_LED_PON, 1);
+			return 0;
 		}
 
 		/* 是否已刷第三方系统: 只看 env 是否记录了内核读法

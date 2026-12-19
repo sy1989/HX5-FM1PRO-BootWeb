@@ -86,14 +86,19 @@
 #define UBI_PART_START_BLK	504U	/* 0x03f00000 */
 #define UBI_PART_NR_BLKS	1544U	/* 0x0c100000 = 193 MiB (blocks 504..2047) */
 
-/* ---- 运行时写入布局 (bw_layout_init() 启动时解析) ----
- * 布局 = 内核区(裸 FIT, 起点 g_kern_start_blk) + 统一 UBI 区(紧跟内核区到 flash 尾)。
- * 红线: 任何写入目标不得低于 KERNEL1_START_BLK(184, 0x01700000) —— mtd6 及之前永不写。
- * 布局来源优先级: 固件包内 DTB fixed-partitions 声明(刷写时解析) >
- *   zxbw_state 手动锁 > flash 探测(UBI 连续块 + 内核 FIT 魔数) > OEM 默认。
- *   OEM 兼容:  kern 184+320 块(40MiB), ubi 504..2047 (193MiB) —— 与原厂 kernel1/kernel2.. 对齐
- *   紧凑:      kern 184+96 块(12MiB),  ubi 280..2047 (220MiB) —— Syzygy 思想平移到红线之后 */
-#define UBI_PART_MAX_BLKS	1864U	/* 静态数组按最大布局分配(=2048-184, 红线后全量) */
+/* ---- 运行时写入布局 (自动识别, bw_layout_init() 启动时解析) ----
+ * 固件作者可自定义 DTB fixed-partitions; 我们按固件包内 DTB 自动识别:
+ *   kernel 槽 = label kernel > kernel1 > oem_kernel1;
+ *   统一 UBI 区 = rootfs+rootfs_data > rootfs > ubi > kernel2/oem_kernel2.
+ * 严格按 DTS 声明写: 写区与任何其他声明分区(如 bootmeta/bbt_reserved 或
+ *   只读分区)重叠即拒绝; DTS 未声明 bbt 时写区可达 flash 末尾.
+ * 红线: 写区不得低于 FLASH_WRITE_FLOOR_OFF(0x300000, mtd1 U-Boot 段末).
+ * 布局来源优先级: 固件包内 DTB fixed-partitions 声明(刷写时解析并校验) >
+ *   env 记录的完整布局(kstart/klen/ustart/ulen) > 手动锁 > flash 探测 > 老 OEM 默认.
+ *   兼容旧 OEM/紧凑手动锁:
+ *     OEM:   kern 184+320 块(40MiB), ubi 504..2048 (193MiB)
+ *     紧凑:  kern 184+96 块(12MiB),  ubi 280..2048 (221MiB) */
+#define UBI_PART_MAX_BLKS	2016U	/* 最大统一 UBI: 2048 - 24(floor) - 8(min kern) */
 #define BW_LAYOUT_AUTO		0U	/* 探测 flash 现状 */
 #define BW_LAYOUT_OEM		1U
 #define BW_LAYOUT_COMPACT	2U
@@ -130,11 +135,13 @@
 #define ZXBW_LAYOUT_AUTO	0x00U
 #define ZXBW_LAYOUT_OEM		0x02U
 #define ZXBW_LAYOUT_COMPACT	0x04U
-/* reserved0 bit3: kernel1 裸 FIT 委托引导。开机 bootweb 只校验 kernel1
- * FIT 头即交回 U-Boot, 由 bootcmd_orig 按内核分区固定长度 nand read 整区
- * 读入再 bootm(bootm 按 FIT 头 totalsize 解析) —— 换内核无需同步 env。
- * 仅对裸 FIT 内核有意义; UBI 为主引导源的刷写成功后自动清除此位。 */
-#define ZXBW_DELEGATE_MASK	0x08U
+/* reserved0 bit3: 自定义 o 链引导 (独立 kernel 分区裸 FIT)。
+ * 置位时 env `o` 自定义链在启动 BootWeb 前 `nand read 0x88000000 $(kstart)
+ * $(klen)` 整区预读内核分区, BootWeb 交回后由 o 链末尾
+ * `setenv bootargs; bootm 0x88000000` 引导; 关则由 BootWeb 读内核入 RAM
+ * 后交回(o 链末尾同样 bootm 0x88000000 接手)。仅对内核独立分区固件有
+ * 意义; UBI 为主引导源的刷写成功后自动清除此位。bootcmd 永不改写。 */
+#define ZXBW_OCHAIN_MASK	0x08U
 #define UBI_DEFAULT_SEQ		0x5a584257U
 
 #define BOOTWEB_VERSION		"v2.0"
@@ -375,32 +382,40 @@ int zxbw_env_o_boots_kernel(void);
  * 表示未装第三方系统，仅退出交回原厂引导。0=成功(或本就没有)。 */
 int zxbw_env_clear_recipe(void);
 
-int uboot_env_ensure_order(void);
-/* 只读检查 env 的 bootcmd 是否已是委托链(bootm 前含内核分区整区 nand read)。
- * U-Boot 本次开机已读走旧 env, 刚写入的委托链对本次不生效 —— 委托位开着
- * 而此函数返回 0 时, 开机链不得交回, 须由 bootweb 本次自己读内核引导。 */
-int uboot_env_delegate_chain_ok(void);
-/* 设置引导方式并同步 env: 1=委托式 bootcmd(bootweb 仍在前, bootm 前插入
- * 按内核分区固定长度的整区 nand read), 0=标准 bootweb 内存引导链。 */
-int uboot_env_apply_boot_mode(int delegate);
+/* 只读检查 env `o` 是否等于自定义 o 链模板
+ * (preload=1: 启动 BootWeb 前整区 nand read 内核分区; preload=0: 不读内核)。
+ * 1=一致。U-Boot 本次开机已读走旧 env, 刚写入的链下次开机才生效 —— 不一致
+ * 时开机链不得直接交回, 须由 BootWeb 本次自己读内核后再交回。 */
+int uboot_env_ochain_ok(int preload);
+/* 设置引导方式并同步 env `o` 自定义链:
+ * ochain=1: 自定义 o 链引导 (启动 BootWeb 前整区 nand read 内核分区);
+ * ochain=0: BootWeb 读内存引导 (o 链只启动 BootWeb, 内核由 BootWeb 读入后交回)。
+ * bootcmd 始终不动 (保持原厂值)。 */
+int uboot_env_apply_boot_mode(int ochain);
 int zxbw_load_state(struct zxbw_state *st);
 int zxbw_save_state(const struct zxbw_state *st);
 
 /* 运行时写入布局 (见 hw.h 顶部 UBI_PART_MAX_BLKS 注释)。
  * g_* 变量在 bw_layout_init() 后有效，全部子系统(写保护/UBI 引擎/引导链)据此工作。 */
-extern uint32_t g_kern_start_blk;	/* 内核区起始块 (>= KERNEL1_START_BLK 红线) */
-extern uint32_t g_kern_nr_blks;		/* 内核区块数 */
-extern uint32_t g_ubi_start_blk;	/* 统一 UBI 区起始块 */
-extern uint32_t g_ubi_nr_blks;		/* 统一 UBI 区块数 */
+extern uint32_t g_kern_start_blk;	/* kernel 分区起始块 */
+extern uint32_t g_kern_nr_blks;		/* kernel 分区块数 (严格分区大小, 不含 bootmeta) */
+extern uint32_t g_ubi_start_blk;	/* 统一 UBI 区起始块 (= rootfs 起点) */
+extern uint32_t g_ubi_nr_blks;		/* 统一 UBI 区块数 (rootfs + rootfs_data, 不含 bbt) */
+extern uint32_t g_rootfs_start_blk;	/* rootfs 分区起点 (与 UBI 起点同) */
+extern uint32_t g_rootfs_nr_blks;	/* rootfs 分区块数; 无拆分信息时 = UBI 全区 */
+extern uint32_t g_rdata_start_blk;	/* rootfs_data 分区起点 (无拆分=0) */
+extern uint32_t g_rdata_nr_blks;	/* rootfs_data 分区块数 (无拆分=0) */
 extern uint32_t g_ubi_min_good;		/* UBI 区最少好块数 */
 void bw_layout_init(void);
 int bw_layout_select(uint32_t which);	/* BW_LAYOUT_OEM/COMPACT/AUTO, 持久化; 0=成功 */
-/* 按固件包 DTB 声明的块位置直接应用布局（红线由调用方校验），
- * 并清除手动锁——下次开机按 flash 现状探测。 */
-void bw_layout_set(uint32_t kern_start, uint32_t ubi_start);
-/* kernel1 裸 FIT 委托引导状态读取(reserved0 bit3)。置位/清位与 env bootcmd
+/* 按固件包 DTB 声明的分区布局直接应用: kernel 分区 + 统一 UBI 区
+ * (rootfs + rootfs_data, rootfs_nr 用于分列显示; 0=整个 UBI 视为 rootfs),
+ * 并清除手动锁——下次开机按 env 记录/探测。 */
+void bw_layout_set(uint32_t kern_start, uint32_t kern_nr,
+		   uint32_t ubi_start, uint32_t ubi_nr, uint32_t rootfs_nr);
+/* 自定义 o 链引导状态读取(reserved0 bit3)。置位/清位与 env o 自定义链
  * 形态的同步统一走 ubi_flash.c 的 uboot_env_apply_boot_mode()。 */
-int bw_bootdelegate_get(void);
+int bw_bootochain_get(void);
 /* 原厂分区布局: 从 U-Boot env 的 bootcmd 提取 vid, 映射到标准/电信布局。
  * 返回 vid 数值(155/141/91), 无法识别返回 0。结果缓存, 首次调用时探测。 */
 uint32_t hw_partition_vid(void);
@@ -433,7 +448,7 @@ int mtd8_load_fit_to_ram(uintptr_t dst_addr, uint32_t *out_size);
  * start with a valid FIT header. */
 int kernel1_load_fit_to_ram(uintptr_t dst_addr, uint32_t *out_size);
 /* 轻量探测: 内核区起点页 0 是否为合法 FIT 头(FDT 魔数 + totalsize 合理)。
- * 委托引导路径开机用, 只读一页, 不做整镜像加载。 */
+ * 自定义 o 链引导路径开机用, 只读一页, 不做整镜像加载。 */
 int kernel1_fit_header_ok(void);
 /* RAM boot: validate a bare initramfs FIT, then jump into U-Boot's do_bootm.
  * On success do_bootm never returns; on rejection -1 with msg explaining why.
@@ -463,12 +478,17 @@ int ubi_clear_overlay(uint32_t *freed, char *msg_buf, size_t msg_sz);
 #define FWPROBE_COMBO	1	/* FIT 内核 + UBI, 内核独立写 kernel 区 */
 struct fw_probe {
 	int kind;		/* FWPROBE_UBI / FWPROBE_COMBO */
-	int has_kernel_part;	/* 1=内核独立分区(委托引导可用) */
+	int has_kernel_part;	/* 1=内核独立分区(自定义 o 链引导可用) */
 	int dts;		/* 0=包内 DTB 声明已解析 -1=声明违规(拒绝) 1=无声明 */
-	uint32_t kern_start_blk, kern_blks;	/* 落点: DTB 声明或当前布局 */
-	uint32_t ubi_start_blk, ubi_blks;	/* 实际写入区(统一 UBI 到 flash 尾)块数 */
+	uint32_t kern_start_blk, kern_blks;	/* kernel 分区落点 (严格分区, 不含 bootmeta) */
+	uint32_t ubi_start_blk, ubi_blks;	/* 统一 UBI 写入区 (rootfs+rootfs_data, 不含 bbt) */
+	uint32_t rootfs_start_blk, rootfs_blks;	/* rootfs 分区 */
+	uint32_t rdata_start_blk, rdata_blks;	/* rootfs_data 分区 (0=无拆分) */
 	uint32_t kern_mb, ubi_mb;		/* 包内内核 / UBI 镜像写入大小( MiB ) */
-	uint32_t kern_part_mb, ubi_part_mb;	/* DTB 声明的分区大小( MiB ) */
+	uint32_t kern_part_mb, ubi_part_mb;	/* 内核 / 统一 UBI 分区大小( MiB ) */
+	uint32_t rootfs_part_mb, rdata_part_mb;	/* rootfs / rootfs_data 分区大小( MiB ) */
+	char kern_label[16];	/* 自动识别出的 kernel 槽 DTB label (如 kernel/kernel1) */
+	char ubi_label[24];	/* 自动识别出的 UBI 区 DTB label (rootfs+rootfs_data/ubi/kernel2) */
 };
 int fw_probe_image(const uint8_t *img, size_t img_len,
 		   struct fw_probe *pr, char *msg_buf, size_t msg_sz);

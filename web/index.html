@@ -45,14 +45,14 @@ env 不在分区刷写里：改自定义运行链（o链）、整块备份/刷�
 <section id="viewSys" class="hidden"><h2>系统刷写</h2>
 <p class="hint">HX5 恢复台：上传固件包自动识别格式并分区写入；仅 mtd1（U-Boot 区）永不写入，其余分区按固件声明写入。</p>
 <div class="pc" id="sysFullCard"><div class="ph"><b>刷入系统</b><span class="sz">自动识别：sysupgrade / factory-ubi / kernel+UBI 组合包</span></div>
-<div class="pd" id="sysFullDesc">自动按<b>内容魔数</b>识别固件包并拆包写入（不依赖包内文件名）：<b>factory-ubi</b>（UBI#）直写统一 UBI 区；<b>sysupgrade.tar</b> 成员按魔数配对——FIT 内核 + SquashFS → 合成 UBI 写统一区（可选利用之前 UBI 卷就地更新），FIT 内核 + 现成 UBI 镜像（root.ubi）→ 内核裸写内核区、UBI 写统一区，仅 UBI 镜像 → 直写统一区；<b>kernel+UBI 组合包</b>（裸 FIT 在前、UBI# 128 KiB 对齐紧跟）→ 同上。<b>写入位置优先按包内 DTB 的 fixed-partitions 声明</b>（包自带布局，写到声明位置）；无声明则自动探测。uImage 内核 / 越界 / 侵入保护区（mtd6 及之前）一律拒绝。首次刷机无需准备，直接上传即可。上传后先检测并提示，确认后才写入；刷写后重启，bootweb 自动探测找回布局并按所选引导方式启动；都无效再回原厂。</div>
+<div class="pd" id="sysFullDesc">按包内 DTB 分区表自动识别写入位置；识别不出分区表一律拒绝写入。上传后先检测，确认后再写入。</div>
 <div class="row"><input id="sysFullFile" type="file" accept=".bin,.img,.itb,.tar" aria-label="OpenWrt 固件"><button id="sysFullGo" type="button" disabled>上传并检测</button><button id="sysCommitGo" type="button" disabled>确认写入</button></div>
-<div class="row"><span class="hint">当前布局</span><span class="hint" id="sysLayoutSt">由固件包内 DTB 声明决定，无声明时自动探测</span></div>
+<div class="row"><span class="hint">当前布局：</span><span class="hint" id="sysLayoutSt">由固件包内 DTB 声明决定</span></div>
 <div class="row"><span class="hint" id="sysProbe" hidden></span></div>
 <div class="row"><span class="hint" id="sysProbeLayout" hidden style="color:#2a7fff;font-weight:bold"></span></div>
-<div class="row"><span class="hint">引导方式</span><select id="sysBootSel" aria-label="引导方式" disabled><option value="ram">bootweb 读内存引导</option><option value="bootcmd">委托 bootcmd（启动 bootweb 前整区 nand read 内核）</option></select><span class="hint" id="sysBootSt">上传固件后按检测结果自动设定</span></div>
+<div class="row"><span class="hint">引导方式</span><select id="sysBootSel" aria-label="引导方式" disabled><option value="ram">bootweb 读内存引导</option><option value="ochain">自定义 o 链引导</option></select><span class="hint" id="sysBootSt">上传固件后按检测结果自动设定</span></div>
 <div class="row" id="sysReuseRow" hidden><label for="sysReuseChk"><input type="checkbox" id="sysReuseChk" checked>利用之前 UBI 卷（只擦已用块就地更新，rootfs_data 会清空）</label><span class="hint" id="sysReuseSt"></span></div>
-<div class="row"><span class="hint" id="sysFullNote">首次刷机无需任何准备：直接上传固件，检测通过后确认写入即可（未格式化时自动全量建区）。</span></div>
+<div class="row"><span class="hint" id="sysFullNote">首次刷机直接上传，检测通过后确认写入。</span></div>
 <div class="prow" id="sysFullRow" hidden><progress class="pbar" id="sysFullBar" max="100" value="0"></progress><span class="hint" id="sysFullSt"></span></div></div>
 <div class="pc" id="sysClrCard"><div class="ph"><b>清空配置（清 overlay）</b><span class="sz">factoryreset · 不换固件 · 不重建 UBI</span></div>
 <div class="pd" id="sysClrDesc">丢掉 <code>rootfs_data</code> 卷里映射过的块：只擦这些 PEB 并交回空闲池，<b>kernel、rootfs、卷表都不动</b>，等价系统里的 <code>factoryreset</code>。配置、装过的软件包、<code>/etc</code> 改动全部回到默认，重启后由内核重建空 overlay。overlay 越大擦得越久，通常几十块、几秒。要换固件请用上面的「刷入系统」。</div>

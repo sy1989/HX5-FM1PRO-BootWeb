@@ -1329,7 +1329,7 @@ static int cmd_state(int mtd1_idx, const struct board_cfg *cfg)
 	       st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5],
 	       st.mac_valid ? "valid" : "invalid");
 	printf("sn            : %s\n", st.sn);
-	printf("reserved0     : 0x%02x (delegate=%s, layout_lock=%u)\n",
+	printf("reserved0     : 0x%02x (ochain=%s, layout_lock=%u)\n",
 	       (unsigned)st.reserved0,
 	       (st.reserved0 & 0x08U) ? "on" : "off",
 	       (unsigned)((st.reserved0 & 0x06U) >> 1));

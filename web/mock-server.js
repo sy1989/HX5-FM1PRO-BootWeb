@@ -111,7 +111,7 @@ const state = {
   mac_valid: true,
   mac: '00:29:47:00:00:32',
   sn: 'HX5FM1PRO0123456789',
-  delegate: false,
+  ochain: false,
   env_crc_ok: true,
   bootcmd: BOOTCMD,
   o: O_CHAIN,

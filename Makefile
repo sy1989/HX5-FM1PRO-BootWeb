@@ -1,5 +1,6 @@
 .PHONY: all bootweb flasher dist clean
 
+# 单一通用镜像: 固件包内 DTB fixed-partitions 运行时自动识别布局
 all: bootweb flasher
 
 bootweb:

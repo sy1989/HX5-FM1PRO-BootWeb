@@ -97,7 +97,7 @@ function renderInfo(){
   var here=$('here');if(here)here.textContent=location.href;
   var addr=$('addr');if(addr)addr.textContent='http://192.168.1.1/';
   var pcip=$('pcip');if(pcip)pcip.textContent='192.168.1.100';
-  var fw=$('sysFullNote');if(fw)fw.textContent=ST.ubi_ready?'UBI 已就绪，上传固件后可选利用之前 UBI 卷就地更新。':'首次刷机：直接上传固件，检测通过后确认写入（自动建区）。';
+  var fw=$('sysFullNote');if(fw)fw.textContent=ST.ubi_ready?'UBI 已就绪，可勾选利用之前 UBI 卷就地更新。':'首次刷机直接上传，检测通过后确认写入。';
   var clr=$('sysClrGo'),clrNote=$('sysClrNote');
   if(clr)clr.disabled=!ST.ubi_ready;
   if(clrNote)clrNote.textContent=ST.ubi_ready?'':'当前 UBI 未就绪（未刷入 OpenWrt），无可清的 overlay';
@@ -244,17 +244,25 @@ function mtdSpanC(s,n){
   }
   return out.join('+')||'?';
 }
+function startM(blk){var m=(blk||0)*128/1024;return (+m.toFixed(3))+'M';}
 function loadLayout(){
   var st=$('sysLayoutSt'),bsel=$('sysBootSel'),bst=$('sysBootSt');
   getJSON('/api/layout').then(function(j){
     if(!j||!j.ok)return;
-    if(st)st.textContent='内核槽 '+mtdSpanC(j.kern_start,j.kern_blocks)
-      +' '+(j.kern_blocks*128/1024)+'M，UBI 区 '+mtdSpanC(j.ubi_start,j.ubi_blocks)
-      +' '+j.ubi_mb+'M';
-    if(bsel)bsel.value=j.boot==='bootcmd'?'bootcmd':'ram';
-    if(bst)bst.textContent=j.boot==='bootcmd'
-      ?('当前: 委托 bootcmd（bootweb 启动前整区读 0x'+(j.kern_start*131072).toString(16)+'，'+(j.kern_blocks*128/1024)+'M；kernel1 FIT 头'+(j.k1_fit?'有效':'无效!')+'）')
-      :'当前: bootweb 读内存引导';
+    if(st){
+      var ks=j.kern_start||0,kb=j.kern_blocks||0;
+      var ltxt='kernel 从 '+startM(ks)+' 起 '+Math.round(kb*128/1024)+'M';
+      if(j.rdata_blocks){
+        ltxt+=' + rootfs 从 '+startM(j.rootfs_start||j.ubi_start)+' 起 '+Math.round(j.rootfs_blocks*128/1024)+'M'
+          +' + rootfs_data 从 '+startM(j.rdata_start)+' 起 '+Math.round(j.rdata_blocks*128/1024)+'M'
+          +'（UBI '+j.ubi_mb+'M）';
+      }else{
+        ltxt+=' + UBI 区 从 '+startM(j.ubi_start!=null?j.ubi_start:j.rootfs_start)+' 起 '+Math.round((j.ubi_blocks||j.rootfs_blocks)*128/1024)+'M';
+      }
+      st.textContent=ltxt;
+    }
+    if(bsel)bsel.value=j.boot==='ochain'?'ochain':'ram';
+    if(bst)bst.textContent=j.boot==='ochain'?'当前: 自定义 o 链引导':'当前: bootweb 读内存引导';
   }).catch(function(){ if(st)st.textContent=''; });
 }
 function applyProbe(j){
@@ -262,35 +270,42 @@ function applyProbe(j){
   var ply=$('sysProbeLayout');
   var reuseRow=$('sysReuseRow'),reuseChk=$('sysReuseChk'),reuseSt=$('sysReuseSt');
   var kindTxt=j.kind==='combo'?'kernel+UBI 组合包（内核独立分区）'
-             :'UBI 型固件（内核在 UBI 卷内，无独立分区）';
-  var txt='识别: '+kindTxt+'；内核镜像 '+j.kern_mb+'M，UBI 镜像 '+j.ubi_mb+'M。'
-    +(j.kind==='combo'
-      ?'内核 FIT 裸写内核槽，UBI 镜像写 UBI 区；仅 mtd1（U-Boot 区）不写'
-      :'合成 UBI 卷写入，仅 mtd1（U-Boot 区）不写，内核进 UBI 卷');
-  /* 写入布局单独一行、加色标明。三个数字同时给出, 避免"跨度按分区画、
-   * 括号却写镜像大小"的自相矛盾:
-   *   DTB分区 = 固件包 DTB 声明的单个分区大小 (kern_part_mb/ubi_part_mb, 无声明=0)
-   *   整区    = 实际擦写范围 (blocks*128K), UBI 是从起点到 flash 尾的统一区
-   *   写入    = 镜像本身大小 (kern_mb/ubi_mb) */
-  function spanDetail(start,blocks,partMb,writeMb){
-    var whole=blocks*128/1024, s='';
-    if(partMb) s+='DTB分区 '+partMb+'M / ';
-    s+='整区 '+whole+'M，写入 '+writeMb+'M';
-    return mtdSpanC(start,blocks)+'（'+s+'）';
+             :'UBI 型固件（内核在 UBI 卷内）';
+  var txt='识别: '+kindTxt+'；内核 '+j.kern_mb+'M，UBI '+j.ubi_mb+'M';
+  /* 固件作者自定分区表: 按包内 DTB 自动识别出的写入目标显示 (目标名 + 起始 MiB 地址 + 分区大小 / 写入大小). */
+  function partSize(blocks,partMb){
+    return (partMb || Math.round(blocks*128/1024))+'M';
   }
-  var lay=j.kind==='combo'
-    ?('写入布局: 内核槽 '+spanDetail(j.kern_start,j.kern_blocks,j.kern_part_mb,j.kern_mb)
-      +' + UBI 区 '+spanDetail(j.ubi_start,j.ubi_blocks,j.ubi_part_mb,j.ubi_mb)+'（整区重建）'
-      +(j.dts===0?'，按包内 DTB 声明':'，自动探测'))
-    :('写入布局: OpenWrt UBI 区 '+spanDetail(j.ubi_start,j.ubi_blocks,j.ubi_part_mb,j.ubi_mb)
-      +'（整区重建，覆盖原厂静态分区）');
+  function targets(j){
+    var a=[];
+    if(j.rdata_blocks){
+      a.push('rootfs 从 '+startM(j.rootfs_start||j.ubi_start)+' 起 '+partSize(j.rootfs_blocks,j.rootfs_part_mb));
+      a.push('rootfs_data 从 '+startM(j.rdata_start)+' 起 '+partSize(j.rdata_blocks,j.rdata_part_mb));
+    }else{
+      var nm=j.ubi_label||'UBI';
+      if(nm==='rootfs+rootfs_data')nm='UBI';
+      if(nm!=='ubi'&&nm!=='UBI'&&nm!=='rootfs')nm+='（UBI 区）';
+      a.push(nm+' 从 '+startM(j.ubi_start)+' 起 '+partSize(j.ubi_blocks,j.ubi_part_mb));
+    }
+    return a.join(' + ');
+  }
+  var ubiWhole=Math.round(j.ubi_blocks*128/1024)+'M';
+  var lay;
+  if(j.kind==='combo'){
+    lay='写入布局: '+(j.kern_label||'kernel')+' 从 '+startM(j.kern_start)+' 起 '
+      +partSize(j.kern_blocks,j.kern_part_mb)+'（写入 '+j.kern_mb+'M） + '+targets(j)
+      +'（UBI 整区 '+ubiWhole+'，写入 '+j.ubi_mb+'M）';
+  }else{
+    lay='写入布局: '+targets(j)
+      +'（UBI 整区 '+ubiWhole+'，写入 '+j.ubi_mb+'M，整区重建）；不写 kernel 分区';
+  }
   if(pr){pr.hidden=false;pr.textContent=txt;}
   if(ply){ply.hidden=false;ply.textContent=lay;}
   if(reuseRow){
     if(j.ubi_ok){
       reuseRow.hidden=false;
       if(reuseChk)reuseChk.checked=true;
-      if(reuseSt)reuseSt.textContent='现有 UBI 卷表校验通过（kernel/rootfs 卷名与预留匹配）：kernel+rootfs 卷将重写，rootfs_data（配置）清空；内核预留 '+j.kern_res+' 块 / rootfs 预留 '+j.rootfs_res+' 块';
+      if(reuseSt)reuseSt.textContent='现有 UBI 卷可用：kernel+rootfs 重写，rootfs_data 清空';
     }else{
       reuseRow.hidden=true;
       if(reuseChk)reuseChk.checked=false;
@@ -298,11 +313,11 @@ function applyProbe(j){
     }
   }
   if(bsel){
-    bsel.value=j.boot_default==='bootcmd'?'bootcmd':'ram';
+    bsel.value=j.boot_default==='ochain'?'ochain':'ram';
     bsel.disabled=!!j.boot_locked;
   }
   if(bst)bst.textContent=j.boot_locked?'内核无独立分区，引导固定为 bootweb 读内存（不可选）'
-    :'内核有独立分区，默认委托 bootcmd 引导（可切换）';
+    :'内核有独立分区，默认自定义 o 链引导';
   if(go){go.disabled=false;}
 }
 function doUploadProbe(){
@@ -328,7 +343,7 @@ function doCommit(){
   var bsel=$('sysBootSel'),boot=bsel?bsel.value:'ram';
   var reuseChk=$('sysReuseChk'),reuseRow=$('sysReuseRow');
   var reuse=(reuseRow&&!reuseRow.hidden&&reuseChk&&reuseChk.checked)?1:0;
-  var bootTxt=boot==='bootcmd'?'委托 bootcmd（bootweb 启动前整区 nand read 内核分区）':'bootweb 读内存引导';
+  var bootTxt=boot==='ochain'?'自定义 o 链引导（env o 启动 bootweb 前整区 nand read 内核分区）':'bootweb 读内存引导';
   var reuseTxt=reuse?'写入方式: 利用之前 UBI 卷就地更新（rootfs_data 清空）':'写入方式: 全量重建 UBI 区';
   if(!confirm('确认写入固件？\n'+reuseTxt+'；引导方式: '+bootTxt+'。\n过程中请勿断电。'))return;
   busy(true);setHidden('sysFullRow',false);$('sysFullSt').textContent='正在写入 Flash，请勿断电...';
@@ -583,7 +598,7 @@ function stateLoad(){
       '系统        : '+inst,
       '启动模式    : '+mode,
       'MAC / SN    : '+(j.mac_valid?j.mac:'(MAC 无效)')+' / '+(j.sn||'(空)'),
-      '引导方式    : '+(j.delegate?'委托 bootcmd':'bootweb 内存引导')
+      '引导方式    : '+(j.ochain?'自定义 o 链引导':'bootweb 内存引导')
         +'   RAM 内核: '+(j.kernel_loaded?'已加载':'未加载'),
       'env o 链    : '+(j.o||'(空)'),
       '下一步      : '+(j.o_has_bootm?'退出后由 env o 的下一条 bootm 引导':'无后续 bootm（BootWeb 加载后直接 bootm）'),
@@ -592,8 +607,10 @@ function stateLoad(){
     ];
     if(cmpLine)lines.push(cmpLine);
     lines.push(
-      '运行时布局  : kern '+j.kern_start_blk+'+'+j.kern_blocks+' 块 ('+mib(j.kern_blocks*131072)+'), ubi '+j.ubi_start_blk+'+'+j.ubi_blocks+' 块 ('+mib(j.ubi_blocks*131072)+')',
-      '状态标志    : 布局 '+lock+'   委托 '+(j.delegate?'开':'关')+'   UBI 重建 '+(j.ubi_rebuilt?'是':'否'),
+      '运行时布局  : kernel '+j.kern_start_blk+'+'+j.kern_blocks+' 块 ('+mib(j.kern_blocks*131072)+'), rootfs '+j.rootfs_start_blk+'+'+j.rootfs_blocks+' 块 ('+mib(j.rootfs_blocks*131072)+')'
+        +(j.rdata_blocks?', rootfs_data '+j.rdata_start_blk+'+'+j.rdata_blocks+' 块 ('+mib(j.rdata_blocks*131072)+')':'')
+        +', UBI 整区 '+j.ubi_blocks+' 块 ('+mib(j.ubi_blocks*131072)+')',
+      '状态标志    : 布局 '+lock+'   自定义o链 '+(j.ochain?'开':'关')+'   UBI 重建 '+(j.ubi_rebuilt?'是':'否'),
       'env         : CRC '+(j.env_crc_ok?'正常':'异常'),
       '',
       'bootcmd     : '+(j.bootcmd||'(空)')
@@ -667,7 +684,7 @@ function init(){
   e=$('restoreBootOem');if(e)e.onclick=doRestoreBootOem;
   e=$('uninstallBw');if(e)e.onclick=doRestoreOem;
   e=$('syzygyRestoreBtn');if(e)e.onclick=doSyzygyRestore;
-  var desc=$('sysFullDesc');if(desc)desc.textContent='刷写分两步：先「上传并检测」（识别包类型、内核是否有独立分区、DTB 声明布局并提示写入涉及哪些原厂 mtd 分区），确认后再「确认写入」。写入位置按包内 DTB 声明，无声明自动探测；仅 mtd1（U-Boot 区）永不写入，其余分区按声明写入。内核有独立分区时默认委托 bootcmd 引导（可切换）；内核在 UBI 卷内则固定 bootweb 读内存。检测到可利用的 UBI 卷时默认就地更新（只擦已用块），否则全量建区。';
+  var desc=$('sysFullDesc');if(desc)desc.textContent='按包内 DTB 分区表自动识别写入位置；识别不出分区表一律拒绝写入。上传后先检测，确认后再写入。';
   var upgNote=$('upgNote');if(upgNote)upgNote.textContent='上传 bootweb-g7615.uImage（4 KiB ~ 256 KiB），仅替换 mtd1 blk14–19 的 bootweb 镜像，不改 bootcmd/引导链。';
   var cardHint=$('cardHint');if(cardHint)cardHint.innerHTML='每分区一张卡片：点「下载备份」保存原厂分区；除 <b>mtd1 u-boot</b>（含 BTL 与 U-Boot 代码）始终只读外，其余分区均可直接上传镜像写回（含原厂参数/校准/kernel1，写前请确认用途）。擦除块 128 KiB，起始/大小逐行对应原厂 <code>/proc/mtd</code>。mtd12 rootfs1 / mtd13 rootfs2 是内核从 UBI 卷虚拟的块设备，无独立 Flash 区域，不备份。U-Boot env 位于 <b>mtd1 u-boot</b> 尾部 <code>0x280000</code>（块 20–23，每块 128 KiB）；读写 env 请用「bootweb 与 env」面板。';
   wireEnvTools();

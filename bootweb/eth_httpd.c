@@ -685,12 +685,14 @@ static void dispatch_http_request(struct tcp_conn *c)
 			"{\"ok\":true,\"mode\":%u,"
 			"\"mac_valid\":%u,\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
 			"\"sn\":\"%s\","
-			"\"delegate\":%s,\"layout_lock\":%u,\"ubi_rebuilt\":%s,"
+			"\"ochain\":%s,\"layout_lock\":%u,\"ubi_rebuilt\":%s,"
 			"\"kernel_read\":\"%s\",\"kern_start\":%u,\"kern_len\":%u,"
 			"\"installed\":\"%s\",\"oem_k1_ok\":%s,\"fw_ok\":%s,"
 			"\"kernel_loaded\":%s,\"o_has_bootm\":%s,\"env_crc_ok\":%s,"
 			"\"kern_start_blk\":%u,\"kern_blocks\":%u,"
 			"\"ubi_start_blk\":%u,\"ubi_blocks\":%u,"
+			"\"rootfs_start_blk\":%u,\"rootfs_blocks\":%u,"
+			"\"rdata_start_blk\":%u,\"rdata_blocks\":%u,"
 			"\"bootcmd\":",
 			st_ok ? (unsigned)st.mode : 0U,
 			st_ok ? (unsigned)st.mac_valid : 0U,
@@ -698,7 +700,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 			st_ok ? st.mac[2] : 0, st_ok ? st.mac[3] : 0,
 			st_ok ? st.mac[4] : 0, st_ok ? st.mac[5] : 0,
 			st_ok ? st.sn : "",
-			(st_ok && (st.reserved0 & ZXBW_DELEGATE_MASK)) ? "true" : "false",
+			(st_ok && (st.reserved0 & ZXBW_OCHAIN_MASK)) ? "true" : "false",
 			st_ok ? (unsigned)((st.reserved0 & ZXBW_LAYOUT_MASK) >> 1U) : 0U,
 			(st_ok && (st.reserved0 & ZXBW_FLAG_UBI_REBUILT)) ? "true" : "false",
 			km, st_ok ? (unsigned)st.kern_start : 0U,
@@ -708,7 +710,9 @@ static void dispatch_http_request(struct tcp_conn *c)
 			o_has_bootm ? "true" : "false",
 			zxbw_env_crc_ok() ? "true" : "false",
 			(unsigned)g_kern_start_blk, (unsigned)g_kern_nr_blks,
-			(unsigned)g_ubi_start_blk, (unsigned)g_ubi_nr_blks);
+			(unsigned)g_ubi_start_blk, (unsigned)g_ubi_nr_blks,
+			(unsigned)g_rootfs_start_blk, (unsigned)g_rootfs_nr_blks,
+			(unsigned)g_rdata_start_blk, (unsigned)g_rdata_nr_blks);
 		pos = json_esc_append(sbuf, sizeof(sbuf), pos, bc);
 		if (pos >= 0 && (size_t)pos < sizeof(sbuf)) {
 			int add = bsnprintf(sbuf + pos, sizeof(sbuf) - (size_t)pos,
@@ -1080,7 +1084,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 	}
 
 	/* 引导方式没有独立切换端点: env 只由 /api/flash_commit?boot= 随刷写写入,
-	 * 开机链只读校验 (uboot_env_delegate_chain_ok) + 读内存兜底保证启动。 */
+	 * 开机链只读校验 (uboot_env_ochain_ok) + 读内存兜底保证启动。 */
 	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/api/layout") == 0) {
 		const char *locked = "auto";
 		struct zxbw_state st;
@@ -1100,13 +1104,20 @@ static void dispatch_http_request(struct tcp_conn *c)
 			bsnprintf(json_buf, sizeof(json_buf),
 				  "{\"ok\":true,\"locked\":\"%s\",\"kern_start\":%u,\"kern_blocks\":%u,"
 				  "\"ubi_start\":%u,\"ubi_blocks\":%u,\"ubi_mb\":%u,"
+				  "\"rootfs_start\":%u,\"rootfs_blocks\":%u,"
+				  "\"rdata_start\":%u,\"rdata_blocks\":%u,"
+				  "\"rootfs_mb\":%u,\"rdata_mb\":%u,"
 				  "\"boot\":\"%s\",\"k1_fit\":%d,"
 				  "\"kernel_read\":\"%s\",\"kern_rec_start\":%u,\"kern_rec_len\":%u}",
 				  locked,
 				  (unsigned)g_kern_start_blk, (unsigned)g_kern_nr_blks,
 				  (unsigned)g_ubi_start_blk, (unsigned)g_ubi_nr_blks,
 				  (unsigned)((uint64_t)g_ubi_nr_blks * NAND_BLOCK_SIZE / 1024U / 1024U),
-				  bw_bootdelegate_get() ? "bootcmd" : "ram",
+				  (unsigned)g_rootfs_start_blk, (unsigned)g_rootfs_nr_blks,
+				  (unsigned)g_rdata_start_blk, (unsigned)g_rdata_nr_blks,
+				  (unsigned)((uint64_t)g_rootfs_nr_blks * NAND_BLOCK_SIZE / 1024U / 1024U),
+				  (unsigned)((uint64_t)g_rdata_nr_blks * NAND_BLOCK_SIZE / 1024U / 1024U),
+				  bw_bootochain_get() ? "ochain" : "ram",
 				  kernel1_fit_header_ok(),
 				  krec, (unsigned)st.kern_start, (unsigned)st.kern_len);
 		}
@@ -1189,23 +1200,31 @@ static void dispatch_http_request(struct tcp_conn *c)
 		g_fw_valid = 1;
 		kind = (pr.kind == FWPROBE_COMBO) ? "combo" : "ubi";
 		locked = pr.has_kernel_part ? 0 : 1;
-		boot_def = pr.has_kernel_part ? "bootcmd" : "ram";
+		boot_def = pr.has_kernel_part ? "ochain" : "ram";
 		{
 			uint32_t kres = 0, rres = 0;
 			int uok = ubi_reuse_probe(&kres, &rres);
 			bsnprintf(json_buf, sizeof(json_buf),
 				  "{\"ok\":true,\"kind\":\"%s\",\"kernel_part\":%d,\"dts\":%d,"
 				  "\"kern_start\":%u,\"kern_blocks\":%u,\"ubi_start\":%u,\"ubi_blocks\":%u,"
+				  "\"rootfs_start\":%u,\"rootfs_blocks\":%u,"
+				  "\"rdata_start\":%u,\"rdata_blocks\":%u,"
 				  "\"kern_mb\":%u,\"ubi_mb\":%u,"
 				  "\"kern_part_mb\":%u,\"ubi_part_mb\":%u,"
+				  "\"rootfs_part_mb\":%u,\"rdata_part_mb\":%u,"
+				  "\"kern_label\":\"%s\",\"ubi_label\":\"%s\","
 				  "\"boot_default\":\"%s\",\"boot_locked\":%d,"
 				  "\"ubi_ok\":%s,\"kern_res\":%u,\"rootfs_res\":%u,"
 				  "\"msg\":\"已上传并识别\"}",
 				  kind, pr.has_kernel_part, pr.dts,
 				  (unsigned)pr.kern_start_blk, (unsigned)pr.kern_blks,
 				  (unsigned)pr.ubi_start_blk, (unsigned)pr.ubi_blks,
+				  (unsigned)pr.rootfs_start_blk, (unsigned)pr.rootfs_blks,
+				  (unsigned)pr.rdata_start_blk, (unsigned)pr.rdata_blks,
 				  (unsigned)pr.kern_mb, (unsigned)pr.ubi_mb,
 				  (unsigned)pr.kern_part_mb, (unsigned)pr.ubi_part_mb,
+				  (unsigned)pr.rootfs_part_mb, (unsigned)pr.rdata_part_mb,
+				  pr.kern_label, pr.ubi_label,
 				  boot_def, locked,
 				  uok ? "true" : "false", uok ? kres : 0, uok ? rres : 0);
 		}
@@ -1215,26 +1234,44 @@ static void dispatch_http_request(struct tcp_conn *c)
 	}
 
 	/* 两步刷写·第二步: 确认写入 (使用 upload_fw 已上传的镜像)。
-	 * 引导方式随请求执行: boot=bootcmd 仅在内核有独立分区时生效;
+	 * 引导方式随请求执行: boot=ochain(自定义 o 链引导) 仅在内核有独立
+	 * 分区时生效; 兼容旧参数 boot=bootcmd。bootcmd 本身始终保持原厂值,
+	 * 引导链只写 env `o`。
 	 * reuse=1 时 kernel+SquashFS 包优先就地更新（利用之前 UBI 卷），
 	 * 条件不满足自动回退全量重建。 */
 	{
 		size_t i, j;
 		size_t nl, pl;
-		int bootcmd, reuse;
+		int ochain, reuse;
 
-		nl = bw_strlen("boot=bootcmd");
+		nl = bw_strlen("boot=ochain");
 		pl = bw_strlen(path);
-		bootcmd = 0;
+		ochain = 0;
 		if (pl >= nl) {
 			for (i = 0; i + nl <= pl; i++) {
 				for (j = 0; j < nl; j++) {
-					if (path[i + j] != "boot=bootcmd"[j])
+					if (path[i + j] != "boot=ochain"[j])
 						break;
 				}
 				if (j == nl) {
-					bootcmd = 1;
+					ochain = 1;
 					break;
+				}
+			}
+		}
+		/* 兼容旧前端参数 boot=bootcmd(同样表示自定义 o 链引导) */
+		if (!ochain) {
+			nl = bw_strlen("boot=bootcmd");
+			if (pl >= nl) {
+				for (i = 0; i + nl <= pl; i++) {
+					for (j = 0; j < nl; j++) {
+						if (path[i + j] != "boot=bootcmd"[j])
+							break;
+					}
+					if (j == nl) {
+						ochain = 1;
+						break;
+					}
 				}
 			}
 		}
@@ -1281,18 +1318,18 @@ static void dispatch_http_request(struct tcp_conn *c)
 						(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
 				return;
 			}
-			if (has_part && bootcmd) {
+			if (has_part && ochain) {
 				int erc = uboot_env_apply_boot_mode(1);
 				bsnprintf(json_buf, sizeof(json_buf),
-					  erc == 0 ? "{\"ok\":true,\"msg\":\"%s；引导方式：委托 bootcmd（bootweb 启动前整区读内核分区）\"}"
-						   : "{\"ok\":true,\"msg\":\"%s；委托 bootcmd 写入 env 失败：本次开机仍由 bootweb 读内核引导，下次开机自动补写委托链\"}",
+					  erc == 0 ? "{\"ok\":true,\"msg\":\"%s；引导方式：自定义 o 链引导（env o 启动 bootweb 前整区 nand read 内核分区）\"}"
+						   : "{\"ok\":true,\"msg\":\"%s；自定义 o 链写入 env o 失败：本次开机仍由 bootweb 读内核引导，下次开机按自定义 o 链引导\"}",
 					  msg);
 			} else {
 				uboot_env_apply_boot_mode(0);
 				bsnprintf(json_buf, sizeof(json_buf),
 					  "{\"ok\":true,\"msg\":\"%s%s\"}", msg,
-					  bootcmd ? "；内核在 UBI 卷内，引导方式已按默认设为 bootweb 读内存"
-						  : "；引导方式：bootweb 读内存");
+					  ochain ? "；内核在 UBI 卷内，引导方式已按默认设为 bootweb 读内存"
+						 : "；引导方式：bootweb 读内存");
 			}
 			start_http_resp(c, 200, "application/json", NULL,
 					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
