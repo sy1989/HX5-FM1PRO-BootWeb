@@ -13,7 +13,7 @@
 4. **清空 overlay 支持两种布局**：`POST /api/clear_overlay` 清理 `rootfs_data` 已映射块（等价 `factoryreset`），优先按 env `dstart`/`dlen` 定位独立 `rootfs_data` UBI 分区；无记录或同 UBI 布局则定位同一 UBI 内的 `rootfs_data` 卷；旧双 UBI 安装可自动回退扫描紧跟 `rootfs` 区之后的独立分区；清空后复扫卷表确认可读。
 5. **引导方式可组合切换**：独立 kernel 分区裸 FIT 支持 `read=web|pre|post` × `bootm=o 链末尾|BootWeb 直接引导` 共 5 种合法组合（`post` 只能 o 链 bootm，默认 `post + o 链 bootm`）；UBI kernel 卷仅 `read=web`。引导方式不单独存 state，开机直接由 env `o` 链形态读回；刷入界面与「bootweb 与 env」页都可切换，只改写 env `o`，不碰 `bootcmd`、不写内核分区，下次开机生效。页面选项文案统一为「BootWeb 启动前 / 启动后 nand read」。
 6. **页面与反馈改进**：引导方式拆成「内核读取」「bootm」两列，选项说明放在各自正下方；新增「刷写计划」实时汇总本次引导方式、UBI 写入方式（就地更新 / 整区重建 / 合成三卷 / 仅清空 overlay）与只读保留分区；刷写、还原、清空结果用绿/红高亮提示（含「✓ 写入成功」）；清空 overlay 说明与复用勾选文案覆盖双 UBI 布局。
-7. **构建瘦身**：BootWeb 启用 `-Oz -flto -flto-partition=one` 等 LTO 精简参数，esbuild 使用 `--charset=utf8` 保留中文不再转义，静态页面嵌入改用 Brotli q11 压缩（缺库回退 zopfli/zlib gzip，响应头由 `BOOTWEB_WEB_ENC` 自动声明），并在写入路径复用探测结果去掉重复魔数判断与长报错；payload 降到 125112 B，单块 128 KiB 上限余量约 5.9 KiB（uImage 131072 B）；CI 构建依赖增加 `python3-brotli`。
+7. **构建瘦身**：BootWeb 启用 `-Oz -flto -flto-partition=one` 等 LTO 精简参数，esbuild 使用 `--charset=utf8` 保留中文不再转义，静态页面嵌入用 gzip 压缩（优先 zopfli，缺库回退 zlib level 9，响应头由 `BOOTWEB_WEB_ENC` 自动声明），并在写入路径复用探测结果去掉重复魔数判断与长报错；页面以 gzip 提供而非 Brotli，避免极简嵌入式 HTTP 服务返回 Brotli 时 Chrome 触发 `ERR_CONTENT_DECODING_FAILED`；payload 127912 B，uImage 保持单块 131072 B；CI 构建依赖增加 `python3-zopfli`，移除 `python3-brotli`。
 8. **文档**：`docs/BRICK-RECOVERY.md` 重写为 Tera Term 版 BTL 救砖手册，补充 `stage2_orig_1m.bin` / `mtd1_orig.bin` 的生成方法、切片原理与校验值；`README.md`、`docs/PARTITIONS-AND-BOOT.md` 同步新布局、复用规则与引导选项说明。
 
 ## 产物

@@ -176,14 +176,14 @@ OpenWrt 中可直接用封装脚本 `zte-boot [命令]`（默认等于 `zx_bootw
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential python3 python3-brotli python3-zopfli \
+sudo apt install -y build-essential python3 python3-zopfli \
   gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
   gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 zip unzip
 # 页面压缩用 esbuild（通过 npx 调用），安装 Node.js 20+ 即可
-# 页面嵌入前优先用 Brotli q11（python3-brotli）压缩（当前约 24 KiB），
-# 缺 Brotli 时依次退回 zopfli、zlib gzip（约 27 KiB），响应头
-# Content-Encoding 按实际编码自动切换；两者都能保证 uImage 不超过
-# 安装器单块 128 KiB 上限
+# 页面嵌入前用 gzip 压缩：优先 zopfli（python3-zopfli，约 27 KiB），缺库退回
+# zlib gzip level 9。用 gzip 而非 Brotli，因为 Brotli 从这个极简嵌入式 HTTP
+# 服务返回时会在 Chrome 触发 ERR_CONTENT_DECODING_FAILED。响应头 Content-Encoding
+# 由 BOOTWEB_WEB_ENC 自动声明；压缩可保证 uImage 不超过安装器单块 128 KiB 上限
 ```
 
 ### 一键编译与打包

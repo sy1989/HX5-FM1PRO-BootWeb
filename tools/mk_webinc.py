@@ -3,11 +3,11 @@
 
 The page is compressed before embedding and served with the matching
 Content-Encoding header (BOOTWEB_WEB_ENC, see eth_httpd.c) to shrink the
-recovery image. Prefer Brotli quality 11 (python3-brotli, ~10% smaller than
-zopfli gzip on the current page) so the image stays well inside the
-installer's single 128 KiB NAND block limit; fall back to zopfli gzip, then
-zlib gzip when those modules are not installed. The chosen encoding is
-emitted as BOOTWEB_WEB_ENC so the firmware always advertises the right one.
+recovery image. Use gzip (zopfli when available, else zlib level 9): it is
+universally supported by browsers, whereas Brotli served from this tiny
+embedded HTTP stack triggered ERR_CONTENT_DECODING_FAILED in Chrome even
+though the byte stream was valid. The chosen encoding is emitted as
+BOOTWEB_WEB_ENC so the firmware always advertises the right one.
 """
 import sys
 from pathlib import Path
@@ -23,17 +23,12 @@ def main():
     data = page.render()
     enc = "gzip"
     try:
-        import brotli
-        blob = brotli.compress(data, quality=11, lgwin=24)
-        enc = "br"
+        import zopfli.gzip
+        blob = zopfli.gzip.compress(data, numiterations=15)
     except ImportError:
-        try:
-            import zopfli.gzip
-            blob = zopfli.gzip.compress(data, numiterations=15)
-        except ImportError:
-            import gzip
-            # mtime=0 keeps builds reproducible; level 9 maximizes the saving.
-            blob = gzip.compress(data, compresslevel=9, mtime=0)
+        import gzip
+        # mtime=0 keeps builds reproducible; level 9 maximizes the saving.
+        blob = gzip.compress(data, compresslevel=9, mtime=0)
     if len(blob) >= len(data):
         raise SystemExit("compression did not shrink the page; refusing to embed")
     # Emit an explicit length macro: the blob is a byte array with no NUL
