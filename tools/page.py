@@ -32,9 +32,14 @@ def _read(name):
 def _esbuild(name):
     """Minify web/<name> with esbuild, return the minified text."""
     npx = shutil.which("npx")
-    if not npx:
-        raise SystemExit("npx not found: install Node.js to run esbuild")
     src = WEB / name
+    if not npx:
+        text = src.read_text(encoding="utf-8")
+        # Lightweight fallback when Node.js/esbuild is not installed:
+        # strip block comments and leading/trailing line whitespace.
+        text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+        text = re.sub(r"(?m)^[ \t]+|[ \t]+$", "", text)
+        return re.sub(r"\n{2,}", "\n", text)
     # --charset=utf8 keeps non-ASCII text as UTF-8 instead of \uXXXX escapes
     # (~12 KB smaller raw page, ~1.7 KB smaller once compressed).
     done = subprocess.run(
@@ -66,6 +71,7 @@ def render():
     html = _read("index.html")
     if not re.search(LINK, html):
         raise ValueError("web/index.html lost its app.css link")
+    html = re.sub(r"<!--.*?-->", "", html, flags=re.S)
     html = re.sub(r"(?m)^[ \t]+", "", html)
     html = re.sub(r">\n<", "><", html)
     html = re.sub(r"\n{2,}", "\n", html)

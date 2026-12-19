@@ -526,6 +526,21 @@ static void start_http_resp(struct tcp_conn *c, int code, const char *ctype,
 	tcp_pump_tx(c);
 }
 
+__attribute__((noinline))
+static void http_send_json(struct tcp_conn *c, const char *s)
+{
+	start_http_resp(c, 200, "application/json", NULL,
+			(const uint8_t *)s, (uint32_t)bw_strlen(s), -1);
+}
+
+__attribute__((noinline))
+static void http_send_json_err(struct tcp_conn *c, char *buf, size_t sz,
+			       const char *msg)
+{
+	bsnprintf(buf, sz, "{\"ok\":false,\"msg\":\"%s\"}", msg);
+	http_send_json(c, buf);
+}
+
 static int ci_prefix(const char *s, const char *p)
 {
 	while (*p) {
@@ -827,8 +842,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 			sbuf[pos++] = '}';
 			sbuf[pos] = '\0';
 		}
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)sbuf, (uint32_t)bw_strlen(sbuf), -1);
+		http_send_json(c, sbuf);
 		return;
 	}
 
@@ -849,8 +863,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 			json_buf[pos] = '\0';
 		}
 		if (pos < 0) pos = 0;
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -899,9 +912,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 				json_buf[pos] = '\0';
 			}
 		}
-		if (pos < 0) bsnprintf(json_buf, sizeof(json_buf), "{\"ok\":false,\"msg\":\"env 过大\"}");
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		if (pos < 0) http_send_json_err(c, json_buf, sizeof(json_buf), "env 过大");
 		return;
 	}
 
@@ -925,9 +936,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 	/* ---- env export: raw 128 KiB block as a download ---- */
 	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/api/env/export") == 0) {
 		if (zxbw_env_export((uint8_t *)UPLOAD_BUF_ADDR, NAND_BLOCK_SIZE) != 0) {
-			bsnprintf(json_buf, sizeof(json_buf), "{\"ok\":false,\"msg\":\"env 导出失败\"}");
-			start_http_resp(c, 200, "application/json", NULL,
-					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			http_send_json_err(c, json_buf, sizeof(json_buf), "env 导出失败");
 		} else {
 			start_http_resp(c, 200, "application/octet-stream",
 				"Content-Disposition: attachment; filename=\"env-mtd1-0x280000-128K.bin\"\r\n",
@@ -939,9 +948,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 	/* ---- env image export: full 512 KiB skipnand (good blocks compacted) ---- */
 	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/api/env/image") == 0) {
 		if (zxbw_env_export_full((uint8_t *)UPLOAD_BUF_ADDR, ZXBW_ENV_IMAGE_SIZE) != 0) {
-			bsnprintf(json_buf, sizeof(json_buf), "{\"ok\":false,\"msg\":\"env 整区导出失败\"}");
-			start_http_resp(c, 200, "application/json", NULL,
-					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			http_send_json_err(c, json_buf, sizeof(json_buf), "env 整区导出失败");
 		} else {
 			start_http_resp(c, 200, "application/octet-stream",
 				"Content-Disposition: attachment; filename=\"env-mtd1-0x280000-512K.bin\"\r\n",
@@ -991,8 +998,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 			pos += n;
 		}
 		bsnprintf(json_buf + pos, sizeof(json_buf) - (size_t)pos, "]}");
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1030,8 +1036,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 		bsnprintf(json_buf, sizeof(json_buf),
 			  "{\"ok\":%s,\"msg\":\"%s\"}",
 			  rc == 0 ? "true" : "false", msg);
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1046,8 +1051,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 		bsnprintf(json_buf, sizeof(json_buf),
 			  "{\"ok\":%s,\"freed\":%u,\"msg\":\"%s\"}",
 			  rc == 0 ? "true" : "false", freed, msg);
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1101,8 +1105,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 				  hw_is_unicom_layout() ? "联通（G7615 联通版 11 分区）" :
 					(hw_is_telecom_layout() ? "电信（vid=91）" : "标准（HX5/移动）"));
 		}
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1126,8 +1129,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 				  "{\"ok\":%s,\"msg\":\"%s\"}",
 				  rc == 0 ? "true" : "false", msg);
 		}
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1158,8 +1160,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 		bsnprintf(json_buf, sizeof(json_buf),
 			  "{\"ok\":%s,\"msg\":\"%s\"}",
 			  rc == 0 ? "true" : "false", msg);
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1172,8 +1173,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 			bsnprintf(json_buf, sizeof(json_buf),
 				  "{\"ok\":false,\"msg\":\"env 镜像大小必须是 %u 字节，收到 %u 字节\"}",
 				  (unsigned)ZXBW_ENV_IMAGE_SIZE, (unsigned)c->rx_content_len);
-			start_http_resp(c, 200, "application/json", NULL,
-					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			http_send_json(c, json_buf);
 			return;
 		}
 		rc = zxbw_env_import_full((const uint8_t *)UPLOAD_BUF_ADDR,
@@ -1181,8 +1181,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 		bsnprintf(json_buf, sizeof(json_buf),
 			  "{\"ok\":%s,\"msg\":\"%s\"}",
 			  rc == 0 ? "true" : "false", msg);
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1229,8 +1228,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 				  kernel1_fit_header_ok(),
 				  krec, (unsigned)st.kern_start, (unsigned)st.kern_len);
 		}
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1238,8 +1236,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 		bsnprintf(json_buf, sizeof(json_buf),
 			  "{\"ok\":true,\"msg\":\"设备正在重启，请等待约 55~65 秒后访问 http://192.168.1.1/ ...\"}");
 		c->pending_reboot = 1;
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1250,8 +1247,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 		bsnprintf(json_buf, sizeof(json_buf),
 			  "{\"ok\":true,\"msg\":\"正在退出恢复台并启动系统，页面随后会断开（不重启设备）...\"}");
 		c->pending_bootcont = 1;
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1259,10 +1255,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 		static char msg[160];
 		int rc;
 		if (c->rx_content_len == 0 || c->rx_content_len > UPLOAD_MAX_SIZE) {
-			bsnprintf(json_buf, sizeof(json_buf),
-				  "{\"ok\":false,\"msg\":\"上传固件大小无效或超出限制\"}");
-			start_http_resp(c, 200, "application/json", NULL,
-					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			http_send_json_err(c, json_buf, sizeof(json_buf), "上传固件大小无效或超出限制");
 			return;
 		}
 		rc = mtd8_flash_image((const uint8_t *)UPLOAD_BUF_ADDR,
@@ -1272,8 +1265,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 		bsnprintf(json_buf, sizeof(json_buf),
 			  "{\"ok\":%s,\"msg\":\"%s\"}",
 			  rc == 0 ? "true" : "false", msg);
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1288,10 +1280,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 
 		if (c->rx_content_len == 0 || c->rx_content_len > UPLOAD_MAX_SIZE) {
 			g_fw_valid = 0;
-			bsnprintf(json_buf, sizeof(json_buf),
-				  "{\"ok\":false,\"msg\":\"上传固件大小无效或超出限制\"}");
-			start_http_resp(c, 200, "application/json", NULL,
-					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			http_send_json_err(c, json_buf, sizeof(json_buf), "上传固件大小无效或超出限制");
 			return;
 		}
 		g_fw_len = c->rx_content_len;
@@ -1301,8 +1290,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 			g_fw_valid = 0;
 			bsnprintf(json_buf, sizeof(json_buf),
 				  "{\"ok\":false,\"msg\":\"%s\"}", msg);
-			start_http_resp(c, 200, "application/json", NULL,
-					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			http_send_json(c, json_buf);
 			return;
 		}
 		g_fw_valid = 1;
@@ -1371,8 +1359,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 				  uok ? "true" : "false", why_u,
 				  0U, uok ? rres : 0U);
 		}
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1400,10 +1387,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 			int rc, has_part, erc, want_read;
 
 			if (!g_fw_valid || g_fw_len == 0) {
-				bsnprintf(json_buf, sizeof(json_buf),
-					  "{\"ok\":false,\"msg\":\"尚未上传固件，请先执行「上传并检测」\"}");
-				start_http_resp(c, 200, "application/json", NULL,
-						(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+				http_send_json_err(c, json_buf, sizeof(json_buf), "尚未上传固件，请先执行「上传并检测」");
 				return;
 			}
 			has_part = (fw_probe_image((const uint8_t *)UPLOAD_BUF_ADDR, g_fw_len,
@@ -1417,8 +1401,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 			if (rc != 0) {
 				bsnprintf(json_buf, sizeof(json_buf),
 					  "{\"ok\":false,\"msg\":\"%s\"}", msg);
-				start_http_resp(c, 200, "application/json", NULL,
-						(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+				http_send_json(c, json_buf);
 				return;
 			}
 			want_read = read_mode;
@@ -1443,8 +1426,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 						  msg);
 				}
 			}
-			start_http_resp(c, 200, "application/json", NULL,
-					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			http_send_json(c, json_buf);
 			return;
 		}
 	}
@@ -1509,8 +1491,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 			  read_mode_name(read_mode),
 			  web_bootm ? "bootweb" : "ochain", mstr);
 boot_mode_reply:
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1518,18 +1499,14 @@ boot_mode_reply:
 		static char msg[200];
 
 		if (c->rx_content_len == 0 || c->rx_content_len > FIT_MAX_SIZE) {
-			bsnprintf(json_buf, sizeof(json_buf),
-				  "{\"ok\":false,\"msg\":\"内存引导镜像大小无效或超过 31 MiB 上限\"}");
-			start_http_resp(c, 200, "application/json", NULL,
-					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			http_send_json_err(c, json_buf, sizeof(json_buf), "内存引导镜像大小无效或超过 31 MiB 上限");
 			return;
 		}
 		if (fit_validate_initramfs((const uint8_t *)UPLOAD_BUF_ADDR,
 					   c->rx_content_len, msg, sizeof(msg)) != 0) {
 			bsnprintf(json_buf, sizeof(json_buf),
 				  "{\"ok\":false,\"msg\":\"%s\"}", msg);
-			start_http_resp(c, 200, "application/json", NULL,
-					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			http_send_json(c, json_buf);
 			return;
 		}
 
@@ -1552,8 +1529,7 @@ boot_mode_reply:
 		c->pending_ramboot = 1;
 		bsnprintf(json_buf, sizeof(json_buf),
 			  "{\"ok\":true,\"msg\":\"校验通过，正在引导内存系统；页面随后会断开，断电或重启即回到原系统\"}");
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1561,10 +1537,7 @@ boot_mode_reply:
 		static char msg[160];
 		int rc;
 		if (c->rx_content_len == 0 || c->rx_content_len > BOOTWEB_MAX_UIMAGE_SIZE) {
-			bsnprintf(json_buf, sizeof(json_buf),
-				  "{\"ok\":false,\"msg\":\"BootWeb 镜像大小无效或超过 256 KiB 上限\"}");
-			start_http_resp(c, 200, "application/json", NULL,
-					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			http_send_json_err(c, json_buf, sizeof(json_buf), "BootWeb 镜像大小无效或超过 256 KiB 上限");
 			return;
 		}
 		rc = bootweb_self_update((const uint8_t *)UPLOAD_BUF_ADDR,
@@ -1574,8 +1547,7 @@ boot_mode_reply:
 		bsnprintf(json_buf, sizeof(json_buf),
 			  "{\"ok\":%s,\"msg\":\"%s\"}",
 			  rc == 0 ? "true" : "false", msg);
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1591,10 +1563,7 @@ boot_mode_reply:
 				break;
 		}
 		if (!has_digit || (*p != '\0' && *p != '&')) {
-			bsnprintf(json_buf, sizeof(json_buf),
-				  "{\"ok\":false,\"msg\":\"无效的分区编号参数\"}");
-			start_http_resp(c, 200, "application/json", NULL,
-					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			http_send_json_err(c, json_buf, sizeof(json_buf), "无效的分区编号参数");
 			return;
 		}
 		/* 可选 &mode=padnand|skipnand|oob；缺省 0=自动 */
@@ -1606,18 +1575,12 @@ boot_mode_reply:
 			else if (bw_strncmp(p, "&mode=oob", 9) == 0)
 				mode = 3;
 			else if (bw_strncmp(p, "&mode=auto", 10) != 0) {
-				bsnprintf(json_buf, sizeof(json_buf),
-					  "{\"ok\":false,\"msg\":\"无效的还原模式参数\"}");
-				start_http_resp(c, 200, "application/json", NULL,
-						(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+				http_send_json_err(c, json_buf, sizeof(json_buf), "无效的还原模式参数");
 				return;
 			}
 		}
 		if (c->rx_content_len == 0 || c->rx_content_len > RESTORE_MAX_SIZE) {
-			bsnprintf(json_buf, sizeof(json_buf),
-				  "{\"ok\":false,\"msg\":\"上传备份文件大小无效或超出 100 MiB 上限\"}");
-			start_http_resp(c, 200, "application/json", NULL,
-					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+			http_send_json_err(c, json_buf, sizeof(json_buf), "上传备份文件大小无效或超出 100 MiB 上限");
 			return;
 		}
 		rc = mtd_restore_partition((uint32_t)mtd_idx, (const uint8_t *)UPLOAD_BUF_ADDR,
@@ -1627,8 +1590,7 @@ boot_mode_reply:
 		bsnprintf(json_buf, sizeof(json_buf),
 			  "{\"ok\":%s,\"msg\":\"%s\"}",
 			  rc == 0 ? "true" : "false", msg);
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1641,8 +1603,7 @@ boot_mode_reply:
 		bsnprintf(json_buf, sizeof(json_buf),
 			  "{\"ok\":%s,\"msg\":\"%s\"}",
 			  rc == 0 ? "true" : "false", msg);
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1656,11 +1617,7 @@ boot_mode_reply:
 		 * body 为空 = 常规还原: 依赖设备上现存的有效槽位 (A/B 任一)。 */
 		if (c->rx_content_len > 0) {
 			if (c->rx_content_len > BOOTWEB_MAX_UIMAGE_SIZE) {
-				bsnprintf(json_buf, sizeof(json_buf),
-					  "{\"ok\":false,\"msg\":\"镜像超过 256 KiB 上限\"}");
-				start_http_resp(c, 200, "application/json", NULL,
-						(const uint8_t *)json_buf,
-						(uint32_t)bw_strlen(json_buf), -1);
+				http_send_json_err(c, json_buf, sizeof(json_buf), "镜像超过 256 KiB 上限");
 				return;
 			}
 			img = (const uint8_t *)UPLOAD_BUF_ADDR;
@@ -1673,8 +1630,7 @@ boot_mode_reply:
 		bsnprintf(json_buf, sizeof(json_buf),
 			  "{\"ok\":%s,\"msg\":\"%s\"}",
 			  rc == 0 ? "true" : "false", msg);
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1692,8 +1648,7 @@ boot_mode_reply:
 		bsnprintf(json_buf, sizeof(json_buf),
 			  "{\"ok\":%s,\"msg\":\"%s\"}",
 			  rc == 0 ? "true" : "false", msg);
-		start_http_resp(c, 200, "application/json", NULL,
-				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		http_send_json(c, json_buf);
 		return;
 	}
 
