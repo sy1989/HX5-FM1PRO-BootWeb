@@ -3529,17 +3529,14 @@ int fw_probe_image(const uint8_t *img, size_t img_len,
 	return -1;
 }
 
+/* 实际写入: 前置格式识别/拒绝已由调用方 mtd8_flash_image 的 fw_probe_image
+ * 完成, 这里只按已识别的格式分发写入, 不重复魔数判断与报错. 仍保留写入
+ * 特有的安全红线 (内核/UBI 尺寸对分区、DTB 匹配). */
 static int mtd8_flash_image_inner(const uint8_t *img, size_t img_len, int reuse,
 				  char *msg_buf, size_t msg_sz)
 {
 	/* 所有可接受格式最终都经 flash_raw_ubi_to_part 整区重建 UBI,
 	 * 无须预先按旧布局擦一遍 (布局以固件 DTB 声明为准). */
-	if (img_len >= 512 && be32_r(img) == UBI_EC_MAGIC) {
-		bsnprintf(msg_buf, msg_sz,
-			  "纯 UBI 镜像不含内核 FIT/DTB，无法识别分区布局，拒绝写入"
-			  "（请上传含 FIT 内核的 sysupgrade.tar 或 kernel+UBI 组合包）");
-		return -1;
-	}
 	if (img_len >= 1024 && bw_memcmp(img + 257, "ustar", 5) == 0) {
 		struct sysupgrade_parts pt;
 		uint8_t *synth;
@@ -3554,37 +3551,27 @@ static int mtd8_flash_image_inner(const uint8_t *img, size_t img_len, int reuse,
 		 * when the package carries one (red-line checked). */
 		if (sysupgrade_scan(img, img_len, &pt, msg_buf, msg_sz) != 0)
 			return -1;
-		if (pt.kern) {
-			dts = apply_dts_layout(pt.kern, pt.kern_len,
-					       pt.root_ubi ? pt.root_ubi
-							   : pt.root_squash,
-					       pt.root_ubi ? pt.ubi_len
-							   : pt.squash_len,
-					       msg_buf, msg_sz);
-			if (dts < 0)
-				return -1;
-			kiu = s_dtb_kern_ro;
-		} else {
-			bsnprintf(msg_buf, msg_sz,
-				  "sysupgrade 包内没有 FIT 内核，无法按包内 DTB 识别分区布局，拒绝写入"
-				  "（需要 FIT 内核 + SquashFS 或 FIT 内核 + UBI 镜像）");
+		/* 探测已保证 tar 含 FIT 内核 (pt.kern 必非空). */
+		dts = apply_dts_layout(pt.kern, pt.kern_len,
+				       pt.root_ubi ? pt.root_ubi
+						   : pt.root_squash,
+				       pt.root_ubi ? pt.ubi_len
+						   : pt.squash_len,
+				       msg_buf, msg_sz);
+		if (dts < 0)
 			return -1;
-		}
-		if (pt.kern && (pt.kern_len < 64 ||
-				pt.kern_len > FIT_MAX_SIZE ||
-				(dts == 1 &&
-				 pt.kern_len >
-					 (size_t)g_kern_nr_blks * NAND_BLOCK_SIZE))) {
+		kiu = s_dtb_kern_ro;
+		/* 写入安全红线: 内核长度必须在合理范围且不超内核区. */
+		if (pt.kern_len < 64 ||
+		    pt.kern_len > FIT_MAX_SIZE ||
+		    (dts == 1 &&
+		     pt.kern_len >
+			     (size_t)g_kern_nr_blks * NAND_BLOCK_SIZE)) {
 			bsnprintf(msg_buf, msg_sz,
 				  "固件包内核长度无效 (%u 字节，需 64B ~ min(FIT 上限 %u MiB, 内核区 %u MiB))",
 				  (unsigned)pt.kern_len,
 				  (unsigned)(FIT_MAX_SIZE / 1024U / 1024U),
 				  (unsigned)((uint32_t)g_kern_nr_blks * NAND_BLOCK_SIZE / 1024U / 1024U));
-			return -1;
-		}
-		if (pt.uimage_seen && !pt.kern) {
-			bsnprintf(msg_buf, msg_sz,
-				  "固件包内核是 uImage（引导链只接受 FIT 内核），无法刷写");
 			return -1;
 		}
 		if (pt.root_ubi &&
@@ -3742,22 +3729,9 @@ static int mtd8_flash_image_inner(const uint8_t *img, size_t img_len, int reuse,
 		 * present (red-line checked); otherwise the current layout.
 		 * FIT-only by design: the boot fallback loader (and U-Boot's
 		 * bootm 0x88000000) only accepts FIT images in RAM. */
+		/* kern_len / ubi_off 合法性已由探测校验，这里直接取用。 */
 		kern_len = be32_r(img + 4);
-		if (kern_len < 64 || kern_len > img_len ||
-		    kern_len > FIT_MAX_SIZE) {
-			bsnprintf(msg_buf, msg_sz,
-				  "组合包内核长度无效 (%u 字节，需 ≤ FIT 上限 %u MiB)",
-				  kern_len, (unsigned)(FIT_MAX_SIZE / 1024U / 1024U));
-			return -1;
-		}
 		ubi_off = (kern_len + NAND_BLOCK_SIZE - 1U) & ~(uint32_t)(NAND_BLOCK_SIZE - 1U);
-		if (img_len < (size_t)ubi_off + 2U * NAND_BLOCK_SIZE ||
-		    be32_r(img + ubi_off) != UBI_EC_MAGIC ||
-		    ((img_len - (size_t)ubi_off) % NAND_BLOCK_SIZE) != 0) {
-			bsnprintf(msg_buf, msg_sz,
-				  "识别到裸 FIT 内核但未找到合法 UBI 部分：请上传 kernel+UBI 组合包（内核 FIT 在前、UBI# 镜像按 128 KiB 对齐紧跟其后），或 sysupgrade.tar / factory-ubi.bin；单独的 FIT 请用「引导内存镜像」试跑");
-			return -1;
-		}
 		/* 包内 DTB 声明的分区位置优先；没有声明则回退当前布局 */
 		dts = apply_dts_layout(img, kern_len, img + ubi_off,
 				       img_len - (size_t)ubi_off,
@@ -3776,13 +3750,7 @@ static int mtd8_flash_image_inner(const uint8_t *img, size_t img_len, int reuse,
 		return flash_kernel1_plus_ubi(img, img_len, kern_len, ubi_off,
 					      dts == 0, reuse, msg_buf, msg_sz);
 	}
-	if (img_len >= 4096 && be32_r(img) == 0x27051956U) {
-		bsnprintf(msg_buf, msg_sz,
-			  "裸 uImage 内核不支持持久刷写（引导链只从内存 bootm FIT）：请改用 FIT 内核的组合包，或 sysupgrade.tar / factory-ubi.bin");
-		return -1;
-	}
-	bsnprintf(msg_buf, msg_sz,
-		  "不支持的固件格式：需要含 FIT 内核（包内 DTB 声明分区表）的 sysupgrade.tar 或 kernel+UBI 组合包（FIT 在前、UBI# 紧跟）；识别不了分区布局的一律拒绝");
+	/* 其余格式 (uImage / 未知) 已由探测拒绝，正常流程不会到达此处。 */
 	return -1;
 }
 
@@ -3796,8 +3764,11 @@ int mtd8_flash_image(const uint8_t *img, size_t img_len, int reuse,
 	struct fw_probe pr;
 	int has_kpart, rc;
 
-	has_kpart = (fw_probe_image(img, img_len, &pr, msg_buf, msg_sz) == 0 &&
-		     pr.has_kernel_part);
+	/* 前置格式/布局识别统一在探测层完成：失败时 msg_buf 已是原因，
+	 * 直接拒绝，不再进入 inner 重复一遍魔数判断与报错分支。 */
+	if (fw_probe_image(img, img_len, &pr, msg_buf, msg_sz) != 0)
+		return -1;
+	has_kpart = pr.has_kernel_part;
 	rc = mtd8_flash_image_inner(img, img_len, reuse, msg_buf, msg_sz);
 	if (rc != 0)
 		return rc;
