@@ -36,10 +36,15 @@ def main():
             blob = gzip.compress(data, compresslevel=9, mtime=0)
     if len(blob) >= len(data):
         raise SystemExit("compression did not shrink the page; refusing to embed")
+    # Emit an explicit length macro: the blob is a byte array with no NUL
+    # terminator, so callers must send exactly BOOTWEB_HTML_LEN bytes.
+    # Never use sizeof(BOOTWEB_HTML)-1 here (that truncates the last byte and
+    # makes the browser fail with ERR_CONTENT_DECODING_FAILED).
     out.write_text(
         "#define BOOTWEB_WEB_ENC \"" + enc + "\"\n"
         "static const unsigned char BOOTWEB_HTML[]={" +
-        ",".join(str(b) for b in blob) + "};\n",
+        ",".join(str(b) for b in blob) + "};\n"
+        "#define BOOTWEB_HTML_LEN " + str(len(blob)) + "U\n",
         encoding="utf-8", newline="\n")
     pct = 100 * len(blob) // len(data)
     print(f"web.inc: raw={len(data)} B, {enc}={len(blob)} B ({pct}% of raw)")

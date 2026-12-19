@@ -759,10 +759,12 @@ static void dispatch_http_request(struct tcp_conn *c)
 	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/") == 0) {
 		/* BOOTWEB_HTML is compressed with BOOTWEB_WEB_ENC ("br" or
 		 * "gzip", see tools/mk_webinc.py); the browser decodes it. */
+		/* BOOTWEB_HTML is a byte array (no NUL terminator); send the
+		 * full blob.  Truncating one byte breaks Brotli/gzip decoding. */
 		start_http_resp(c, 200, "text/html; charset=utf-8",
 				"Content-Encoding: " BOOTWEB_WEB_ENC "\r\n",
 				(const uint8_t *)BOOTWEB_HTML,
-				(uint32_t)(sizeof(BOOTWEB_HTML) - 1U), -1);
+				(uint32_t)BOOTWEB_HTML_LEN, -1);
 		return;
 	}
 
