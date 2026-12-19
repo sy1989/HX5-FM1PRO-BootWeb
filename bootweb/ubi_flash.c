@@ -2620,7 +2620,13 @@ static int probe_dts_layout(const uint8_t *kern, size_t kern_len,
 	pr->kern_start_blk = ko / NAND_BLOCK_SIZE;
 	pr->kern_blks = ks / NAND_BLOCK_SIZE;
 	pr->ubi_start_blk = uo / NAND_BLOCK_SIZE;
-	pr->ubi_blks = us / NAND_BLOCK_SIZE;
+	/* 显示落点按实际写入区: 内核区 = kernel 起点到 UBI 起点(含 bootmeta 空隙),
+	 * 统一 UBI 区 = UBI 起点到 flash 尾(涵盖 rootfs+rootfs_data+bbt)。
+	 * 与 apply_dts_layout -> bw_layout_set -> layout_apply 的 g_*_nr_blks 一致;
+	 * DTB 声明的单个 rootfs 分区大小另存 ubi_part_mb 供显示, 不再当作写入区。 */
+	pr->ubi_blks = (flash_bytes - uo) / NAND_BLOCK_SIZE;
+	pr->kern_part_mb = ks / 1024U / 1024U;
+	pr->ubi_part_mb = us / 1024U / 1024U;
 	return 0;
 }
 

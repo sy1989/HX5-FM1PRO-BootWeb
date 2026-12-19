@@ -466,8 +466,9 @@ struct fw_probe {
 	int has_kernel_part;	/* 1=内核独立分区(委托引导可用) */
 	int dts;		/* 0=包内 DTB 声明已解析 -1=声明违规(拒绝) 1=无声明 */
 	uint32_t kern_start_blk, kern_blks;	/* 落点: DTB 声明或当前布局 */
-	uint32_t ubi_start_blk, ubi_blks;
-	uint32_t kern_mb, ubi_mb;		/* 包内内核 / UBI 部分大小 */
+	uint32_t ubi_start_blk, ubi_blks;	/* 实际写入区(统一 UBI 到 flash 尾)块数 */
+	uint32_t kern_mb, ubi_mb;		/* 包内内核 / UBI 镜像写入大小( MiB ) */
+	uint32_t kern_part_mb, ubi_part_mb;	/* DTB 声明的分区大小( MiB ) */
 };
 int fw_probe_image(const uint8_t *img, size_t img_len,
 		   struct fw_probe *pr, char *msg_buf, size_t msg_sz);

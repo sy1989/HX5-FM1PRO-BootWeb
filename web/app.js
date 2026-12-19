@@ -263,17 +263,27 @@ function applyProbe(j){
   var reuseRow=$('sysReuseRow'),reuseChk=$('sysReuseChk'),reuseSt=$('sysReuseSt');
   var kindTxt=j.kind==='combo'?'kernel+UBI 组合包（内核独立分区）'
              :'UBI 型固件（内核在 UBI 卷内，无独立分区）';
-  var txt='识别: '+kindTxt+'；内核 '+j.kern_mb+'M，UBI '+j.ubi_mb+'M。'
+  var txt='识别: '+kindTxt+'；内核镜像 '+j.kern_mb+'M，UBI 镜像 '+j.ubi_mb+'M。'
     +(j.kind==='combo'
       ?'内核 FIT 裸写内核槽，UBI 镜像写 UBI 区；仅 mtd1（U-Boot 区）不写'
       :'合成 UBI 卷写入，仅 mtd1（U-Boot 区）不写，内核进 UBI 卷');
-  /* 写入布局单独一行、加色标明 */
+  /* 写入布局单独一行、加色标明。三个数字同时给出, 避免"跨度按分区画、
+   * 括号却写镜像大小"的自相矛盾:
+   *   DTB分区 = 固件包 DTB 声明的单个分区大小 (kern_part_mb/ubi_part_mb, 无声明=0)
+   *   整区    = 实际擦写范围 (blocks*128K), UBI 是从起点到 flash 尾的统一区
+   *   写入    = 镜像本身大小 (kern_mb/ubi_mb) */
+  function spanDetail(start,blocks,partMb,writeMb){
+    var whole=blocks*128/1024, s='';
+    if(partMb) s+='DTB分区 '+partMb+'M / ';
+    s+='整区 '+whole+'M，写入 '+writeMb+'M';
+    return mtdSpanC(start,blocks)+'（'+s+'）';
+  }
   var lay=j.kind==='combo'
-    ?('写入布局: 内核槽 '+mtdSpanC(j.kern_start,j.kern_blocks)
-      +'（'+(j.kern_blocks*128/1024)+'M）+ UBI 区 '+mtdSpanC(j.ubi_start,j.ubi_blocks)
-      +'（'+j.ubi_mb+'M，整区重建）'+(j.dts===0?'，按包内 DTB 声明':'，自动探测'))
-    :('写入布局: OpenWrt UBI 区 '+mtdSpanC(j.ubi_start,j.ubi_blocks)
-      +'（'+j.ubi_mb+'M，整区重建，覆盖原厂静态分区）');
+    ?('写入布局: 内核槽 '+spanDetail(j.kern_start,j.kern_blocks,j.kern_part_mb,j.kern_mb)
+      +' + UBI 区 '+spanDetail(j.ubi_start,j.ubi_blocks,j.ubi_part_mb,j.ubi_mb)+'（整区重建）'
+      +(j.dts===0?'，按包内 DTB 声明':'，自动探测'))
+    :('写入布局: OpenWrt UBI 区 '+spanDetail(j.ubi_start,j.ubi_blocks,j.ubi_part_mb,j.ubi_mb)
+      +'（整区重建，覆盖原厂静态分区）');
   if(pr){pr.hidden=false;pr.textContent=txt;}
   if(ply){ply.hidden=false;ply.textContent=lay;}
   if(reuseRow){

@@ -787,10 +787,13 @@ uint32_t g_ubi_min_good;
 
 static void layout_apply(uint32_t kern_start, uint32_t ubi_start)
 {
-	if (kern_start < KERNEL1_START_BLK ||
+	/* 下限与写保护 / probe 统一到 FLASH_WRITE_FLOOR_OFF(块24, mtd1 U-Boot 段尾)。
+	 * 旧实现用 KERNEL1_START_BLK(184) 兜底, 会把固件 DTB 声明的 kernel@104
+	 * 打回 OEM 布局, 造成"探测放行但写入落点错位"。 */
+	if (kern_start < FLASH_WRITE_FLOOR_OFF / NAND_BLOCK_SIZE ||
 	    ubi_start < kern_start + 8U ||
 	    ubi_start > NAND_TOTAL_BLOCKS - 8U) {
-		kern_start = KERNEL1_START_BLK;	/* 兜底: 红线边界 */
+		kern_start = FLASH_WRITE_FLOOR_OFF / NAND_BLOCK_SIZE;
 		ubi_start = oem_ubi_start_blk();
 	}
 	g_kern_start_blk = kern_start;

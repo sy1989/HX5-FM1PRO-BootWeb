@@ -1196,13 +1196,16 @@ static void dispatch_http_request(struct tcp_conn *c)
 			bsnprintf(json_buf, sizeof(json_buf),
 				  "{\"ok\":true,\"kind\":\"%s\",\"kernel_part\":%d,\"dts\":%d,"
 				  "\"kern_start\":%u,\"kern_blocks\":%u,\"ubi_start\":%u,\"ubi_blocks\":%u,"
-				  "\"kern_mb\":%u,\"ubi_mb\":%u,\"boot_default\":\"%s\",\"boot_locked\":%d,"
+				  "\"kern_mb\":%u,\"ubi_mb\":%u,"
+				  "\"kern_part_mb\":%u,\"ubi_part_mb\":%u,"
+				  "\"boot_default\":\"%s\",\"boot_locked\":%d,"
 				  "\"ubi_ok\":%s,\"kern_res\":%u,\"rootfs_res\":%u,"
 				  "\"msg\":\"已上传并识别\"}",
 				  kind, pr.has_kernel_part, pr.dts,
 				  (unsigned)pr.kern_start_blk, (unsigned)pr.kern_blks,
 				  (unsigned)pr.ubi_start_blk, (unsigned)pr.ubi_blks,
 				  (unsigned)pr.kern_mb, (unsigned)pr.ubi_mb,
+				  (unsigned)pr.kern_part_mb, (unsigned)pr.ubi_part_mb,
 				  boot_def, locked,
 				  uok ? "true" : "false", uok ? kres : 0, uok ? rres : 0);
 		}
