@@ -135,13 +135,18 @@
 #define ZXBW_LAYOUT_AUTO	0x00U
 #define ZXBW_LAYOUT_OEM		0x02U
 #define ZXBW_LAYOUT_COMPACT	0x04U
-/* reserved0 bit3: 自定义 o 链引导 (独立 kernel 分区裸 FIT)。
- * 置位时 env `o` 自定义链在启动 BootWeb 前 `nand read 0x88000000 $(kstart)
- * $(klen)` 整区预读内核分区, BootWeb 交回后由 o 链末尾
- * `setenv bootargs; bootm 0x88000000` 引导; 关则由 BootWeb 读内核入 RAM
- * 后交回(o 链末尾同样 bootm 0x88000000 接手)。仅对内核独立分区固件有
- * 意义; UBI 为主引导源的刷写成功后自动清除此位。bootcmd 永不改写。 */
-#define ZXBW_OCHAIN_MASK	0x08U
+/* 内核读取方式 (由 env `o` 链形态推断, 不占用 state 位):
+ *   READ_WEB : BootWeb 自己读内核入 RAM (FIT / UBI 均可);
+ *   READ_PRE : o 链在启动 BootWeb 前 `nand read` 内核分区
+ *              (仅独立 kernel 分区裸 FIT 有意义);
+ *   READ_POST: o 链在 BootWeb 交回后 `nand read 内核分区; bootm`
+ *              (仅独立 kernel 分区裸 FIT 有意义, bootm 只能在 o 链);
+ * bootm 位置也由链尾 `bootm 0x88000000` 是否存在推断:
+ *   有=o 链末尾 bootm (web_bootm=0); 无=BootWeb 读入后直接 bootm (web_bootm=1)。
+ * bootcmd 永不改写。 */
+#define ZXBW_READ_WEB		0
+#define ZXBW_READ_PRE		1
+#define ZXBW_READ_POST		2
 #define UBI_DEFAULT_SEQ		0x5a584257U
 
 #define BOOTWEB_VERSION		"v2.0"
@@ -382,16 +387,24 @@ int zxbw_env_o_boots_kernel(void);
  * 表示未装第三方系统，仅退出交回原厂引导。0=成功(或本就没有)。 */
 int zxbw_env_clear_recipe(void);
 
-/* 只读检查 env `o` 是否等于自定义 o 链模板
- * (preload=1: 启动 BootWeb 前整区 nand read 内核分区; preload=0: 不读内核)。
- * 1=一致。U-Boot 本次开机已读走旧 env, 刚写入的链下次开机才生效 —— 不一致
- * 时开机链不得直接交回, 须由 BootWeb 本次自己读内核后再交回。 */
-int uboot_env_ochain_ok(int preload);
-/* 设置引导方式并同步 env `o` 自定义链:
- * ochain=1: 自定义 o 链引导 (启动 BootWeb 前整区 nand read 内核分区);
- * ochain=0: BootWeb 读内存引导 (o 链只启动 BootWeb, 内核由 BootWeb 读入后交回)。
- * bootcmd 始终不动 (保持原厂值)。 */
-int uboot_env_apply_boot_mode(int ochain);
+/* 只读检查 env `o` 是否等于按引导选项生成的 o 链模板
+ * (read_mode: READ_WEB/READ_PRE/READ_POST; web_bootm: 0=o 链末尾 bootm,
+ * 1=BootWeb 直接 bootm)。1=一致。 */
+int uboot_env_ochain_ok(int read_mode, int web_bootm);
+/* 只读比较给定 o 链文本 (如开机快照) 是否等于按引导选项生成的模板。 */
+int uboot_ochain_is(const char *o_text, int read_mode, int web_bootm);
+/* 从 o 链文本解析引导选项 (不读 state): 匹配 5 种模板则返回 0 并填
+ * read_mode/web_bootm; 不匹配(手动编辑链) 返回 -1 且按 web + o 链 bootm 处理。 */
+int uboot_ochain_parse(const char *o_text, int *read_mode, int *web_bootm);
+/* 读 env `o` 解析当前引导方式 (无 state 记录)。 */
+int uboot_env_o_mode(int *read_mode, int *web_bootm);
+/* 设置引导方式: 仅重写 env `o` 链 (不再改 state), bootcmd 始终不动:
+ * READ_WEB  BootWeb 自己读内核 (FIT/UBI 均可);
+ * READ_PRE  o 链在启动 BootWeb 前 nand read 内核分区 (独立分区裸 FIT);
+ * READ_POST o 链在 BootWeb 交回后 nand read 内核分区并 bootm (仅独立分区 FIT);
+ * web_bootm=0 BootWeb 交回 o 链末尾 bootm; web_bootm=1 BootWeb 读入后直接 bootm
+ * (READ_POST 强制 0)。 */
+int uboot_env_apply_boot_mode(int read_mode, int web_bootm);
 int zxbw_load_state(struct zxbw_state *st);
 int zxbw_save_state(const struct zxbw_state *st);
 
@@ -413,9 +426,6 @@ int bw_layout_select(uint32_t which);	/* BW_LAYOUT_OEM/COMPACT/AUTO, 持久化; 
  * 并清除手动锁——下次开机按 env 记录/探测。 */
 void bw_layout_set(uint32_t kern_start, uint32_t kern_nr,
 		   uint32_t ubi_start, uint32_t ubi_nr, uint32_t rootfs_nr);
-/* 自定义 o 链引导状态读取(reserved0 bit3)。置位/清位与 env o 自定义链
- * 形态的同步统一走 ubi_flash.c 的 uboot_env_apply_boot_mode()。 */
-int bw_bootochain_get(void);
 /* 原厂分区布局: 从 U-Boot env 的 bootcmd 提取 vid, 映射到标准/电信布局。
  * 返回 vid 数值(155/141/91), 无法识别返回 0。结果缓存, 首次调用时探测。 */
 uint32_t hw_partition_vid(void);
@@ -461,12 +471,18 @@ int bootweb_boot_installed_fit(const uint8_t *fit, size_t fit_len,
 			       char *msg_buf, size_t msg_sz);
 int mtd8_flash_image(const uint8_t *img, size_t img_len, int reuse,
 		     char *msg_buf, size_t msg_sz);
-/* 利用之前 UBI 卷（SG350H 语义）：卷表健康且新卷装得下预留时只擦已映射
- * PEB 就地重写，rootfs_data 一并清空。probe 返回 1 表示区里有健康卷表。 */
-int ubi_reuse_probe(uint32_t *kern_res, uint32_t *rootfs_res);
-int ubi_reuse_write(const uint8_t *kern, size_t kern_len,
-		    const uint8_t *root, size_t root_len,
-		    char *msg_buf, size_t msg_sz);
+/* 利用已有 UBI 卷（FIT+SquashFS 两卷布局）：直接以固件 DTS 声明的 UBI
+ * 区间 [ubi_start_blk, +ubi_blks) 读取 NAND，核对现存 UBI 是否与该布局
+ * 相符（起点/范围/卷表 rootfs 预留==root_lebs/两卷映射完整）。相符则只
+ * 擦写旧 rootfs/rootfs_data 映射 PEB 就地更新。probe 返回 1=符合可复用
+ * (0=不符, why_buf 给原因)；write 返回 0=完成，1=不符(回退全量重建)，
+ * -1=写入出错。 */
+int ubi_fit_squash_reuse_probe(uint32_t root_lebs, uint32_t ubi_start_blk,
+			       uint32_t ubi_blks, uint32_t *rootfs_res,
+			       char *why_buf, size_t why_sz);
+int ubi_fit_squash_reuse_write(const uint8_t *root, size_t root_len,
+			       uint32_t ubi_start_blk, uint32_t ubi_blks,
+			       char *msg_buf, size_t msg_sz);
 /* 清空配置（factoryreset 等价）：只把 rootfs_data 卷已映射的 LEB 擦成空闲块，
  * 不动 kernel/rootfs/卷表/本就空闲的 PEB，不重建 UBI、不换固件。返回释放块数
  * 经 *freed 输出；卷表缺失/无 rootfs_data 时返回 -1 并写 msg。 */
@@ -485,10 +501,14 @@ struct fw_probe {
 	uint32_t rootfs_start_blk, rootfs_blks;	/* rootfs 分区 */
 	uint32_t rdata_start_blk, rdata_blks;	/* rootfs_data 分区 (0=无拆分) */
 	uint32_t kern_mb, ubi_mb;		/* 包内内核 / UBI 镜像写入大小( MiB ) */
+	uint32_t rootfs_lebs;		/* FIT+SquashFS: 新 rootfs 卷需要 LEB 数 (0=不适用) */
 	uint32_t kern_part_mb, ubi_part_mb;	/* 内核 / 统一 UBI 分区大小( MiB ) */
 	uint32_t rootfs_part_mb, rdata_part_mb;	/* rootfs / rootfs_data 分区大小( MiB ) */
 	char kern_label[16];	/* 自动识别出的 kernel 槽 DTB label (如 kernel/kernel1) */
 	char ubi_label[24];	/* 自动识别出的 UBI 区 DTB label (rootfs+rootfs_data/ubi/kernel2) */
+	int kern_in_ubi;	/* 1=kernel 槽只读(原厂保留), 内核在 UBI kernel 卷(不写 kernel 分区) */
+	int rdata_dedicated;	/* 1=rootfs 为单卷 linux,ubi + 独立 rootfs_data 分区 */
+	int rdata_ubi_ok;	/* 独立 rootfs_data 分区已有有效 UBI + rootfs_data 卷 */
 };
 int fw_probe_image(const uint8_t *img, size_t img_len,
 		   struct fw_probe *pr, char *msg_buf, size_t msg_sz);

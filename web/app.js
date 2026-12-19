@@ -49,7 +49,7 @@ var OEM_PT_UNICOM=[
 ];
 var OEM_PT=OEM_PT_STD;  /* 当前生效表, 随布局切换; modeCheck/renderPartNav 均引用它 */
 function mtdNo(i){return i+MTD_OFFSET;}
-function notice(msg){var e=$('notice');if(!e)return;e.hidden=!msg;e.textContent=msg||'';}
+function notice(msg,kind){var e=$('notice');if(!e)return;e.hidden=!msg;e.textContent=msg||'';e.className=kind==='ok'?'ok':(kind==='bad'?'bad':'warning');}
 /* 升级按钮旁的独立提示区: 与顶部 notice 分开, 成功/失败就地可见。
  * kind='good' 绿 / 'bad' 红 / 空为普通灰。 */
 function upgNoteSet(msg,kind){var e=$('upgNote');if(!e)return;e.textContent=msg||'';e.className='hint'+(kind?(' '+kind):'');}
@@ -203,11 +203,15 @@ function restorePart(i){
   var sel=$('md'+i),mode=(sel&&sel.value)?sel.value:'';
   var modeTxt=mode==='padnand'?'padnand（等大补 FF）':(mode==='skipnand'?'skipnand（紧凑跳坏块）':(mode==='oob'?'oob（带 spare 2048+128，只写主区）':mode));
   if(!confirm('确认把 '+f.files[0].name+' 还原到 mtd'+n+' '+name+'？\n镜像模式：'+modeTxt+'（按好块顺序写入并逐页回读校验）\n该操作会擦写 Flash，过程中请勿断电。'))return;
-  busy(true);setHidden('rr'+i,false);$('rst'+i).textContent='正在上传并还原 mtd'+n+' '+name+'...';
+  busy(true);setHidden('rr'+i,false);
+  $('rst'+i).className='hint';$('rst'+i).textContent='正在上传并还原 mtd'+n+' '+name+'...';
   var url='/api/restore_mtd?mtd='+i+(mode?'&mode='+mode:'');
   postFile(url,f,function(r){setProgress($('rbar'+i),r);}).then(function(j){
-    busy(false);$('rst'+i).textContent=j.ok?(j.msg||'还原完成'):('失败: '+j.msg);notice(j.ok?'':'还原失败: '+j.msg);
-  }).catch(function(j){busy(false);$('rst'+i).textContent='失败: '+(j.msg||'传输中断');notice('还原失败');});
+    busy(false);
+    $('rst'+i).className='hint '+(j.ok?'good':'bad');
+    $('rst'+i).textContent=j.ok?('✓ 写入成功：'+(j.msg||'还原完成')):('失败: '+j.msg);
+    notice(j.ok?('mtd'+n+' '+name+' 写入成功，原厂分区已还原'):('还原失败: '+j.msg),j.ok?'ok':'bad');
+  }).catch(function(j){busy(false);$('rst'+i).className='hint bad';$('rst'+i).textContent='失败: '+(j.msg||'传输中断');notice('还原失败','bad');});
 }
 /* 块号(128KiB) -> 覆盖的原厂 mtd 分区映射。基于 OEM_PT 预计算块区间，
  * UBI 区写入会整区重建，覆盖其中的 mtd8–11 全部原厂分区，必须如实标出。 */
@@ -245,8 +249,69 @@ function mtdSpanC(s,n){
   return out.join('+')||'?';
 }
 function startM(blk){var m=(blk||0)*128/1024;return (+m.toFixed(3))+'M';}
+function readModeLong(read){
+  if(read==='pre')return 'BootWeb 启动前 nand read';
+  if(read==='post')return 'BootWeb 启动后 nand read';
+  return 'BootWeb 读内核';
+}
+function bootModeLong(read,bootm){
+  return readModeLong(read)+(bootm==='bootweb'?' + BootWeb 直接 bootm':' + BootWeb 退出后 o 链 bootm');
+}
+function readNote(read,rawOk){
+  if(!rawOk)return '由 BootWeb 读取内核（UBI 卷）';
+  if(read==='pre')return 'BootWeb 启动前 nand read 内核分区';
+  if(read==='post')return 'BootWeb 启动后 nand read 内核分区';
+  return '由 BootWeb 读取内核';
+}
+function bootmNote(bootm){
+  return bootm==='bootweb'?'由 BootWeb 直接 bootm':'BootWeb 退出后由 o 链 bootm';
+}
+function showPairNote(sys,prefix,read,bootm,rawOk){
+  var rn=$(sys?'sysReadNote':'bmReadNote');
+  var bn=$(sys?'sysBootmNote':'bmBootmNote');
+  var tag=$(sys?'sysBootTag':'bmBootTag');
+  if(rn)rn.textContent=readNote(read,rawOk);
+  if(bn)bn.textContent=bootmNote(bootm);
+  if(tag)tag.textContent=prefix||'';
+}
+function syncBootPair(rsel,bsel,rawOk,read,bootm,changed){
+  if(!rsel||!bsel)return;
+  rsel.dataset.rawOk=rawOk?'1':'0';
+  var opPre=rsel.querySelector('option[value="pre"]');
+  var opPost=rsel.querySelector('option[value="post"]');
+  var ow=bsel.querySelector('option[value="bootweb"]');
+  if(!rawOk&&read!=='web')read='web';
+  if(read!=='pre'&&read!=='post')read='web';
+  if(bootm!=='bootweb')bootm='ochain';
+  /* 只有 nand 后读(post) 不能配 BootWeb 直接 bootm；bootm 选项始终可选。
+   * 选 bootm=BootWeb 时若当前是 post 自动切到 web；选 post 时若 bootm=bootweb 自动切回 o 链 bootm。 */
+  if(read==='post'&&bootm==='bootweb'){
+    if(changed==='bootm')read='web';
+    else bootm='ochain';
+  }
+  if(opPre)opPre.disabled=!rawOk;
+  if(opPost){
+    opPost.disabled=!rawOk||bootm==='bootweb';
+    opPost.title=(rawOk&&bootm==='bootweb')?'BootWeb 启动后 nand read 只能由 o 链 bootm 引导；当前 bootm 为 BootWeb 直接 bootm':'';
+  }
+  if(ow){ow.disabled=false;ow.title='';}
+  rsel.value=read;
+  bsel.value=bootm;
+}
+function onPairChange(rsel,bsel,changed){
+  if(!rsel||!bsel)return;
+  var rawOk=rsel.dataset.rawOk!=='0';
+  var read=(rsel.value==='pre'||rsel.value==='post')?rsel.value:'web';
+  var bootm=(bsel.value==='bootweb')?'bootweb':'ochain';
+  syncBootPair(rsel,bsel,rawOk,read,bootm,changed);
+  var sys=(rsel.id==='sysPreloadSel');
+  showPairNote(sys,
+    sys?'已手动选择':'已手动选择（点「切换引导方式」后生效）',
+    rsel.value,bsel.value,rawOk);
+  var plan=$('sysPlan');if(sys&&plan&&!plan.hidden)updatePlan();
+}
 function loadLayout(){
-  var st=$('sysLayoutSt'),bsel=$('sysBootSel'),bst=$('sysBootSt');
+  var st=$('sysLayoutSt'),psel=$('sysPreloadSel'),bsel=$('sysBootmSel');
   getJSON('/api/layout').then(function(j){
     if(!j||!j.ok)return;
     if(st){
@@ -261,18 +326,60 @@ function loadLayout(){
       }
       st.textContent=ltxt;
     }
-    if(bsel)bsel.value=j.boot==='ochain'?'ochain':'ram';
-    if(bst)bst.textContent=j.boot==='ochain'?'当前: 自定义 o 链引导':'当前: bootweb 读内存引导';
+    var rm=(j.read==='pre'||j.read==='post')?j.read:'web';
+    var bm=(j.bootm==='bootweb')?'bootweb':'ochain';
+    var rawOk=(j.kernel_read==='rawfit');
+    if(psel&&bsel)syncBootPair(psel,bsel,rawOk,rm,bm);
+    showPairNote(true,'当前设备（从 env o 链推断）',rm,bm,rawOk);
   }).catch(function(){ if(st)st.textContent=''; });
 }
+var LAST_PROBE=null;
+function pairState(){
+  var psel=$('sysPreloadSel'),bsel=$('sysBootmSel');
+  var rawOk=!!(psel&&psel.dataset.rawOk!=='0');
+  var read=(psel&&(psel.value==='pre'||psel.value==='post'))?psel.value:'web';
+  var bootm=(bsel&&bsel.value==='bootweb')?'bootweb':'ochain';
+  if(read==='post'&&bootm==='bootweb')bootm='ochain';
+  return {rawOk:rawOk,read:read,bootm:bootm};
+}
+function updatePlan(){
+  var plan=$('sysPlan');if(!plan||!LAST_PROBE)return;
+  var j=LAST_PROBE,st=pairState();
+  plan.innerHTML='';
+  function line(txt){var d=document.createElement('div');d.className='plan-ln';d.textContent=txt;plan.appendChild(d);}
+  var hd=document.createElement('div');hd.className='plan-hd';hd.textContent='刷写计划（确认写入将执行）';plan.appendChild(hd);
+  if(st.read==='web'&&st.bootm==='bootweb')
+    line('BootWeb 读取内核后直接 bootm（o 链只负责启动 BootWeb）');
+  else
+    line('引导: '+readNote(st.read,st.rawOk)+'；'+bootmNote(st.bootm));
+  var reuseChk=$('sysReuseChk'),reuseRow=$('sysReuseRow');
+  var reuse=(reuseRow&&!reuseRow.hidden&&reuseChk&&!reuseChk.disabled&&reuseChk.checked);
+  if(j.rdata_dedicated)
+    line('UBI 写入: rootfs 分区写入包内单卷 rootfs UBI；rootfs_data 分区'
+      +(reuse?'仅清空 overlay 已用块（保留 UBI 卷表）':'整区擦除并重建空 UBI 卷'));
+  else
+    line('UBI 写入: '+(reuse
+      ?'利用已有相符 UBI 卷就地更新：重写 rootfs 卷，rootfs_data 卷仅清空 overlay 已用块（保留 UBI 卷表）'
+      :(j.kern_in_ubi
+        ?'整区擦除重建（合成 kernel/rootfs/rootfs_data 卷，旧 overlay 不保留）'
+        :'整区擦除重建（合成 rootfs/rootfs_data 卷，旧 overlay 不保留）')));
+  if(j.rdata_dedicated)
+    line('rootfs_data 独立分区: '+(reuse
+      ?'已有 UBI 卷，写入时仅清空 overlay 已用块（保留 UBI 卷表，内核重建空 overlay）'
+      :(j.rdata_ubi_ok
+        ?'已取消勾选：写入时整区擦除并重建空 rootfs_data 卷'
+        :'无有效 UBI，写入时格式化并新建空 rootfs_data 卷（autoresize）')));
+  if(j.kern_in_ubi)
+    line('原厂 '+(j.kern_label||'kernel1')+' 分区只读保留，不写入');
+  plan.classList.remove('hidden');
+  plan.hidden=false;
+}
 function applyProbe(j){
-  var bsel=$('sysBootSel'),bst=$('sysBootSt'),pr=$('sysProbe'),go=$('sysCommitGo');
+  var psel=$('sysPreloadSel'),bsel=$('sysBootmSel'),pr=$('sysProbe'),go=$('sysCommitGo');
   var ply=$('sysProbeLayout');
   var reuseRow=$('sysReuseRow'),reuseChk=$('sysReuseChk'),reuseSt=$('sysReuseSt');
-  var kindTxt=j.kind==='combo'?'kernel+UBI 组合包（内核独立分区）'
-             :'UBI 型固件（内核在 UBI 卷内）';
-  var txt='识别: '+kindTxt+'；内核 '+j.kern_mb+'M，UBI '+j.ubi_mb+'M';
-  /* 固件作者自定分区表: 按包内 DTB 自动识别出的写入目标显示 (目标名 + 起始 MiB 地址 + 分区大小 / 写入大小). */
+  LAST_PROBE=j;
+  var kiu=!!j.kern_in_ubi;
   function partSize(blocks,partMb){
     return (partMb || Math.round(blocks*128/1024))+'M';
   }
@@ -289,9 +396,20 @@ function applyProbe(j){
     }
     return a.join(' + ');
   }
+  var kindTxt=kiu
+      ?'UBI 内核卷（原厂 '+(j.kern_label||'kernel1')+' 只读保留）'
+      :(j.kind==='combo'?'FIT+UBI（内核独立分区）':'UBI 型固件（内核在 UBI 卷内）');
+  var txt='识别: '+kindTxt+'；'+(kiu
+      ?'内核 '+j.kern_mb+'M + rootfs 合成 UBI 写入 '+j.ubi_mb+'M'
+      :'内核 '+j.kern_mb+'M，UBI '+j.ubi_mb+'M');
   var ubiWhole=Math.round(j.ubi_blocks*128/1024)+'M';
   var lay;
-  if(j.kind==='combo'){
+  if(kiu){
+    lay='写入布局: '+targets(j)
+      +'（UBI 整区 '+ubiWhole+'，写入 '+j.ubi_mb+'M，整区重建）；原厂 '
+      +(j.kern_label||'kernel1')+' 从 '+startM(j.kern_start)+' 起 '
+      +partSize(j.kern_blocks,j.kern_part_mb)+' 只读保留，不写入';
+  }else if(j.kind==='combo'){
     lay='写入布局: '+(j.kern_label||'kernel')+' 从 '+startM(j.kern_start)+' 起 '
       +partSize(j.kern_blocks,j.kern_part_mb)+'（写入 '+j.kern_mb+'M） + '+targets(j)
       +'（UBI 整区 '+ubiWhole+'，写入 '+j.ubi_mb+'M）';
@@ -299,26 +417,55 @@ function applyProbe(j){
     lay='写入布局: '+targets(j)
       +'（UBI 整区 '+ubiWhole+'，写入 '+j.ubi_mb+'M，整区重建）；不写 kernel 分区';
   }
+  if(j.rdata_dedicated){
+    lay+='；rootfs 为 SquashFS 只读 ubiblock（overlay 在 rootfs_data）；独立 rootfs_data 分区'
+      +(j.rdata_ubi_ok?'已有 UBI 卷，默认仅清空 overlay 已用块（取消勾选则整区擦除重建）':'无有效 UBI，刷写时整区格式化并新建空 rootfs_data 卷');
+  }
   if(pr){pr.hidden=false;pr.textContent=txt;}
   if(ply){ply.hidden=false;ply.textContent=lay;}
   if(reuseRow){
-    if(j.ubi_ok){
+    var canReuse=!!(j.kind==='combo'&&j.kernel_part);
+    if(canReuse){
       reuseRow.hidden=false;
-      if(reuseChk)reuseChk.checked=true;
-      if(reuseSt)reuseSt.textContent='现有 UBI 卷可用：kernel+rootfs 重写，rootfs_data 清空';
+      if(j.ubi_ok){
+        if(reuseChk){reuseChk.disabled=false;reuseChk.checked=true;}
+        if(reuseSt){
+          reuseSt.className='hint good';
+          reuseSt.textContent=j.rdata_dedicated
+            ?'现有 rootfs_data UBI 与固件相符：仅清空 overlay 已用块（保留 UBI 卷表）；取消勾选则整区擦除重建'
+            :'现有 UBI 与固件相符：重写 rootfs，rootfs_data 卷仅清空 overlay 已用块（保留 UBI 卷表）；取消勾选则整区擦除重建';
+        }
+      }else{
+        if(reuseChk){reuseChk.disabled=true;reuseChk.checked=false;}
+        if(reuseSt){
+          reuseSt.className='hint bad';
+          if(j.rdata_dedicated)
+            reuseSt.textContent='rootfs_data 分区无有效 UBI 卷：将整区擦除并新建空 rootfs_data 卷';
+          else
+            reuseSt.textContent=j.ubi_msg
+              ?'NAND 现有 UBI 与固件 DTS 不符（'+j.ubi_msg+'），将整区擦除重建'
+              :'固件包为现成 UBI 镜像，不复用现有卷表，按镜像整区擦除重建写入';
+        }
+      }
     }else{
       reuseRow.hidden=true;
-      if(reuseChk)reuseChk.checked=false;
+      if(reuseChk){reuseChk.disabled=false;reuseChk.checked=false;}
       if(reuseSt)reuseSt.textContent='';
     }
   }
-  if(bsel){
-    bsel.value=j.boot_default==='ochain'?'ochain':'ram';
-    bsel.disabled=!!j.boot_locked;
-  }
-  if(bst)bst.textContent=j.boot_locked?'内核无独立分区，引导固定为 bootweb 读内存（不可选）'
-    :'内核有独立分区，默认自定义 o 链引导';
+  var rawOk=!!(j.pre_ok||j.post_ok);
+  var rdDef=(j.read_default==='pre'||j.read_default==='post')?j.read_default:'web';
+  var bmDef=j.bootm_default==='bootweb'?'bootweb':'ochain';
+  if(psel&&bsel)syncBootPair(psel,bsel,rawOk,rdDef,bmDef);
+  if(psel)psel.disabled=!rawOk;
+  if(bsel)bsel.disabled=false;
+  showPairNote(true,'检测后自动选择',(psel&&psel.value)||'web',(bsel&&bsel.value)||'ochain',rawOk);
+  var fn=$('sysFullNote');
+  if(fn)fn.textContent=kiu
+    ?'内核与 rootfs 合成 UBI 写入，整区重建；原厂 '+(j.kern_label||'kernel1')+' 分区只读保留（不写入）。'
+    :'检测完成，请核对上方识别结果、写入布局与引导方式。';
   if(go){go.disabled=false;}
+  updatePlan();
 }
 function doUploadProbe(){
   var f=$('sysFullFile');
@@ -327,49 +474,68 @@ function doUploadProbe(){
   var pr=$('sysProbe');if(pr){pr.hidden=true;}
   var ply=$('sysProbeLayout');if(ply){ply.hidden=true;}
   var reuseRow=$('sysReuseRow');if(reuseRow)reuseRow.hidden=true;
+  setHidden('sysPlan',true);
   busy(true);setHidden('sysFullRow',false);
-  $('sysFullSt').textContent='正在上传固件并检测...';
+  $('sysFullSt').className='hint';$('sysFullSt').textContent='正在上传固件并检测...';
   postFile('/api/upload_fw',f.files[0],function(r){setProgress($('sysFullBar'),r);}).then(function(j){
     busy(false);
     if(j.ok){
+      $('sysFullSt').className='hint good';
       $('sysFullSt').textContent='检测通过，请核对下方信息后点「确认写入」';
       applyProbe(j);
     }else{
-      $('sysFullSt').textContent='检测失败: '+j.msg;notice('固件检测未通过: '+j.msg);
+      $('sysFullSt').className='hint bad';
+      $('sysFullSt').textContent='检测失败: '+j.msg;notice('固件检测未通过: '+j.msg,'bad');
     }
-  }).catch(function(j){busy(false);$('sysFullSt').textContent='失败: '+(j.msg||'传输中断');notice('上传失败');});
+  }).catch(function(j){busy(false);$('sysFullSt').className='hint bad';$('sysFullSt').textContent='失败: '+(j.msg||'传输中断');notice('上传失败','bad');});
 }
 function doCommit(){
-  var bsel=$('sysBootSel'),boot=bsel?bsel.value:'ram';
+  var psel=$('sysPreloadSel'),bsel=$('sysBootmSel');
+  var read=(psel&&(psel.value==='pre'||psel.value==='post'))?psel.value:'web';
+  var bootm=(bsel&&bsel.value==='bootweb')?'bootweb':'ochain';
+  if(read==='post'&&bootm==='bootweb')read='web';
   var reuseChk=$('sysReuseChk'),reuseRow=$('sysReuseRow');
-  var reuse=(reuseRow&&!reuseRow.hidden&&reuseChk&&reuseChk.checked)?1:0;
-  var bootTxt=boot==='ochain'?'自定义 o 链引导（env o 启动 bootweb 前整区 nand read 内核分区）':'bootweb 读内存引导';
-  var reuseTxt=reuse?'写入方式: 利用之前 UBI 卷就地更新（rootfs_data 清空）':'写入方式: 全量重建 UBI 区';
+  var reuse=(reuseRow&&!reuseRow.hidden&&reuseChk&&!reuseChk.disabled&&reuseChk.checked)?1:0;
+  var bootTxt=bootModeLong(read,bootm);
+  var dedRdata=!!(LAST_PROBE&&LAST_PROBE.rdata_dedicated);
+  var reuseTxt=dedRdata
+    ?(reuse?'写入方式: 保留现有 rootfs_data UBI 卷表，仅清空 overlay 已用块':'写入方式: rootfs_data 分区整区擦除并重建空 UBI 卷')
+    :(reuse?'写入方式: 利用已有 UBI 卷就地更新（重写 rootfs，仅清空 rootfs_data overlay 已用块）':'写入方式: UBI 区整区擦除重建（旧 overlay 不保留）');
   if(!confirm('确认写入固件？\n'+reuseTxt+'；引导方式: '+bootTxt+'。\n过程中请勿断电。'))return;
-  busy(true);setHidden('sysFullRow',false);$('sysFullSt').textContent='正在写入 Flash，请勿断电...';
-  postJSON('/api/flash_commit?boot='+boot+'&reuse='+reuse).then(function(j){
-    busy(false);$('sysFullSt').textContent=j.ok?(j.msg||'刷写完成，请重启'):('失败: '+j.msg);
-    notice(j.ok?'刷写完成，请点击左侧「重启」':'刷写失败');loadInfo();loadLayout();
-  }).catch(function(j){busy(false);$('sysFullSt').textContent='失败: '+(j.msg||'传输中断');notice('刷写失败');});
+  busy(true);setHidden('sysFullRow',false);
+  $('sysFullSt').className='hint';$('sysFullSt').textContent='正在写入 Flash，请勿断电...';
+  postJSON('/api/flash_commit?read='+read+'&bootm='+bootm+'&reuse='+reuse).then(function(j){
+    busy(false);
+    if(j.ok){
+      $('sysFullSt').className='hint good';
+      $('sysFullSt').textContent='✓ 写入成功：'+(j.msg||'刷写完成，请重启');
+      notice('✓ 写入成功！固件已写入并校验通过，请点击左侧「重启」进入新系统','ok');
+    }else{
+      $('sysFullSt').className='hint bad';
+      $('sysFullSt').textContent='写入失败: '+j.msg;
+      notice('写入失败: '+j.msg,'bad');
+    }
+    loadInfo();loadLayout();
+  }).catch(function(j){busy(false);$('sysFullSt').className='hint bad';$('sysFullSt').textContent='失败: '+(j.msg||'传输中断');notice('刷写失败','bad');});
 }
 /* 清空配置（清 overlay）：只释放 rootfs_data 已映射的块，不换固件、不重建
  * UBI、不动 kernel/rootfs/卷表。等价 factoryreset，重启后内核重建空 overlay。 */
 function doClearOverlay(){
-  if(!confirm('确认清空配置（清 overlay）？\n\n只丢掉 rootfs_data 卷里映射过的块：kernel、rootfs、卷表都不动，不重建 UBI。\n效果等同系统里的 factoryreset：配置、装过的软件包、/etc 改动全部回到默认，重启后由内核重建空 overlay。\n\n不可恢复，确认继续？'))return;
+  if(!confirm('确认清空配置（清 overlay）？\n\n只丢掉 rootfs_data 里映射过的块（同一 UBI 的 rootfs_data 卷，或独立 rootfs_data UBI 分区）：kernel、rootfs、layout 卷表和其他卷都不动，不重建 UBI。\n效果等同系统里的 factoryreset：配置、装过的软件包、/etc 改动全部回到默认，重启后由内核重建空 overlay。\n\n不可恢复，确认继续？'))return;
   busy(true);setHidden('sysClrRow',false);setProgress($('sysClrBar'),0);
   $('sysClrSt').textContent='正在清空 overlay...';$('sysClrNote').textContent='';
   postJSON('/api/clear_overlay').then(function(j){
     busy(false);setProgress($('sysClrBar'),1);
     if(j.ok){
-      $('sysClrSt').textContent=j.msg||'已清空 overlay';
+      $('sysClrSt').className='hint good';$('sysClrSt').textContent='✓ '+(j.msg||'已清空 overlay');
       $('sysClrNote').textContent='释放 '+(j.freed||0)+' 个块';
-      notice('已清空 overlay（释放 '+(j.freed||0)+' 块），请重启恢复默认配置');
+      notice('✓ 已清空 overlay（释放 '+(j.freed||0)+' 块），请重启恢复默认配置','ok');
       loadInfo();
     }else{
-      $('sysClrSt').textContent='失败: '+(j.msg||'未知错误');
-      notice('清空 overlay 失败: '+(j.msg||''));
+      $('sysClrSt').className='hint bad';$('sysClrSt').textContent='失败: '+(j.msg||'未知错误');
+      notice('清空 overlay 失败: '+(j.msg||''),'bad');
     }
-  }).catch(function(j){busy(false);$('sysClrSt').textContent='失败: '+(j.msg||'传输中断');notice('清空 overlay 失败');});
+  }).catch(function(j){busy(false);$('sysClrSt').className='hint bad';$('sysClrSt').textContent='失败: '+(j.msg||'传输中断');notice('清空 overlay 失败','bad');});
 }
 function doRamBoot(){
   var f=$('sysRamBootFile');if(!f||!f.files[0]){notice('请先选择 initramfs FIT 镜像');return;}
@@ -433,7 +599,7 @@ function doBootInstalled(){
     +'• 已装第三方系统：加载当前内核后 bootm 启动；开机时的 o 脚本已有后续 bootm 时交回 U-Boot 执行；没有则 BootWeb 直接 bootm。\n'
     +'• 若点过「恢复原厂引导」但本次开机仍是旧的第三方 o 脚本，将自动重启设备以重新读取已恢复的 env 引导。\n\n'
     +'页面随后会断开。'))return;
-  busy(true);postJSON('/api/boot_installed').then(function(j){busy(false);notice(j.ok?(j.msg||'正在引导系统'):('失败: '+j.msg));})
+  busy(true);postJSON('/api/boot_installed').then(function(j){busy(false);notice(j.ok?(j.msg||'正在引导系统'):('失败: '+j.msg),j.ok?'ok':'bad');})
     .catch(function(e){busy(false);notice('请求失败');});
 }
 function doRestoreOem(){
@@ -448,7 +614,7 @@ function doRestoreOem(){
     +'将执行：'+(restore?'还原 bootzpon 劫持（改回原厂 bootzpon）→ ':'保留 bootzpon 劫持（不撤销）→ ')
     +'还原原厂 U-Boot env（不擦除 mtd6；原厂 bootcmd 恢复后不会再从 mtd6 启动），完成后自动重启进入原厂系统。'))return;
   busy(true);notice(restore?'正在还原 bootzpon 劫持并卸载 BootWeb...':'正在卸载 BootWeb（保留 bootzpon 劫持）...');
-  postJSON('/api/restore_oem_boot?restore_saveenv='+(restore?1:0)).then(function(j){busy(false);notice(j.ok?(j.msg||'正在重启回原厂系统'):('失败: '+j.msg));})
+  postJSON('/api/restore_oem_boot?restore_saveenv='+(restore?1:0)).then(function(j){busy(false);notice(j.ok?(j.msg||'正在重启回原厂系统'):('失败: '+j.msg),j.ok?'ok':'bad');})
     .catch(function(e){busy(false);notice('请求失败');});
 }
 function doRestoreBootOem(){
@@ -457,7 +623,7 @@ function doRestoreBootOem(){
     +'用途：在「分区刷写」把原厂分区（kernel1 / mtd8 等）刷回后，恢复引导以便下次重启进原厂系统。\n\n'
     +'保留项：BootWeb 本体、bootzpon 劫持均不改动；不会自动重启，请稍后手动点左侧「重启」。'
     +'重启后 BootWeb 会检测到原厂内核有效并自动进入原厂系统。'))return;
-  busy(true);postJSON('/api/restore_boot_oem').then(function(j){busy(false);notice(j.ok?(j.msg||'引导已恢复，请点左侧「重启」'):('失败: '+j.msg));})
+  busy(true);postJSON('/api/restore_boot_oem').then(function(j){busy(false);notice(j.ok?(j.msg||'引导已恢复，请点左侧「重启」'):('失败: '+j.msg),j.ok?'ok':'bad');})
     .catch(function(e){busy(false);notice('请求失败');});
 }
 function doSyzygyRestore(){
@@ -478,12 +644,12 @@ function doSyzygyRestore(){
   if(!confirm(msg))return;
   busy(true);notice(f?'正在全新安装 Syzygy 引导（镜像写入 A/B 双槽 + env 重建）...':'正在恢复 Syzygy 引导（B 槽 → A 槽 + env 重建）...');
   var req=f?postFile('/api/syzygy_restore',f,null):postJSON('/api/syzygy_restore');
-  req.then(function(j){busy(false);notice(j.ok?(j.msg||'恢复完成，设备正在重启'):('失败: '+j.msg));})
+  req.then(function(j){busy(false);notice(j.ok?(j.msg||'恢复完成，设备正在重启'):('失败: '+j.msg),j.ok?'ok':'bad');})
     .catch(function(e){busy(false);notice('请求失败');});
 }
 function doReboot(){
   if(!confirm('确认立即重启设备？'))return;
-  postJSON('/api/reboot').then(function(j){notice(j.ok?(j.msg||'设备正在重启'):('失败: '+j.msg));}).catch(function(){notice('请求失败');});
+  postJSON('/api/reboot').then(function(j){notice(j.ok?(j.msg||'设备正在重启'):('失败: '+j.msg),j.ok?'ok':'bad');}).catch(function(){notice('请求失败');});
 }
 /* 绑定 bootcmd / env / state 面板 */
 function wireEnvTools(){
@@ -562,8 +728,8 @@ function doEnvImgWrite(){
   if(n)n.textContent='上传中…';if(row)row.hidden=false;
   postFile('/api/env/image',file,function(r){setProgress(bar,r);if(pnote)pnote.textContent='写入中 '+Math.round(r*100)+'%';})
     .then(function(j){
-      if(n)n.textContent=j.msg||(j.ok?'刷写完成':'失败');
-      if(pnote)pnote.textContent=j.ok?'完成':(j.msg||'失败');
+      if(n){n.className='hint '+(j.ok?'good':'bad');n.textContent=j.ok?('✓ 写入成功：'+(j.msg||'刷写完成')):('失败: '+j.msg);}
+      if(pnote){pnote.className='hint '+(j.ok?'good':'bad');pnote.textContent=j.ok?'✓ 完成':('失败: '+(j.msg||''));}
       if(j.ok&&bar)bar.value=100;
       oChainLoad(true);envLoad();
     }).catch(function(e){if(n)n.textContent='请求失败: '+(e.msg||'');});
@@ -594,11 +760,13 @@ function stateLoad(){
           +((rs===j.kern_start_blk&&rb===j.kern_blocks)?'一致':'不一致');
       }
     }
+    var rd=(j.read==='pre'||j.read==='post')?j.read:'web';
+    var bm=(j.bootm==='bootweb')?'bootweb':'ochain';
     var lines=[
       '系统        : '+inst,
       '启动模式    : '+mode,
       'MAC / SN    : '+(j.mac_valid?j.mac:'(MAC 无效)')+' / '+(j.sn||'(空)'),
-      '引导方式    : '+(j.ochain?'自定义 o 链引导':'bootweb 内存引导')
+      '引导方式    : '+bootModeLong(rd,bm)
         +'   RAM 内核: '+(j.kernel_loaded?'已加载':'未加载'),
       'env o 链    : '+(j.o||'(空)'),
       '下一步      : '+(j.o_has_bootm?'退出后由 env o 的下一条 bootm 引导':'无后续 bootm（BootWeb 加载后直接 bootm）'),
@@ -610,7 +778,7 @@ function stateLoad(){
       '运行时布局  : kernel '+j.kern_start_blk+'+'+j.kern_blocks+' 块 ('+mib(j.kern_blocks*131072)+'), rootfs '+j.rootfs_start_blk+'+'+j.rootfs_blocks+' 块 ('+mib(j.rootfs_blocks*131072)+')'
         +(j.rdata_blocks?', rootfs_data '+j.rdata_start_blk+'+'+j.rdata_blocks+' 块 ('+mib(j.rdata_blocks*131072)+')':'')
         +', UBI 整区 '+j.ubi_blocks+' 块 ('+mib(j.ubi_blocks*131072)+')',
-      '状态标志    : 布局 '+lock+'   自定义o链 '+(j.ochain?'开':'关')+'   UBI 重建 '+(j.ubi_rebuilt?'是':'否'),
+      '状态标志    : 布局 '+lock+'   read='+rd+'   bootm='+bm+'   UBI 重建 '+(j.ubi_rebuilt?'是':'否'),
       'env         : CRC '+(j.env_crc_ok?'正常':'异常'),
       '',
       'bootcmd     : '+(j.bootcmd||'(空)')
@@ -646,7 +814,7 @@ function switchPtable(){
   }
   postJSON('/api/ptable?set='+encodeURIComponent(v)).then(function(j){
     if(!j||!j.ok){notice('布局切换失败：'+((j&&j.msg)||'请求失败'));if($('ptableSel'))applyPtableInfo(ST);return;}
-    notice('分区布局已切换，卡片与备份目标已刷新');
+    notice('分区布局已切换，卡片与备份目标已刷新','ok');
     applyPtableInfo(j);            /* 用响应里的 pt_layout 立即刷新, 不等 /api/info */
     loadInfo();                    /* 重新拉 parts 重渲染卡片 */
     renderPartNav();
@@ -658,6 +826,45 @@ function loadInfo(){
     applyPtableInfo(d);
     renderInfo();renderCards();logLine('设备信息已更新');
   }).catch(function(e){notice('读取设备信息失败: '+e.message);});
+}
+/* ---- 引导方式独立切换 (read=web/pre/post × bootm=o链/BootWeb) ---- */
+function bootModeLoad(){
+  var ps=$('bmPreload'),bs=$('bmBootm'),btn=$('bmApply');
+  getJSON('/api/state').then(function(j){
+    if(!j||!j.ok)return;
+    var inst=!!(j.installed&&j.installed!=='oem');
+    var rawOk=(j.kernel_read==='rawfit');
+    var rm=(j.read==='pre'||j.read==='post')?j.read:'web';
+    var bm=(j.bootm==='bootweb')?'bootweb':'ochain';
+    if(ps&&bs)syncBootPair(ps,bs,rawOk,rm,bm);
+    if(ps)ps.disabled=!inst||!rawOk;
+    if(bs)bs.disabled=!inst;
+    if(btn)btn.disabled=!inst;
+    showPairNote(false,inst?'当前设备（下次开机生效）':'未刷入第三方系统，不可切换',rm,bm,rawOk);
+  }).catch(function(){});
+}
+function doBootModeSwitch(){
+  var ps=$('bmPreload'),bs=$('bmBootm');
+  if(!ps||!bs)return;
+  var read=(ps.value==='pre'||ps.value==='post')?ps.value:'web';
+  var bootm=(bs.value==='bootweb')?'bootweb':'ochain';
+  if(read==='post'&&bootm==='bootweb')read='web';
+  var rawOk=(ps.dataset.rawOk!=='0');
+  var desc='内核读取: '+readNote(read,rawOk)+'\nbootm: '+bootmNote(bootm);
+  if(!confirm('确认切换引导方式？\n\n'+desc+'\n\n只改写 env o 链（引导方式由 o 链形态决定），不碰 bootcmd、不写内核分区；下次开机生效。'))return;
+  busy(true);
+  postJSON('/api/boot_mode?read='+read+'&bootm='+bootm).then(function(j){
+    busy(false);
+    if(j&&j.ok){
+      notice('✓ '+j.msg,'ok');
+      showPairNote(false,'已切换（下次开机生效）',read,bootm,rawOk);
+      bootModeLoad();stateLoad();
+    }else{
+      var m=(j&&j.msg)||'请求失败';
+      notice('切换引导方式失败: '+m,'bad');
+      var tag=$('bmBootTag');if(tag)tag.textContent='切换失败: '+m;
+    }
+  }).catch(function(e){busy(false);var m=(e&&e.msg)||'请求失败';notice('切换引导方式失败: '+m,'bad');var tag2=$('bmBootTag');if(tag2)tag2.textContent='切换失败: '+m;});
 }
 function init(){
   var unsupported=['vWhole','vRam','vDiag','sideTable','upgAdvBox','bootcmdBuilder','sysClrCard','sysForceLine','sysForceNote','advBox','bootcmdWarn','partInfo','pkg1','pkg2'];
@@ -675,7 +882,14 @@ function init(){
     var c=$('sysCommitGo');if(c){c.disabled=true;}
     var p=$('sysProbe');if(p)p.hidden=true;
   };
+  (function(){var r=$('sysPreloadSel'),b=$('sysBootmSel');
+    if(r&&b){r.onchange=function(){onPairChange(r,b,'read');};b.onchange=function(){onPairChange(r,b,'bootm');};}})();
+  (function(){var r=$('bmPreload'),b=$('bmBootm');
+    if(r&&b){r.onchange=function(){onPairChange(r,b,'read');};b.onchange=function(){onPairChange(r,b,'bootm');};}})();
+  e=$('sysReuseChk');if(e)e.onchange=function(){updatePlan();};
   loadLayout();
+  bootModeLoad();
+  e=$('bmApply');if(e)e.onclick=doBootModeSwitch;
   e=$('sysRamBootFile');if(e)e.onchange=function(){var g=$('sysRamBootGo');if(g)g.disabled=!this.files[0];};
   e=$('sysRamBootGo');if(e)e.onclick=doRamBoot;
   e=$('upgrade');if(e)e.onclick=doBwUpdate;

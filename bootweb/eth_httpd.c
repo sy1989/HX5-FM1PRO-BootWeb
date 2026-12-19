@@ -599,6 +599,104 @@ static const char WEB_GATE_MSG[] =
 	"<p>请在开机后的 Web 窗口内访问 <a href=\"/recover\">/recover</a> 激活，"
 	"或按住 WiFi / LED / Reset 按键。超时未激活则设备照常启动。</p>";
 
+/* 从请求路径查询串取 key 的值 (仅 ASCII 参数, 不做 URL 解码)。1=找到 */
+static int query_param(const char *path, const char *key, char *out, size_t out_sz)
+{
+	size_t kl = bw_strlen(key);
+	const char *p = path;
+
+	while (*p && *p != '?')
+		p++;
+	if (*p != '?')
+		return 0;
+	p++;
+	while (*p) {
+		const char *k = p;
+		const char *v = NULL;
+		size_t vl = 0;
+		int match;
+
+		while (*p && *p != '=' && *p != '&')
+			p++;
+		match = ((size_t)(p - k) == kl && bw_memcmp(k, key, kl) == 0);
+		if (*p == '=') {
+			v = ++p;
+			while (*p && *p != '&')
+				p++;
+			vl = (size_t)(p - v);
+		}
+		if (match) {
+			if (v) {
+				if (out_sz && vl >= out_sz)
+					vl = out_sz - 1U;
+				if (out_sz) {
+					bw_memcpy(out, v, vl);
+					out[vl] = '\0';
+				}
+			} else if (out_sz) {
+				out[0] = '\0';
+			}
+			return 1;
+		}
+		if (*p == '&')
+			p++;
+	}
+	return 0;
+}
+
+static const char *read_mode_name(int m)
+{
+	return (m == ZXBW_READ_PRE) ? "pre" :
+	       ((m == ZXBW_READ_POST) ? "post" : "web");
+}
+
+static int read_mode_parse(const char *s)
+{
+	if (bw_strcmp(s, "web") == 0)
+		return ZXBW_READ_WEB;
+	if (bw_strcmp(s, "pre") == 0)
+		return ZXBW_READ_PRE;
+	if (bw_strcmp(s, "post") == 0)
+		return ZXBW_READ_POST;
+	return -1;
+}
+
+/* 解析引导选项查询参数: read=web|pre|post (内核读取方式) + bootm=ochain|bootweb
+ * (缺省 web/ochain)。 */
+static int parse_boot_query(const char *path, int *read_mode, int *web_bootm)
+{
+	char v[24];
+
+	*read_mode = ZXBW_READ_WEB;
+	*web_bootm = 0;
+	if (query_param(path, "read", v, sizeof(v))) {
+		int m = read_mode_parse(v);
+
+		if (m < 0)
+			return -1;
+		*read_mode = m;
+	}
+	if (query_param(path, "bootm", v, sizeof(v))) {
+		if (bw_strcmp(v, "ochain") == 0)
+			*web_bootm = 0;
+		else if (bw_strcmp(v, "bootweb") == 0)
+			*web_bootm = 1;
+		else
+			return -1;
+	}
+	if (*read_mode == ZXBW_READ_POST)
+		*web_bootm = 0;
+	return 0;
+}
+
+static void boot_mode_desc(int read_mode, int web_bootm, char *buf, size_t sz)
+{
+	bsnprintf(buf, sz, "%s+%s",
+		  (read_mode == ZXBW_READ_PRE) ? "pre" :
+		  ((read_mode == ZXBW_READ_POST) ? "post" : "web"),
+		  web_bootm ? "web-bootm" : "o-bootm");
+}
+
 static void dispatch_http_request(struct tcp_conn *c)
 {
 	static char json_buf[1536];
@@ -662,6 +760,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 		char bc[ZXBW_ENV_VALUE_MAX + 1], oc[ZXBW_ENV_VALUE_MAX + 1];
 		int ubi_ready = 0, fw_ok = 0, oem_ok;
 		int o_has_bootm, kernel_loaded;
+		int boot_read = ZXBW_READ_WEB, boot_web_bootm = 0;
 		int pos;
 
 		if (st_ok && st.recipe_magic == ZXBW_RECIPE_MAGIC)
@@ -679,13 +778,15 @@ static void dispatch_http_request(struct tcp_conn *c)
 		else
 			installed = "oem";
 		o_has_bootm = zxbw_env_o_boots_kernel();
-		kernel_loaded = (mmio_r32(FIT_LOAD_ADDR) == 0xd00dfeedU) ? 1 : 0;
+		kernel_loaded = (be32_r((const void *)FIT_LOAD_ADDR) == 0xd00dfeedU) ? 1 : 0;
+		uboot_env_o_mode(&boot_read, &boot_web_bootm);
 
 		pos = bsnprintf(sbuf, sizeof(sbuf),
 			"{\"ok\":true,\"mode\":%u,"
 			"\"mac_valid\":%u,\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
 			"\"sn\":\"%s\","
-			"\"ochain\":%s,\"layout_lock\":%u,\"ubi_rebuilt\":%s,"
+			"\"read\":\"%s\",\"bootm\":\"%s\","
+			"\"layout_lock\":%u,\"ubi_rebuilt\":%s,"
 			"\"kernel_read\":\"%s\",\"kern_start\":%u,\"kern_len\":%u,"
 			"\"installed\":\"%s\",\"oem_k1_ok\":%s,\"fw_ok\":%s,"
 			"\"kernel_loaded\":%s,\"o_has_bootm\":%s,\"env_crc_ok\":%s,"
@@ -700,7 +801,8 @@ static void dispatch_http_request(struct tcp_conn *c)
 			st_ok ? st.mac[2] : 0, st_ok ? st.mac[3] : 0,
 			st_ok ? st.mac[4] : 0, st_ok ? st.mac[5] : 0,
 			st_ok ? st.sn : "",
-			(st_ok && (st.reserved0 & ZXBW_OCHAIN_MASK)) ? "true" : "false",
+			read_mode_name(boot_read),
+			boot_web_bootm ? "bootweb" : "ochain",
 			st_ok ? (unsigned)((st.reserved0 & ZXBW_LAYOUT_MASK) >> 1U) : 0U,
 			(st_ok && (st.reserved0 & ZXBW_FLAG_UBI_REBUILT)) ? "true" : "false",
 			km, st_ok ? (unsigned)st.kern_start : 0U,
@@ -1083,12 +1185,15 @@ static void dispatch_http_request(struct tcp_conn *c)
 		return;
 	}
 
-	/* 引导方式没有独立切换端点: env 只由 /api/flash_commit?boot= 随刷写写入,
-	 * 开机链只读校验 (uboot_env_ochain_ok) + 读内存兜底保证启动。 */
+	/* 引导方式查询: 刷写随 /api/flash_commit?read=&bootm= 设置,
+	 * 独立切换走 POST /api/boot_mode?read=&bootm=;
+	 * 读取方式与 bootm 位置均从 env `o` 链形态推断（不写 state）。 */
 	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/api/layout") == 0) {
 		const char *locked = "auto";
 		struct zxbw_state st;
+		int read_mode = ZXBW_READ_WEB, web_bootm = 0;
 
+		bw_memset(&st, 0, sizeof(st));
 		if (zxbw_load_state(&st) == 0) {
 			uint8_t b = (uint8_t)(st.reserved0 & ZXBW_LAYOUT_MASK) >> 1U;
 			if (b == 1U)
@@ -1096,6 +1201,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 			else if (b == 2U)
 				locked = "compact";
 		}
+		uboot_env_o_mode(&read_mode, &web_bootm);
 		{
 			const char *krec = "probe";
 			if (st.recipe_magic == ZXBW_RECIPE_MAGIC)
@@ -1107,7 +1213,7 @@ static void dispatch_http_request(struct tcp_conn *c)
 				  "\"rootfs_start\":%u,\"rootfs_blocks\":%u,"
 				  "\"rdata_start\":%u,\"rdata_blocks\":%u,"
 				  "\"rootfs_mb\":%u,\"rdata_mb\":%u,"
-				  "\"boot\":\"%s\",\"k1_fit\":%d,"
+				  "\"read\":\"%s\",\"bootm\":\"%s\",\"k1_fit\":%d,"
 				  "\"kernel_read\":\"%s\",\"kern_rec_start\":%u,\"kern_rec_len\":%u}",
 				  locked,
 				  (unsigned)g_kern_start_blk, (unsigned)g_kern_nr_blks,
@@ -1117,7 +1223,8 @@ static void dispatch_http_request(struct tcp_conn *c)
 				  (unsigned)g_rdata_start_blk, (unsigned)g_rdata_nr_blks,
 				  (unsigned)((uint64_t)g_rootfs_nr_blks * NAND_BLOCK_SIZE / 1024U / 1024U),
 				  (unsigned)((uint64_t)g_rdata_nr_blks * NAND_BLOCK_SIZE / 1024U / 1024U),
-				  bw_bootochain_get() ? "ochain" : "ram",
+				  read_mode_name(read_mode),
+				  web_bootm ? "bootweb" : "ochain",
 				  kernel1_fit_header_ok(),
 				  krec, (unsigned)st.kern_start, (unsigned)st.kern_len);
 		}
@@ -1175,8 +1282,8 @@ static void dispatch_http_request(struct tcp_conn *c)
 		static char msg[192];
 		struct fw_probe pr;
 		int rc;
-		const char *kind, *boot_def;
-		int locked;
+		const char *kind;
+		int raw_ok;
 
 		if (c->rx_content_len == 0 || c->rx_content_len > UPLOAD_MAX_SIZE) {
 			g_fw_valid = 0;
@@ -1199,11 +1306,40 @@ static void dispatch_http_request(struct tcp_conn *c)
 		}
 		g_fw_valid = 1;
 		kind = (pr.kind == FWPROBE_COMBO) ? "combo" : "ubi";
-		locked = pr.has_kernel_part ? 0 : 1;
-		boot_def = pr.has_kernel_part ? "ochain" : "ram";
+		/* 默认引导: 独立 kernel 分区 FIT -> o 链后读 (post) + o 链末尾 bootm;
+		 * UBI 卷内核 -> BootWeb 读 (web) + o 链末尾 bootm。 */
+		raw_ok = pr.has_kernel_part ? 1 : 0;
 		{
-			uint32_t kres = 0, rres = 0;
-			int uok = ubi_reuse_probe(&kres, &rres);
+			uint32_t rres = 0;
+			char why_u[192];
+
+			why_u[0] = 0;
+			/* 复用判定直接以固件包 DTS 声明的 UBI 区间
+			 * [ubi_start_blk, +ubi_blks) 读取 NAND，核对现存 UBI
+			 * 是否与 DTS 布局相符（起点/范围/卷表/映射完整）；
+			 * 不再拿运行时 g_ubi_* 当比对基准。相符才显示
+			 * “利用之前 UBI 卷”并默认勾选（就地更新）；不符则
+			 * 提示原因并走整区重建。 */
+			int uok = 0;
+
+			if (pr.has_kernel_part && pr.dts == 0) {
+				if (pr.rdata_dedicated) {
+					/* 独立 rootfs_data 分区: 复用勾选控制
+					 * “仅清空 overlay 已用块”还是整区重建,
+					 * 仅当该分区已有有效 UBI 卷时可勾选 */
+					uok = pr.rdata_ubi_ok ? 1 : 0;
+					if (!uok)
+						bsnprintf(why_u, sizeof(why_u),
+							  "rootfs_data 分区无有效 UBI 卷");
+				} else if (pr.rootfs_lebs) {
+					uok = ubi_fit_squash_reuse_probe(pr.rootfs_lebs,
+									 pr.ubi_start_blk,
+									 pr.ubi_blks,
+									 &rres,
+									 why_u,
+									 sizeof(why_u));
+				}
+			}
 			bsnprintf(json_buf, sizeof(json_buf),
 				  "{\"ok\":true,\"kind\":\"%s\",\"kernel_part\":%d,\"dts\":%d,"
 				  "\"kern_start\":%u,\"kern_blocks\":%u,\"ubi_start\":%u,\"ubi_blocks\":%u,"
@@ -1213,8 +1349,11 @@ static void dispatch_http_request(struct tcp_conn *c)
 				  "\"kern_part_mb\":%u,\"ubi_part_mb\":%u,"
 				  "\"rootfs_part_mb\":%u,\"rdata_part_mb\":%u,"
 				  "\"kern_label\":\"%s\",\"ubi_label\":\"%s\","
-				  "\"boot_default\":\"%s\",\"boot_locked\":%d,"
-				  "\"ubi_ok\":%s,\"kern_res\":%u,\"rootfs_res\":%u,"
+				  "\"read_default\":\"%s\",\"read_locked\":%d,"
+				  "\"pre_ok\":%d,\"post_ok\":%d,\"bootm_default\":\"ochain\","
+				  "\"kern_in_ubi\":%d,"
+				  "\"rdata_dedicated\":%d,\"rdata_ubi_ok\":%d,"
+				  "\"ubi_ok\":%s,\"ubi_msg\":\"%s\",\"kern_res\":%u,\"rootfs_res\":%u,"
 				  "\"msg\":\"已上传并识别\"}",
 				  kind, pr.has_kernel_part, pr.dts,
 				  (unsigned)pr.kern_start_blk, (unsigned)pr.kern_blks,
@@ -1225,8 +1364,11 @@ static void dispatch_http_request(struct tcp_conn *c)
 				  (unsigned)pr.kern_part_mb, (unsigned)pr.ubi_part_mb,
 				  (unsigned)pr.rootfs_part_mb, (unsigned)pr.rdata_part_mb,
 				  pr.kern_label, pr.ubi_label,
-				  boot_def, locked,
-				  uok ? "true" : "false", uok ? kres : 0, uok ? rres : 0);
+				  raw_ok ? "post" : "web", raw_ok ? 0 : 1,
+				  raw_ok, raw_ok, pr.kern_in_ubi,
+				  pr.rdata_dedicated, pr.rdata_ubi_ok,
+				  uok ? "true" : "false", why_u,
+				  0U, uok ? rres : 0U);
 		}
 		start_http_resp(c, 200, "application/json", NULL,
 				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
@@ -1234,67 +1376,27 @@ static void dispatch_http_request(struct tcp_conn *c)
 	}
 
 	/* 两步刷写·第二步: 确认写入 (使用 upload_fw 已上传的镜像)。
-	 * 引导方式随请求执行: boot=ochain(自定义 o 链引导) 仅在内核有独立
-	 * 分区时生效; 兼容旧参数 boot=bootcmd。bootcmd 本身始终保持原厂值,
-	 * 引导链只写 env `o`。
+	 * 引导选项随请求执行: read=web|pre|post + bootm=ochain|bootweb
+	 * (缺省 web/ochain)。pre/post 仅内核有独立分区(裸 FIT)时生效，否则
+	 * 回退 read=web（BootWeb 启动后读内核，FIT/UBI 均可）。bootcmd 本身
+	 * 始终保持原厂值，引导方式只写 env `o`（从链形态即可读回）。
 	 * reuse=1 时 kernel+SquashFS 包优先就地更新（利用之前 UBI 卷），
 	 * 条件不满足自动回退全量重建。 */
 	{
-		size_t i, j;
-		size_t nl, pl;
-		int ochain, reuse;
+		char rv[8];
+		int read_mode, web_bootm, reuse;
 
-		nl = bw_strlen("boot=ochain");
-		pl = bw_strlen(path);
-		ochain = 0;
-		if (pl >= nl) {
-			for (i = 0; i + nl <= pl; i++) {
-				for (j = 0; j < nl; j++) {
-					if (path[i + j] != "boot=ochain"[j])
-						break;
-				}
-				if (j == nl) {
-					ochain = 1;
-					break;
-				}
-			}
+		if (parse_boot_query(path, &read_mode, &web_bootm) != 0) {
+			read_mode = ZXBW_READ_WEB;
+			web_bootm = 0;
 		}
-		/* 兼容旧前端参数 boot=bootcmd(同样表示自定义 o 链引导) */
-		if (!ochain) {
-			nl = bw_strlen("boot=bootcmd");
-			if (pl >= nl) {
-				for (i = 0; i + nl <= pl; i++) {
-					for (j = 0; j < nl; j++) {
-						if (path[i + j] != "boot=bootcmd"[j])
-							break;
-					}
-					if (j == nl) {
-						ochain = 1;
-						break;
-					}
-				}
-			}
-		}
-		nl = bw_strlen("reuse=1");
-		pl = bw_strlen(path);
-		reuse = 0;
-		if (pl >= nl) {
-			for (i = 0; i + nl <= pl; i++) {
-				for (j = 0; j < nl; j++) {
-					if (path[i + j] != "reuse=1"[j])
-						break;
-				}
-				if (j == nl) {
-					reuse = 1;
-					break;
-				}
-			}
-		}
+		reuse = (query_param(path, "reuse", rv, sizeof(rv)) &&
+			 bw_strcmp(rv, "1") == 0) ? 1 : 0;
 		if (bw_strcmp(method, "POST") == 0 &&
 		    bw_strncmp(path, "/api/flash_commit", 17) == 0) {
 			static char msg[192];
 			struct fw_probe pr;
-			int rc, has_part;
+			int rc, has_part, erc, want_read;
 
 			if (!g_fw_valid || g_fw_len == 0) {
 				bsnprintf(json_buf, sizeof(json_buf),
@@ -1318,23 +1420,97 @@ static void dispatch_http_request(struct tcp_conn *c)
 						(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
 				return;
 			}
-			if (has_part && ochain) {
-				int erc = uboot_env_apply_boot_mode(1);
-				bsnprintf(json_buf, sizeof(json_buf),
-					  erc == 0 ? "{\"ok\":true,\"msg\":\"%s；引导方式：自定义 o 链引导（env o 启动 bootweb 前整区 nand read 内核分区）\"}"
-						   : "{\"ok\":true,\"msg\":\"%s；自定义 o 链写入 env o 失败：本次开机仍由 bootweb 读内核引导，下次开机按自定义 o 链引导\"}",
-					  msg);
-			} else {
-				uboot_env_apply_boot_mode(0);
-				bsnprintf(json_buf, sizeof(json_buf),
-					  "{\"ok\":true,\"msg\":\"%s%s\"}", msg,
-					  ochain ? "；内核在 UBI 卷内，引导方式已按默认设为 bootweb 读内存"
-						 : "；引导方式：bootweb 读内存");
+			want_read = read_mode;
+			if (read_mode != ZXBW_READ_WEB && !has_part)
+				read_mode = ZXBW_READ_WEB;
+			if (read_mode == ZXBW_READ_POST)
+				web_bootm = 0;
+			erc = uboot_env_apply_boot_mode(read_mode, web_bootm);
+			{
+				char bdesc[160];
+
+				boot_mode_desc(read_mode, web_bootm, bdesc, sizeof(bdesc));
+				if (erc == 0) {
+					bsnprintf(json_buf, sizeof(json_buf),
+						  "{\"ok\":true,\"msg\":\"%s；引导方式：%s%s\"}",
+						  msg, bdesc,
+						  (want_read != read_mode) ?
+						  " (UBI: read->web)" : "");
+				} else {
+					bsnprintf(json_buf, sizeof(json_buf),
+						  "{\"ok\":true,\"msg\":\"%s；env o 写入失败，本次开机仍由 BootWeb 读内核兜底\"}",
+						  msg);
+				}
 			}
 			start_http_resp(c, 200, "application/json", NULL,
 					(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
 			return;
 		}
+	}
+
+	/* 独立切换引导方式 (不刷写): read=web|pre|post + bootm=ochain|bootweb。
+	 * 只改写 env `o`（从链形态读回引导方式）, 不动 bootcmd、不写内核分区;
+	 * 下次开机生效。pre/post 仅独立 kernel 分区裸 FIT 可用; UBI 卷内核只能
+	 * read=web; post (交回后 o 链读内核) 的 bootm 只能在 o 链。 */
+	if (bw_strcmp(method, "POST") == 0 &&
+	    bw_strncmp(path, "/api/boot_mode", 14) == 0 &&
+	    (path[14] == '\0' || path[14] == '?')) {
+		char rv[16], bv[16], mstr[160];
+		struct zxbw_state st;
+		int read_mode = ZXBW_READ_WEB, web_bootm = 0, st_ok;
+
+		if (query_param(path, "read", rv, sizeof(rv))) {
+			read_mode = read_mode_parse(rv);
+			if (read_mode < 0) {
+				bsnprintf(json_buf, sizeof(json_buf),
+					  "{\"ok\":false,\"msg\":\"read must be web|pre|post\"}");
+				goto boot_mode_reply;
+			}
+		}
+		if (query_param(path, "bootm", bv, sizeof(bv))) {
+			if (bw_strcmp(bv, "ochain") == 0)
+				web_bootm = 0;
+			else if (bw_strcmp(bv, "bootweb") == 0)
+				web_bootm = 1;
+			else {
+				bsnprintf(json_buf, sizeof(json_buf),
+					  "{\"ok\":false,\"msg\":\"bootm 只能是 ochain 或 bootweb\"}");
+				goto boot_mode_reply;
+			}
+		}
+		st_ok = (zxbw_load_state(&st) == 0);
+		if (!st_ok || st.recipe_magic != ZXBW_RECIPE_MAGIC) {
+			bsnprintf(json_buf, sizeof(json_buf),
+				  "{\"ok\":false,\"msg\":\"未刷入第三方系统，不能切换引导方式\"}");
+			goto boot_mode_reply;
+		}
+		if (read_mode != ZXBW_READ_WEB &&
+		    (st.kern_read_mode != ZXBW_KREAD_RAW_FIT ||
+		     !kernel1_fit_header_ok())) {
+			bsnprintf(json_buf, sizeof(json_buf),
+				  "{\"ok\":false,\"msg\":\"UBI kernel: read=web only\"}");
+			goto boot_mode_reply;
+		}
+		if (read_mode == ZXBW_READ_POST && web_bootm) {
+			bsnprintf(json_buf, sizeof(json_buf),
+				  "{\"ok\":false,\"msg\":\"post read: bootm=ochain only\"}");
+			goto boot_mode_reply;
+		}
+		if (uboot_env_apply_boot_mode(read_mode, web_bootm) != 0) {
+			bsnprintf(json_buf, sizeof(json_buf),
+				  "{\"ok\":false,\"msg\":\"写入 env o 失败（env CRC 异常或 NAND 写失败）\"}");
+			goto boot_mode_reply;
+		}
+		boot_mode_desc(read_mode, web_bootm, mstr, sizeof(mstr));
+		bsnprintf(json_buf, sizeof(json_buf),
+			  "{\"ok\":true,\"read\":\"%s\",\"bootm\":\"%s\","
+			  "\"msg\":\"引导方式已切换为 %s（下次开机生效）\"}",
+			  read_mode_name(read_mode),
+			  web_bootm ? "bootweb" : "ochain", mstr);
+boot_mode_reply:
+		start_http_resp(c, 200, "application/json", NULL,
+				(const uint8_t *)json_buf, (uint32_t)bw_strlen(json_buf), -1);
+		return;
 	}
 
 	if (bw_strcmp(method, "POST") == 0 && bw_strcmp(path, "/api/boot_ram") == 0) {

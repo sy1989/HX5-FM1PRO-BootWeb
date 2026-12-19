@@ -23,10 +23,12 @@ int bootweb_main(int argc, char *const argv[])
 	uint8_t nand_id[4];
 	uint8_t mac[6];
 	char sn[32];
+	char o_snap[ZXBW_ENV_VALUE_MAX + 1];
 	struct zxbw_state st;
 	int enter_web = 0;
 	int from_web = 0;
 	int o_bootm_snapshot = 0;
+	int read_mode = ZXBW_READ_WEB, web_bootm = 0;
 	int i, syzygy_wps = 0;
 
 	/* U-Boot 2016.01 bootm calls standalone ep twice (FAKE_GO then GO) */
@@ -87,6 +89,8 @@ int bootweb_main(int argc, char *const argv[])
 	 * 刷写刚补入的第二段 bootm 会让 BootWeb 误以为交回后 U-Boot 会引导
 	 * 新内核, 实际却执行到旧脚本末尾落到 bootzpon 原厂兜底。 */
 	o_bootm_snapshot = zxbw_env_o_boots_kernel();
+	if (zxbw_env_get("o", o_snap, sizeof(o_snap)) != 0)
+		o_snap[0] = '\0';
 
 	if (mmio_r32(FORCE_WEB_MAGIC_ADDR) == FORCE_WEB_MAGIC) {
 		mmio_w32(FORCE_WEB_MAGIC_ADDR, 0U);
@@ -201,12 +205,14 @@ handover:
 			zxbw_save_state(&st);
 		}
 	}
+	/* 引导选项: read_mode = READ_PRE(启动前 o 链读) / READ_POST(交回后
+	 * o 链读) / READ_WEB(BootWeb 读); web_bootm=1 时 BootWeb 读入后直接 bootm。 */
+	uboot_env_o_mode(&read_mode, &web_bootm);
 
-	/* 自定义 o 链(预读形态)在启动 bootweb **之前**已把 kernel1 整区
-	 * nand read 到 FIT_LOAD_ADDR(每次开机重新读, 刷写后的新内核自然
-	 * 被读到): RAM 里已是有效 FIT 时保留(交回后 bootm 直接用), 无预读
-	 * 时清零, 由 bootweb 自己读。 */
-	if (from_web || mmio_r32(FIT_LOAD_ADDR) != FDT_MAGIC) {
+	/* 自定义 o 链(预读形态)在启动 bootweb **之前**已把内核读入
+	 * FIT_LOAD_ADDR: RAM 里已是有效 FIT 时保留, 无预读时清零, 由 bootweb
+	 * 自己读。FIT 头为 big-endian (0xd00dfeed)。 */
+	if (from_web || be32_r((const void *)FIT_LOAD_ADDR) != FDT_MAGIC) {
 		/* 恢复台退出(可能刚刷写过)一律重新加载当前内核, 避免用旧 RAM
 		 * 内容; 正常路径非 FIT 时清零后由下面重新读取。 */
 		mmio_w32(FIT_LOAD_ADDR, 0U);
@@ -215,12 +221,12 @@ handover:
 
 	if (!from_web && st.mode == ZXBW_MODE_OEM_ONCE) {
 		/* zmode=oem 一次性标志: 本次交回 U-Boot 走原厂引导。
-		 * 若当前开启自定义 o 链引导(env o 末尾仍有 `setenv bootargs;
-		 * bootm 0x88000000`) 且本次开机 o 链预读的 RAM 为空(env 刚写入
-		 * 未生效/写入失败), BootWeb 先把 kernel1 裸 FIT 读入 0x88000000
+		 * 若当前开启 o 链预读(env o 末尾仍有内核 bootm / 或由 BootWeb
+		 * 直读)且本次开机 o 链预读的 RAM 为空(env 刚写入未生效/写入
+		 * 失败), BootWeb 先按预读法把 kernel1 裸 FIT 读入 0x88000000
 		 * 再交回, 保证 bootm 有内核可接; 读不到就清空交回原厂。 */
-		if (bw_bootochain_get() && kernel1_fit_header_ok() &&
-		    mmio_r32(FIT_LOAD_ADDR) != FDT_MAGIC) {
+		if (read_mode == ZXBW_READ_PRE && kernel1_fit_header_ok() &&
+		    be32_r((const void *)FIT_LOAD_ADDR) != FDT_MAGIC) {
 			uint32_t fit_sz = 0;
 			if (kernel1_load_fit_to_ram(FIT_LOAD_ADDR, &fit_sz) == 0) {
 				bprintf("[BootWeb] custom o-chain: bootweb preloaded kernel %u bytes before handover\n",
@@ -241,20 +247,45 @@ handover:
 		uint64_t t_start = get_time_ms();
 		int tp;
 
-		/* 自定义 o 链快速交回: 独立 kernel 分区裸 FIT + env `o` 已是
-		 * 预读链(启动 BootWeb 前 `nand read 0x88000000 $(kstart) $(klen)`)
-		 * + 本次开机 RAM 里确实是 o 链预读的 FIT 三者齐备才直接交回,
-		 * 由 o 链末尾 `setenv bootargs; bootm 0x88000000` 引导, 不再
-		 * 重复读 Flash。env 未生效(刚写入/被外部改回)或 RAM 非 FIT 时
-		 * 不走直通, 落到下面 recipe 分支由 BootWeb 读内核后再交回。 */
+		/* 自定义 o 链快速交回 (仅独立 kernel 分区裸 FIT):
+		 *  READ_PRE : 启动 BootWeb 前 o 链已预读内核, RAM 中已是 FIT +
+		 *             env `o` 与选项一致 -> 交回 o 链末尾 bootm 或直接 bootm;
+		 *  READ_POST: 开机执行的 o 脚本就是 post 模板, BootWeb 交回后
+		 *             由 o 链 `nand read 内核分区; bootm` 读取并引导 ->
+		 *             BootWeb 不读内核, 直接交回。
+		 * env 未生效/RAM 非 FIT 时落到下面 recipe 分支由 BootWeb 读内核。 */
 		if (!from_web && st.recipe_magic == ZXBW_RECIPE_MAGIC &&
-		    bw_bootochain_get() && kernel1_fit_header_ok() &&
-		    uboot_env_ochain_ok(1) &&
-		    mmio_r32(FIT_LOAD_ADDR) == FDT_MAGIC) {
-			bprintf("[BootWeb] custom o-chain: kernel pre-read in RAM -> hand over to o chain\n");
-			led_set(GPIO_LED_POWER, 1);
-			led_set(GPIO_LED_PON, 1);
-			return 0;
+		    st.kern_read_mode == ZXBW_KREAD_RAW_FIT &&
+		    kernel1_fit_header_ok()) {
+			if (read_mode == ZXBW_READ_PRE &&
+			    uboot_env_ochain_ok(read_mode, web_bootm) &&
+			    be32_r((const void *)FIT_LOAD_ADDR) == FDT_MAGIC) {
+				if (!web_bootm) {
+					bprintf("[BootWeb] pre-read FIT -> o chain\n");
+					led_set(GPIO_LED_POWER, 1);
+					led_set(GPIO_LED_PON, 1);
+					return 0;
+				}
+				{
+					static char bmsg[200];
+					uint32_t ram_sz = be32_r((const void *)(FIT_LOAD_ADDR + 4));
+
+					if (ram_sz >= 64U && ram_sz <= FIT_MAX_SIZE &&
+					    bootweb_boot_installed_fit(
+						    (const uint8_t *)FIT_LOAD_ADDR,
+						    ram_sz, bmsg, sizeof(bmsg)) == 0)
+						return 0;
+					bprintf("[BootWeb] preloaded FIT direct bootm rejected: %s\n",
+						bmsg);
+				}
+			} else if (read_mode == ZXBW_READ_POST && o_bootm_snapshot &&
+				   uboot_ochain_is(o_snap, ZXBW_READ_POST, 0) &&
+				   uboot_env_ochain_ok(ZXBW_READ_POST, 0)) {
+				bprintf("[BootWeb] post-read -> o chain\n");
+				led_set(GPIO_LED_POWER, 1);
+				led_set(GPIO_LED_PON, 1);
+				return 0;
+			}
 		}
 
 		/* 是否已刷第三方系统: 只看 env 是否记录了内核读法
@@ -291,9 +322,12 @@ handover:
 				led_set(GPIO_LED_PON, 1);
 
 				/* 开机时的 o 脚本里有后续 bootm: 交回 U-Boot 由下一步引导。
-				 * 开机时的 o 脚本没有后续 bootm (安装期链/刷写前链): 自行 bootm。 */
-				if (o_bootm_snapshot) {
-					bprintf("[BootWeb] boot-time o chain has next bootm -> hand over to U-Boot\n");
+				 * 例外: READ_POST 且来自恢复台 (from_web) 时, 尾部脚本可能
+				 * 会用旧的 kstart/klen 再 nand read 覆盖刚读好的内核, 不交回,
+				 * 直接 bootm BootWeb 刚按最新 recipe 读入的内核。 */
+				if (o_bootm_snapshot &&
+				    !(read_mode == ZXBW_READ_POST && from_web)) {
+					bprintf("[BootWeb] o-chain bootm next -> hand over\n");
 					return 0;
 				}
 				{

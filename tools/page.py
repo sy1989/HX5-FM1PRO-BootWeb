@@ -15,8 +15,11 @@ ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
 LIMIT = 131072
 ESBUILD = "esbuild@0.28.2"
-LINK = '<link rel="stylesheet" href="app.css">'
-SCRIPTS = ('<script src="core.js"></script>', '<script src="app.js"></script>')
+LINK = r'<link rel="stylesheet" href="app\.css(?:\?[^"]*)?">'
+SCRIPTS = (
+    (r'<script src="core\.js(?:\?[^"]*)?"></script>', "core.js"),
+    (r'<script src="app\.js(?:\?[^"]*)?"></script>', "app.js"),
+)
 
 
 def _read(name):
@@ -58,20 +61,20 @@ def _syntax_check(html):
 
 def render():
     html = _read("index.html")
-    if LINK not in html:
+    if not re.search(LINK, html):
         raise ValueError("web/index.html lost its app.css link")
     html = re.sub(r"(?m)^[ \t]+", "", html)
     html = re.sub(r">\n<", "><", html)
     html = re.sub(r"\n{2,}", "\n", html)
     css = _esbuild("app.css")
-    html = html.replace(LINK, "<style>" + css + "</style>")
-    for tag, name in zip(SCRIPTS, ("core.js", "app.js")):
-        if tag not in html:
+    html = re.sub(LINK, lambda m: "<style>" + css + "</style>", html, count=1)
+    for tag, name in SCRIPTS:
+        if not re.search(tag, html):
             raise ValueError(f"web/index.html lost {tag}")
         js = _esbuild(name)
         if "</script" in js.lower():
             raise ValueError(f"minified {name} contains a literal </script>")
-        html = html.replace(tag, "<script>" + js + "</script>")
+        html = re.sub(tag, lambda m: "<script>" + js + "</script>", html, count=1)
     page = html.encode("utf-8")
     _syntax_check(html)
     if len(page) > LIMIT:

@@ -1131,20 +1131,6 @@ void bw_layout_set(uint32_t kern_start, uint32_t kern_nr,
 		(unsigned)g_rdata_start_blk, (unsigned)g_rdata_nr_blks);
 }
 
-/* 自定义 o 链引导 (reserved0 bit3)。语义: 刷写/切换时由 ubi_flash.c 的
- * uboot_env_apply_boot_mode() 置位并把 env `o` 写成预读内核分区的自定义链
- * (启动 BootWeb 前 `nand read 0x88000000 $(kstart) $(klen)`, 末尾
- * bootm 0x88000000); 开机 BootWeb 若发现本次开机 RAM 已是 o 链预读的
- * FIT, 可直接交回由 o 链末尾 bootm 引导。bootcmd 始终不动。 */
-int bw_bootochain_get(void)
-{
-	struct zxbw_state st;
-
-	if (zxbw_load_state(&st) != 0)
-		return 0;
-	return (st.reserved0 & ZXBW_OCHAIN_MASK) ? 1 : 0;
-}
-
 static int is_writable_block(uint32_t block)
 {
 	/* 写保护策略(简化): 只保护 U-Boot 代码段, 其余分区全部解锁。

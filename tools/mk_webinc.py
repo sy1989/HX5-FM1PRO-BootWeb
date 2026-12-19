@@ -3,8 +3,10 @@
 
 The page is gzip-compressed before embedding (served with
 "Content-Encoding: gzip", see eth_httpd.c) to shrink the recovery image.
+Prefer zopfli (python3-zopfli, ~5% smaller than zlib level 9) so the
+image stays inside the installer's single 128 KiB NAND block limit;
+fall back to zlib gzip when zopfli is not installed.
 """
-import gzip
 import sys
 from pathlib import Path
 
@@ -16,8 +18,13 @@ def main():
     out = Path(sys.argv[1])
     out.parent.mkdir(parents=True, exist_ok=True)
     data = page.render()
-    # mtime=0 keeps builds reproducible; level 9 maximizes the saving.
-    gz = gzip.compress(data, compresslevel=9, mtime=0)
+    try:
+        import zopfli.gzip
+        gz = zopfli.gzip.compress(data, numiterations=15)
+    except ImportError:
+        import gzip
+        # mtime=0 keeps builds reproducible; level 9 maximizes the saving.
+        gz = gzip.compress(data, compresslevel=9, mtime=0)
     if len(gz) >= len(data):
         raise SystemExit("gzip did not shrink the page; refusing to embed")
     out.write_text(

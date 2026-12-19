@@ -101,11 +101,23 @@ BootWeb 运行后固定地址 **`http://192.168.1.1/`**，内置轻量 DHCP 服�
 
 - **刷入系统**：选择固件文件 → 点击「上传并检测」→ 查看识别结果（固件类型、写入区间、是否会覆盖已有 UBI）→ 点击「确认写入」→ 完成后点「重启」。
   - 自动按内容魔数识别：`factory-ubi`（`UBI#`）、`sysupgrade.tar`（FIT 内核 + SquashFS 合成 UBI，或内核 + 现成 `root.ubi`）、`kernel+UBI` 组合包、裸 FIT `.itb` 内核等；
-  - 写入位置优先按包内 DTB 声明的分区布局；无声明时自动探测；
-  - 已有可用 UBI 时可勾选「利用之前 UBI 卷」，只擦写已用块就地更新（`rootfs_data` 会清空）；首次刷机无需任何准备，自动建立 UBI 区；
+  - **kernel-in-UBI 包**（如 OpenWrt 官方 `zte_hx5-fm1pro` sysupgrade：DTB 里 `kernel1` 只读、`kernel2` 标 `linux,ubi`）：识别为「UBI 内核卷」，原厂 `kernel1` 分区**只读保留不写入**，把包内 FIT 内核与 SquashFS root 合成 `kernel / rootfs / rootfs_data` 三卷 UBI 并整区重建写入 UBI 分区（`kernel2`）；内核读取方式锁定 `web`（由 BootWeb 从 UBI 卷读内核），`bootm` 可选 o 链或 BootWeb 直接引导；
+  - 写入位置优先按包内 DTB 声明的分区布局；无声明时自动探测（DTB 声明只读 kernel 槽 + `linux,ubi` 分区且包内带 FIT 内核 + SquashFS 时按上面 kernel-in-UBI 处理）；
+  - DTB 同时声明 `rootfs` 与 `rootfs_data` 分区时：若 `rootfs` 自身带 `compatible="linux,ubi"`（如 ZWRT G7615 单卷 UBI）：只以 `rootfs` 作为 UBI 写区（包内 UBI 镜像只含只读 `rootfs` 卷——SquashFS 由内核补丁自动建为只读 `ubiblock`，overlay 只在独立 `rootfs_data` 分区），独立 `rootfs_data` 分区**不并入 UBI 写区**；写入完成后是否整区擦除重建由界面「利用之前 UBI 卷」勾选控制（`reuse=1/0`，参考 350h 的 clear overlay 语义）：
+    - **勾选且分区已有有效 UBI**（layout 卷 + 卷表含 CRC 合法且类型为动态的 `rootfs_data` 卷）：不整区擦除，只把 `rootfs_data` 卷已映射的 PEB 擦除并写回干净 EC 头（沿用 `image_seq`、EC+1、不带 VID）交回 UBI 空闲池；layout 卷、卷表、其它卷和原本空闲的块都不动，卷表 `reserved_pebs` 不变，内核下次开机发现空动态卷会重建空 UBIFS overlay（不会保留旧系统 `/etc/config`、旧模块等配置）；
+    - **取消勾选，或分区为空/无有效 UBI**：整区擦除重建——擦除该分区全部好块，在前两个好块写入 UBI layout 卷与含 `rootfs_data` autoresize 动态卷的卷表，其余好块留空（等价 `ubiformat + ubimkvol`，首次启动自动初始化空 UBIFS）；
+    上传探测会通过 `rdata_ubi_ok` 告知原分区是否已有有效 UBI 卷：有则默认勾选「利用之前 UBI 卷」（仅清空 overlay 已用块），取消勾选即整区擦除重建；无则勾选禁用、写入时直接整区格式化新建；仅当 `rootfs` 未声明 `linux,ubi` 时才把连续的 `rootfs+rootfs_data` 合并为统一 UBI 写区；**`rootfs` 与 `rootfs_data` 同处一个 UBI 分区（单个 `linux,ubi` 分区，或合并后的统一写区）时同样是这套勾选规则**：`reuse=1` 且现有 UBI 与固件两卷布局相符时走 `ubi_fit_squash_reuse_write`——重写 `rootfs` 卷，`rootfs_data` 卷只擦除已映射 PEB 并写回干净 EC 头（保留 layout/卷表，内核重启重建空 overlay）；`reuse=0` 或现有 UBI 不符时合成含空 `rootfs_data` 卷的新 UBI 整区擦除重建（包内带现成 UBI 镜像时按镜像整区写入，不启用卷表复用）；
+  - 已有可用 UBI 时可勾选「利用之前 UBI 卷」，只擦写已用块就地更新（`rootfs_data` 会清空；kernel-in-UBI 及 UBI 形态不符时自动禁用并整区重建；独立 `rootfs_data` 双 UBI 布局在 `rootfs_data` 分区已有有效 UBI 时可勾选，勾选=仅清空 overlay 已用块、保留 UBI 卷表，取消勾选=整区擦除重建空 `rootfs_data` 卷，无有效 UBI 时自动禁用并整区重建）；首次刷机无需任何准备，自动建立 UBI 区；上传检测与「刷写计划」会实时显示当前勾选下的写入方式（仅清空 overlay 已用块 / 整区擦除重建）；
   - `mtd1`（U-Boot 区）永不写入；越界或侵入 U-Boot 保护区的内核/固件一律拒绝。
-- **引导方式**：刷入第三方系统时 BootWeb 会把内核读法（`kstart/klen/kmode`）和 `o` 链补全为 `...; bootm 0x8e000000; setenv bootargs; bootm 0x88000000`，之后开机无需人工干预直接进入系统；BootWeb 仍保留开机窗口。
-- **清空配置（清 overlay）**：只擦除 `rootfs_data` 卷已占用的块，等价 `factoryreset`，不动 kernel / rootfs / 卷表。
+- **引导方式**：刷入第三方系统时 BootWeb 会把内核读法（`kstart/klen/kmode`）写到 env，并按「内核读取方式 × `bootm` 位置」写 `o` 链；**引导方式不单独记录，开机直接从 env `o` 链形态读回**：
+  - **独立 kernel 分区（FIT 裸内核）**：`read` 三选一 × `bootm` 二选一，共 5 种合法组合（`post` 只能 o 链 bootm）：
+    - `web`：BootWeb 自己读内核（默认；`bootm` 可选 o 链末尾或 BootWeb 直接引导）；
+    - `pre`：启动 BootWeb 前 o 链先 `nand read` 内核分区（`bootm` 可选 o 链末尾或 BootWeb 直接引导）；
+    - `post`（默认）：BootWeb 交回后由 o 链 `nand read` 内核分区并 `setenv bootargs; bootm 0x88000000`（`bootm` 只能在 o 链）。
+  - **UBI kernel 卷**：只能 `read=web`，`bootm` 可选 o 链末尾（默认）或 BootWeb 直接引导。
+  - 之后开机无需人工干预直接进入系统；BootWeb 仍保留开机窗口。刷写后可选择这些组合，「bootweb 与 env」页也可**独立切换引导方式**（只改写 env `o`，不改 `bootcmd`、不写内核分区，下次开机生效）。
+  - 页面「引导方式」拆成两列：**内核读取** 与 **bootm**，各自选项正下方给出该选项含义（如「BootWeb 启动前 nand read 内核分区」「BootWeb 退出后由 o 链 bootm」），底部「刷写计划」实时汇总本次引导方式、UBI 写入方式（就地更新 / 整区重建 / 合成三卷）与只读保留分区。
+- **清空配置（清 overlay）**：只擦除 `rootfs_data` 已映射的块并写回干净 EC 头（沿用 layout `image_seq`、EC+1、不带 VID），等价 `factoryreset`，不动 kernel / rootfs / layout 卷表 / 其他卷。两种布局都支持：同一 UBI 内的 `rootfs_data` 卷（现场扫描 `rootfs`/统一 UBI 区的卷表定位），或独立 `rootfs_data` UBI 分区（刷入双 UBI 布局时 BootWeb 在 env 记录 `dstart`/`dlen` 字节偏移与长度，重启后 `ubi_clear_overlay` 按 env 定位该分区；`ustart`/`ulen` 仍记录 `rootfs` UBI 区）；清空后不重建分区、不重写卷表，内核下次开机发现空动态卷会自动重建空 UBIFS overlay。
 
 ### 2. 分区刷写
 
@@ -118,7 +130,8 @@ BootWeb 运行后固定地址 **`http://192.168.1.1/`**，内置轻量 DHCP 服�
 ### 3. bootweb 与 env
 
 - **更新 BootWeb**：上传新版 `bootweb-g7615.uImage` / `.img`（4 KiB–256 KiB），校验 uImage 头与数据 CRC 后从 `0x1c0000` 按好块紧凑写入 `mtd1` blk14–19，再逐页回读校验。标准版（`0x8f000000`）与迁移版（`0x81000000`）可随意互换，不需改 `bootcmd` 或 `o` 链。
-- **已保存状态**：查看系统类型（原厂 / UBI kernel 卷 / kernel1 裸 FIT）、启动模式、MAC/SN、引导方式、`o` 链、`kstart/klen/kmode`、运行时布局、env CRC 等。
+- **引导方式切换**：选择「内核读取方式」（`web` / `pre` / `post`）与「`bootm` 位置」（o 链末尾 / BootWeb 直接引导），只改写 env `o`（引导方式由 o 链形态读回，不占 state 标志），下次开机生效。
+- **已保存状态**：查看系统类型（原厂 / UBI kernel 卷 / kernel1 裸 FIT）、启动模式、MAC/SN、引导方式（从 env `o` 推断的 `read` 与 `bootm` 位置）、`o` 链、`kstart/klen/kmode`、运行时布局、env CRC 等。
 - **自定义运行链（o 链）**：直接读写 env `o` 变量。开机由 `bootzpon` 劫持执行 `run o`，所以这条链才是真正的引导入口；**`bootcmd` 保持原厂值，不用改它**。
 - **bootenv 块**：读取 / 编辑全部 env 文本（`key=value` 每行一个），也支持导出 / 刷写 512 KiB 整块 env 备份（`mtd1+0x280000`，4 块）。
 - **恢复 Syzygy 改版引导**：不选镜像时从 B 槽（blk17–18）备份还原回 Syzygy 引导；选择镜像时把 Syzygy 镜像全新安装到 A/B 双槽并重建其 `o` 链与 `m6_*` 变量。
@@ -163,11 +176,12 @@ OpenWrt 中可直接用封装脚本 `zte-boot [命令]`（默认等于 `zx_bootw
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential python3 \
+sudo apt install -y build-essential python3 python3-zopfli \
   gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
   gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 zip unzip
-# 页面压缩用 esbuild（通过 npx 调用）
-# 安装 Node.js 20+ 即可
+# 页面压缩用 esbuild（通过 npx 调用），安装 Node.js 20+ 即可
+# 页面嵌入前用 zopfli 压缩（比 zlib -9 再小约 5%，保证 uImage 不超过
+# 安装器单块 128 KiB 上限；缺 zopfli 会退回 zlib，体积可能超限）
 ```
 
 ### 一键编译与打包
