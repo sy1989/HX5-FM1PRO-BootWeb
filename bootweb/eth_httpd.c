@@ -1520,6 +1520,11 @@ static void parse_http_headers(struct tcp_conn *c)
 				uint32_t max_upload = 0;
 				if (bw_strncmp((const char *)c->rx_hdr, "POST /api/flash ", 16) == 0)
 					max_upload = UPLOAD_MAX_SIZE;
+				/* 两步刷写第一步: 上传固件到 UPLOAD_BUF_ADDR 供 fw_probe_image
+				 * 只读探测。漏掉此项会让 body 不落内存、却按 Content-Length
+				 * 探测未写入的缓冲 -> 连接被 RST, 前端报"传输中断"。*/
+				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/upload_fw ", 20) == 0)
+					max_upload = UPLOAD_MAX_SIZE;
 				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/update_bootweb ", 25) == 0)
 					max_upload = BOOTWEB_MAX_UIMAGE_SIZE;
 				else if (bw_strncmp((const char *)c->rx_hdr, "POST /api/syzygy_restore ", 25) == 0)
