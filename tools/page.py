@@ -2,8 +2,8 @@
 
 The device has no filesystem and the page CSP only allows inline style/script,
 so index.html + app.css + core.js + app.js are merged, minified with esbuild
-(open source, MIT) and gzip-compressed into a single byte array before the
-firmware is linked.
+(open source, MIT) and compressed (Brotli preferred, gzip fallback; see
+mk_webinc.py) into a single byte array before the firmware is linked.
 """
 import re
 import shutil
@@ -35,8 +35,11 @@ def _esbuild(name):
     if not npx:
         raise SystemExit("npx not found: install Node.js to run esbuild")
     src = WEB / name
+    # --charset=utf8 keeps non-ASCII text as UTF-8 instead of \uXXXX escapes
+    # (~12 KB smaller raw page, ~1.7 KB smaller once compressed).
     done = subprocess.run(
-        [npx, "-y", ESBUILD, str(src), "--minify", "--log-level=error"],
+        [npx, "-y", ESBUILD, str(src), "--minify", "--charset=utf8",
+         "--log-level=error"],
         capture_output=True, text=True)
     if done.returncode:
         raise ValueError(f"esbuild failed on {name}: {done.stderr.strip()}")

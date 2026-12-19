@@ -12,8 +12,9 @@ OBJCOPY := $(CROSS_COMPILE)objcopy
 LINUX_CC ?= $(CC)
 
 # 单一通用镜像: 不按机型固化分区布局, 写入时按固件包 DTB 自动识别
-# -flto: 跨文件内联/去重把 uImage 压回单块 128 KiB 上限内（安装器单块写入）
-CFLAGS := -Oz -flto -fipa-icf -fmerge-all-constants -fno-ident -fno-plt -fwhole-program -falign-functions=4 -falign-jumps=4 -falign-loops=4 -falign-labels=4 -fno-move-loop-invariants -fno-caller-saves -fno-ipa-sra -ffreestanding -fno-builtin -fno-stack-protector -fno-pic \
+# -flto/-flto-partition=one: 跨文件内联/去重，单分区比默认 balanced 再省约
+#   0.5 KiB，把 uImage 压回单块 128 KiB 上限内（安装器单块写入）
+CFLAGS := -Oz -flto -flto-partition=one -fipa-icf -fmerge-all-constants -fno-ident -fno-plt -fwhole-program -falign-functions=4 -falign-jumps=4 -falign-loops=4 -falign-labels=4 -fno-move-loop-invariants -fno-caller-saves -fno-ipa-sra -ffreestanding -fno-builtin -fno-stack-protector -fno-pic \
 	-mstrict-align -mgeneral-regs-only -ffixed-x18 -Wall -Wextra -Werror \
 	-fno-asynchronous-unwind-tables -fno-unwind-tables \
 	-ffunction-sections -fdata-sections

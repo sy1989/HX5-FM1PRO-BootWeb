@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Write the inlined page as a C byte array for the recovery image.
 
-The page is gzip-compressed before embedding (served with
-"Content-Encoding: gzip", see eth_httpd.c) to shrink the recovery image.
-Prefer zopfli (python3-zopfli, ~5% smaller than zlib level 9) so the
-image stays inside the installer's single 128 KiB NAND block limit;
-fall back to zlib gzip when zopfli is not installed.
+The page is compressed before embedding and served with the matching
+Content-Encoding header (BOOTWEB_WEB_ENC, see eth_httpd.c) to shrink the
+recovery image. Prefer Brotli quality 11 (python3-brotli, ~10% smaller than
+zopfli gzip on the current page) so the image stays well inside the
+installer's single 128 KiB NAND block limit; fall back to zopfli gzip, then
+zlib gzip when those modules are not installed. The chosen encoding is
+emitted as BOOTWEB_WEB_ENC so the firmware always advertises the right one.
 """
 import sys
 from pathlib import Path
 
 import page
+
 
 def main():
     if len(sys.argv) != 2:
@@ -18,20 +21,29 @@ def main():
     out = Path(sys.argv[1])
     out.parent.mkdir(parents=True, exist_ok=True)
     data = page.render()
+    enc = "gzip"
     try:
-        import zopfli.gzip
-        gz = zopfli.gzip.compress(data, numiterations=15)
+        import brotli
+        blob = brotli.compress(data, quality=11, lgwin=24)
+        enc = "br"
     except ImportError:
-        import gzip
-        # mtime=0 keeps builds reproducible; level 9 maximizes the saving.
-        gz = gzip.compress(data, compresslevel=9, mtime=0)
-    if len(gz) >= len(data):
-        raise SystemExit("gzip did not shrink the page; refusing to embed")
+        try:
+            import zopfli.gzip
+            blob = zopfli.gzip.compress(data, numiterations=15)
+        except ImportError:
+            import gzip
+            # mtime=0 keeps builds reproducible; level 9 maximizes the saving.
+            blob = gzip.compress(data, compresslevel=9, mtime=0)
+    if len(blob) >= len(data):
+        raise SystemExit("compression did not shrink the page; refusing to embed")
     out.write_text(
-        "static const unsigned char BOOTWEB_HTML[]={" + ",".join(str(b) for b in gz) + "};\n",
+        "#define BOOTWEB_WEB_ENC \"" + enc + "\"\n"
+        "static const unsigned char BOOTWEB_HTML[]={" +
+        ",".join(str(b) for b in blob) + "};\n",
         encoding="utf-8", newline="\n")
-    pct = 100 * len(gz) // len(data)
-    print(f"web.inc: raw={len(data)} B, gzip={len(gz)} B ({pct}% of raw)")
+    pct = 100 * len(blob) // len(data)
+    print(f"web.inc: raw={len(data)} B, {enc}={len(blob)} B ({pct}% of raw)")
+
 
 if __name__ == "__main__":
     main()
