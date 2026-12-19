@@ -64,8 +64,24 @@ jobs:
           echo "aarch64: $(aarch64-linux-gnu-gcc --version | head -1)"
           echo "mingw:   $(x86_64-w64-mingw32-gcc --version | head -1)"
 
+      - name: 确定版本号（镜像内版本号与 Release 一致）
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -e
+          VER="$INPUT_VERSION"
+          if [ -z "$VER" ]; then VER="v0.0.$RUN_NUMBER"; fi
+          case "$VER" in v*) TAG="$VER" ;; *) TAG="v$VER" ;; esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "name=$VER" >> "$GITHUB_OUTPUT"
+          echo "镜像内版本号: $VER (tag $TAG)"
+
       - name: 编译（镜像 + ctl + 安装器 GUI/CLI）
-        run: make dist
+        env:
+          BUILD_VERSION: ${{ steps.ver.outputs.name }}
+        run: make dist VERSION="$BUILD_VERSION"
 
       - name: 补充 Linux CLI 与校验产物
         run: |
@@ -97,22 +113,13 @@ jobs:
                   print(f"{p.name}: {p.stat().st_size} B")
           PY
 
-      - name: 生成 Release 版本号与说明
+      - name: 生成 Release 说明
         if: ${{ inputs.publish_release }}
         id: meta
         env:
-          INPUT_VERSION: ${{ inputs.version }}
           INPUT_BODY: ${{ inputs.release_body }}
         run: |
           set -e
-          VER="$INPUT_VERSION"
-          if [ -z "$VER" ]; then
-            VER="v0.0.${{ github.run_number }}"
-          fi
-          case "$VER" in v*) TAG="$VER" ;; *) TAG="v$VER" ;; esac
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "name=$VER" >> "$GITHUB_OUTPUT"
-
           if [ -n "$INPUT_BODY" ]; then
             printf '%s\n' "$INPUT_BODY" > release_body.md
           elif [ -f docs/RELEASE_NOTES.md ]; then
@@ -148,8 +155,8 @@ jobs:
         if: ${{ inputs.publish_release }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: ${{ steps.meta.outputs.name }}
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: ${{ steps.ver.outputs.name }}
           body_path: release_body.md
           prerelease: ${{ inputs.prerelease }}
           draft: false

@@ -14,12 +14,21 @@ static int g_net_started = 0;
  * 直接进服务(magic/one-shot/无内核)时置 1; 开机窗口开始时锁 0。 */
 static volatile int g_web_gate_open = 1;
 
+/* 内置 DHCP 服务开关: 1=应答(默认), 0=静默。仅运行期内存态, 重启恢复默认开。 */
+static volatile int g_dhcp_enabled = 1;
+
 void bootweb_gate_lock(void)   { g_web_gate_open = 0; }
 void bootweb_gate_unlock(void) { g_web_gate_open = 1; }
 int  bootweb_gate_is_open(void){ return g_web_gate_open; }
 
 #define IP_ADDR_1_1	0xc0a80101U /* 192.168.1.1 */
-#define IP_DHCP_CLIENT	0xc0a80164U /* 192.168.1.100 */
+/* 内置 DHCP 地址池: 192.168.1.100 ~ 192.168.1.254, 每次 ACK 后递增 */
+#define DHCP_IP_FIRST	100U
+#define DHCP_IP_LAST	254U
+#define DHCP_IP_BASE	0xc0a80100U /* 192.168.1.0/24 */
+
+/* 地址池游标: 从 100 递增到 254 后回绕。仅运行期内存态。 */
+static uint8_t g_dhcp_ip_last = DHCP_IP_FIRST;
 
 static void process_eth_frame(int port, const uint8_t *pkt, uint32_t len);
 
@@ -160,7 +169,7 @@ static void handle_dhcp(int port, const uint8_t *udp, uint32_t udp_len)
 {
 	static uint8_t resp[360];
 	const uint8_t *bootp;
-	uint32_t bootp_len, off = 240, opt_off;
+	uint32_t bootp_len, off = 240, opt_off, yiaddr;
 	uint8_t msg_type = 0, out_type;
 	uint8_t *d;
 	uint16_t csum;
@@ -197,13 +206,22 @@ static void handle_dhcp(int port, const uint8_t *udp, uint32_t udp_len)
 	else
 		return;
 
+	/* 谁申请就给当前游标地址; OFFER 与 ACK 用同一个, ACK 后推进给下一位。 */
+	yiaddr = DHCP_IP_BASE | (uint32_t)g_dhcp_ip_last;
+	if (msg_type == 3) { /* DHCPACK 后自增, 到 254 回绕 100 */
+		if (g_dhcp_ip_last >= DHCP_IP_LAST)
+			g_dhcp_ip_last = DHCP_IP_FIRST;
+		else
+			g_dhcp_ip_last++;
+	}
+
 	bw_memset(resp, 0, sizeof(resp));
 	d = resp + 8;
 	d[0] = 2; /* BOOTREPLY */
 	d[1] = 1;
 	d[2] = 6;
 	bw_memcpy(d + 4, bootp + 4, 4); /* xid */
-	be32_w(d + 16, IP_DHCP_CLIENT); /* yiaddr = 192.168.1.100 */
+	be32_w(d + 16, yiaddr); /* yiaddr = 地址池游标 */
 	be32_w(d + 20, IP_ADDR_1_1);    /* siaddr */
 	bw_memcpy(d + 28, bootp + 28, 16); /* chaddr */
 	be32_w(d + 236, 0x63825363U);
@@ -765,6 +783,28 @@ static void dispatch_http_request(struct tcp_conn *c)
 				"Content-Encoding: " BOOTWEB_WEB_ENC "\r\n",
 				(const uint8_t *)BOOTWEB_HTML,
 				(uint32_t)BOOTWEB_HTML_LEN, -1);
+		return;
+	}
+
+	/* ---- 内置 DHCP 服务开关: 仅运行期内存态, 不写 env/flash, 重启恢复默认开。
+	 * GET 查询当前状态; POST /api/dhcp?set=0|1 关闭/开启。 ---- */
+	if (bw_strcmp(method, "GET") == 0 && bw_strcmp(path, "/api/dhcp") == 0) {
+		bsnprintf(json_buf, sizeof(json_buf),
+			  "{\"ok\":true,\"dhcp\":%s}", g_dhcp_enabled ? "true" : "false");
+		http_send_json(c, json_buf);
+		return;
+	}
+	if (bw_strcmp(method, "POST") == 0 && bw_strncmp(path, "/api/dhcp?set=", 14) == 0) {
+		const char *v = path + 14;
+		if (bw_strcmp(v, "0") == 0)
+			g_dhcp_enabled = 0;
+		else if (bw_strcmp(v, "1") == 0)
+			g_dhcp_enabled = 1;
+		bsnprintf(json_buf, sizeof(json_buf),
+			  "{\"ok\":true,\"dhcp\":%s,\"msg\":\"DHCP %s（仅本次有效，重启恢复默认开）\"}",
+			  g_dhcp_enabled ? "true" : "false",
+			  g_dhcp_enabled ? "已开启" : "已关闭");
+		http_send_json(c, json_buf);
 		return;
 	}
 
@@ -1957,7 +1997,7 @@ static void process_eth_frame(int port, const uint8_t *pkt, uint32_t len)
 
 	if (proto == 17U && tot_len >= ihl + 8U) {
 		const uint8_t *udp = ip + ihl;
-		if (be16_r(udp + 2) == 67U)
+		if (be16_r(udp + 2) == 67U && g_dhcp_enabled)
 			handle_dhcp(port, udp, tot_len - ihl);
 		return;
 	}

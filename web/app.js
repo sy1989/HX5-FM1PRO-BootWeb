@@ -88,15 +88,8 @@ function renderPartNav(){
   });
 }
 function renderInfo(){
-  var dev=$('device');if(dev){
-    var lines=['型号: '+ST.model,'版本: '+(ST.version||'v2.0'),'UBI: '+(ST.ubi_ready?'已就绪':'待重建'),'固件: '+(ST.fw_ok?'正常':(ST.oem_k1_ok?'未刷入':'待刷入'))];
-    dev.textContent=lines.join('\n');
-  }
   renderPartNav();
-  var brief=$('devBrief');if(brief)brief.textContent=ST.model+' · '+(ST.version||'v2.0');
-  var here=$('here');if(here)here.textContent=location.href;
-  var addr=$('addr');if(addr)addr.textContent='http://192.168.1.1/';
-  var pcip=$('pcip');if(pcip)pcip.textContent='192.168.1.100';
+  var brief=$('devBrief');if(brief)brief.textContent=ST.model+' · '+(ST.version||'v0.2');
   var fw=$('sysFullNote');if(fw)fw.textContent=ST.ubi_ready?'UBI 已就绪，可勾选利用之前 UBI 卷就地更新。':'首次刷机直接上传，检测通过后确认写入。';
   var clr=$('sysClrGo'),clrNote=$('sysClrNote');
   if(clr)clr.disabled=!ST.ubi_ready;
@@ -873,6 +866,13 @@ function init(){
   var t=$('theme');if(t)t.onclick=function(){var dark=document.documentElement.dataset.theme==='dark';document.documentElement.dataset.theme=dark?'light':'dark';this.textContent=dark?'亮色':'暗色';};
   var e=$('boot');if(e){e.onclick=doBootInstalled;e.disabled=false;}   /* 设备级操作，页面加载即可用；busy() 会在忙时临时禁用 */
   e=$('reboot');if(e){e.onclick=doReboot;e.disabled=false;}
+  e=$('dhcpChk');if(e)e.onchange=function(){
+    postJSON('/api/dhcp?set='+(this.checked?1:0)).then(function(j){
+      if(!j||!j.ok){notice('DHCP 开关失败：'+((j&&j.msg)||'请求失败'),'bad');return;}
+      notice(j.msg,'ok');
+    }).catch(function(err){notice('DHCP 开关失败：'+err.message,'bad');});
+  };
+  getJSON('/api/dhcp').then(function(j){if(j&&j.ok&&$('dhcpChk'))$('dhcpChk').checked=(j.dhcp===true);}).catch(function(){});
   e=$('ptableSel');if(e)e.onchange=switchPtable;
   e=$('sysFullGo');if(e)e.onclick=doUploadProbe;
   e=$('sysClrGo');if(e)e.onclick=doClearOverlay;

@@ -11,13 +11,17 @@ endif
 OBJCOPY := $(CROSS_COMPILE)objcopy
 LINUX_CC ?= $(CC)
 
+# 镜像内版本号: 可 `make dist VERSION=v0.2.1` 覆盖, 与 GitHub Release tag 对应。
+VERSION ?= v0.2
+
 # 单一通用镜像: 不按机型固化分区布局, 写入时按固件包 DTB 自动识别
 # -flto/-flto-partition=one: 跨文件内联/去重，单分区比默认 balanced 再省约
 #   0.5 KiB，把 uImage 压回单块 128 KiB 上限内（安装器单块写入）
 CFLAGS := -Oz -flto -flto-partition=one -fipa-icf -fmerge-all-constants -fno-ident -fno-plt -fwhole-program -falign-functions=4 -falign-jumps=4 -falign-loops=4 -falign-labels=4 -fno-move-loop-invariants -fno-caller-saves -fno-ipa-sra -ffreestanding -fno-builtin -fno-stack-protector -fno-pic \
 	-mstrict-align -mgeneral-regs-only -ffixed-x18 -Wall -Wextra -Werror \
 	-fno-asynchronous-unwind-tables -fno-unwind-tables \
-	-ffunction-sections -fdata-sections
+	-ffunction-sections -fdata-sections \
+	-DBOOTWEB_VERSION='"$(VERSION)"'
 LD_BASE := -nostdlib -static -Wl,--no-warn-rwx-segments -Wl,--build-id=none -Wl,--gc-sections
 
 SRCS_C := hw.c ubi_flash.c eth_httpd.c main.c

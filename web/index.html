@@ -25,9 +25,7 @@
 <section id="notice" class="warning" role="alert" hidden></section>
 <section id="win" class="win" role="status" hidden></section>
 <section id="readyWarn" class="warning" role="status" hidden>有一个已上传并通过校验、但尚未确认写入的任务。它不会擦写 Flash，也不会占住设备：直接开始其他写入会自动放弃它，或点「放弃未确认任务」立即清除。<button id="dropReady" type="button">放弃未确认任务</button></section>
-<section id="devSec"><h2 id="devHead" title="点标题展开/收起完整信息">设备信息 <small id="devBrief">正在连接…</small><span id="devCaret">▸</span></h2>
-<pre id="device" hidden>正在连接…</pre>
-<small>本页地址 <code id="here">…</code> · 设备恢复地址 <code id="addr">…</code> · 电脑请设为同网段静态地址（如 <code id="pcip">…</code>/24），链路自动协商（100M/1G/2.5G）</small></section>
+<section id="devSec"><h2 id="devHead">设备信息 <small id="devBrief">正在连接…</small><label class="h2-chk" id="dhcpLine" title="关闭后需手动设静态 IP（192.168.1.100/24）；仅本次有效，重启恢复默认开"><input id="dhcpChk" type="checkbox" checked>dhcp</label></h2></section>
 <section id="restoreSel" class="hidden"><h2>分区刷写 <span class="h2-right"><label class="h2-chk" title="手动指定原厂分区布局；默认按设备 vid 自动识别。刷了第三方系统、vid 读不到或分区表不符时在这里手动切换。仅本次有效，重启后恢复自动识别。">分区布局 <select id="ptableSel" aria-label="原厂分区布局"><option value="auto">自动（vid/产品串）</option><option value="std">标准（HX5/移动 11 分区）</option><option value="telecom">电信（P1N50 11 分区）</option><option value="unicom">联通（G7615 联通版 11 分区）</option></select></label><button id="restoreBootOem" type="button" title="把引导链复位为安装 BootWeb 时的状态（仅进 BootWeb，不启第三方内核），用于分区刷回原厂后恢复引导">恢复引导原厂</button><button id="uninstallBw" type="button" title="删除 BootWeb 的 env、还原原厂引导，按右侧勾选决定是否同时撤销 bootzpon 劫持">卸载 BootWeb</button><label class="h2-chk" title="卸载 BootWeb 时是否同时把 bootzpon 劫持改回原厂；取消勾选则保留劫持，仅删除 BootWeb 的 env"><input id="restoreSaveenvParts" type="checkbox" checked>卸载时还原劫持</label></span><label class="adv" id="advBox" title="ZWRT 表下显示全部分区卡片"><input id="advMode" type="checkbox">高级模式</label></h2>
 <p id="ptableNote" class="hint" hidden></p>
 <p id="uninstallHint" class="warning" style="font-size:12px;padding:9px 12px;margin:0 0 14px">⚠ 卸载 BootWeb / 恢复引导原厂前，<b>请先把原厂分区刷回原厂备份</b>（在下方卡片还原 mtd2–mtd7、mtd8–mtd11 等），确认无误后再执行卸载；否则卸载后将失去 BootWeb 与第三方系统，且无法再用本页刷写分区。</p>
@@ -62,7 +60,7 @@ env 不在分区刷写里：改自定义运行链（o链）、整块备份/刷�
 <div class="pc" id="sysRamBootCard"><div class="ph"><b>引导内存镜像</b><span class="sz">只写 RAM · 掉电回原系统</span></div>
 <div class="pd" id="sysRamBootDesc">上传 <code>*-initramfs.itb</code> 这种<b>裸 FIT</b>（开头是 FIT 魔数，不需要 ZTE 槽头）。后端先校验 kernel / device tree / ramdisk 与配置，再直接调用本机的 <code>do_bootm</code>；<b>不写 Flash、不改 bootcmd、不动 UBI</b>。引导成功后页面会断开，断电或重启即回到已安装系统；若仍回到本页，说明 U-Boot 拒绝了镜像，原因见串口。</div>
 <div class="row"><input id="sysRamBootFile" type="file" accept=".itb,.bin,.img" aria-label="内存引导镜像"><button id="sysRamBootGo" type="button" disabled>上传并引导</button></div>
-<div class="row"><span id="sysRamBootNote" class="hint">引导入口经 HX5 U-Boot 指纹校验：仅匹配 <code>U-Boot 2016.01-rc3 (Jul 23 2024)</code> 的 bootm 命令表记录，指纹不符或镜像结构不合法都会拒绝，不会跳到未知地址。</span></div>
+<div class="row"><span id="sysRamBootNote" class="hint">引导入口先查 U-Boot 指纹表，未命中再扫命令表定位 <code>bootm</code>；校验失败即拒绝引导，不会跳到未知地址。</span></div>
 <div class="prow" id="sysRamBootRow" hidden><progress id="sysRamBootBar" class="pbar" max="100" value="0"></progress><span id="sysRamBootSt" class="hint"></span></div></div>
 </section>
 <section id="viewRam" class="hidden"></section>

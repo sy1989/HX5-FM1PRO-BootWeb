@@ -102,11 +102,9 @@ aside.hidden{display:none}
 .win{position:fixed;right:24px;bottom:24px;z-index:50;max-width:380px;margin:0;padding:13px 17px 13px 42px;border-radius:14px;border:1px solid rgba(18,160,106,.32);background:var(--panel);color:var(--good);box-shadow:0 14px 36px rgba(18,160,106,.16);font-weight:700;font-size:13px;line-height:1.5}
 .win::before{content:'✓';position:absolute;left:14px;top:13px;display:grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--good);color:#fff;font-size:12px}
 .win[hidden]{display:none}
-#devSec h2{cursor:pointer;user-select:none;flex-wrap:wrap;margin:0}
+#devSec h2{user-select:none;flex-wrap:wrap;margin:0}
 #devSec h2 small{font-weight:400;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
-#devCaret{margin-left:auto;color:var(--muted);font-size:12px}
-#device{font-size:12px;margin-top:14px}
-#device[hidden]{display:none}
+#dhcpLine{margin-left:auto}
 #cards{display:grid;gap:10px;margin:12px 0}
 #cards.hidden{display:none}
 .pc{border:1px solid var(--border);border-radius:14px;padding:14px 16px;background:var(--panel-2);transition:border-color .15s,box-shadow .15s}

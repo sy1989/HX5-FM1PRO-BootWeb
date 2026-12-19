@@ -37,6 +37,8 @@ function oMode() {
 }
 /* 分区布局模拟: 'auto' 按 ?model 决定, 'std'/'telecom' 手动覆盖(仅内存)。 */
 let PT_MANUAL = 'auto';
+/* 内置 DHCP 服务开关模拟(仅内存预览)。 */
+let DHCP_ENABLED = true;
 
 /* ?model=telecom 模拟电信 vid=91 的分区布局, 便于核对网页分区卡片渲染。
  * (在 /api/info 请求处理处按 query 动态选择, 见下方 server 回调用途。) */
@@ -448,6 +450,7 @@ function handleApi(req, res, u, p) {
       pt_vid: lay === 'telecom' ? 91 : (lay === 'unicom' ? 141 : 155), pt_manual: v !== 'auto',
       msg: '[模拟] 分区布局已切换（仅内存预览）' });
   }
+  if (m === 'GET' && p === '/api/dhcp') return json(res, { ok: true, dhcp: DHCP_ENABLED });
   if (m === 'GET' && p === '/api/layout') return json(res, Object.assign({}, layout, oMode()));
   if (m === 'GET' && p === '/api/state') {
     const mode = oMode();
@@ -503,6 +506,13 @@ function handleApi(req, res, u, p) {
       return json(res, { ok: true, msg: '[模拟] 已卸载 BootWeb：删除自有 env，按勾选还原 bootzpon 劫持，正在重启' });
     if (p === '/api/syzygy_restore')
       return json(res, { ok: true, msg: '[模拟] Syzygy 引导恢复/全新安装完成（镜像窗口 + env 已重建），设备正在重启' });
+    if (p === '/api/dhcp') {
+      const v = u.searchParams && u.searchParams.get('set');
+      if (v === '0') DHCP_ENABLED = false;
+      else if (v === '1') DHCP_ENABLED = true;
+      return json(res, { ok: true, dhcp: DHCP_ENABLED,
+        msg: '[模拟] DHCP 已' + (DHCP_ENABLED ? '开启' : '关闭') + '（仅内存预览）' });
+    }
     if (p === '/api/reboot')
       return json(res, { ok: true, msg: '[模拟] 设备正在重启' });
     if (p === '/api/boot_installed')

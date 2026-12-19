@@ -149,7 +149,11 @@
 #define ZXBW_READ_POST		2
 #define UBI_DEFAULT_SEQ		0x5a584257U
 
-#define BOOTWEB_VERSION		"v2.0"
+/* 镜像内版本号: 构建时可用 `make dist VERSION=v0.2` 覆盖, 与 GitHub Release tag 对应。
+ * 未指定时回退到默认值（当前 release 版本）。 */
+#ifndef BOOTWEB_VERSION
+#define BOOTWEB_VERSION		"v0.2"
+#endif
 /* BootWeb uImage window = mtd1 blk14..19 (6 blocks = 768 KiB), the contiguous
  * all-FF run immediately before env (blk20..23, 512 KiB) confirmed on all 5
  * stock mtd1 dumps. blk5..9 is also free but separated by the OEM parameter
